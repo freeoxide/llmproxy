@@ -151,7 +151,8 @@ impl PerPool {
 
     /// Smooth weighted round robin: every healthy member's weight joins its
     /// running weight, the highest is picked, and the round's total is taken
-    /// off the member that served.
+    /// off the member that served. The pick goes first and the rest follow
+    /// it in configured order.
     fn weighted(
         &mut self,
         members: &[Member<'_>],
@@ -182,8 +183,13 @@ impl PerPool {
         {
             *current = current.saturating_sub(total);
         }
+        // The pick goes first and the rest after it as configured, a pinned
+        // member ahead of them all.
         let order = healthy.iter().map(|member| member.candidate).collect();
-        with_first(order, charged.map(|member| member.candidate))
+        with_first(
+            with_first(order, picked.map(|member| member.candidate)),
+            pinned.map(|member| member.candidate),
+        )
     }
 }
 
@@ -564,13 +570,37 @@ mod tests {
         assert_eq!(
             order(&state, Some(&pool), &members, Some("b")),
             [1, 0],
-            "the pinned member goes first, the pick after it"
+            "the pinned member goes first, ahead of the round's pick"
         );
         let after = requests(&state, &pool, &["a", "b"], &[], 6);
         assert_eq!(
             firsts(&after),
             [0, 0, 0, 0, 0, 1],
             "the weight-1 member spent its share on the pinned request, so the next five go to the weight-3 one"
+        );
+    }
+
+    #[test]
+    fn a_pinned_member_goes_first_and_the_weighted_pick_follows_it() {
+        // c outweighs a and b, so every pick is c's while a pays for them.
+        let state = OrderingState::default();
+        let pool = pool(
+            "sticky",
+            &NAMES,
+            PoolStrategy::Weighted,
+            &[("a", 1), ("b", 1), ("c", 9)],
+        );
+        let members = swept(&NAMES, &[]);
+
+        assert_eq!(
+            order(&state, Some(&pool), &members, Some("a")),
+            [0, 2, 1],
+            "the pinned member, then the round's pick, then the rest as configured"
+        );
+        assert_eq!(
+            order(&state, Some(&pool), &members, Some("c")),
+            [2, 0, 1],
+            "a pinned member that is the pick leads the order once"
         );
     }
 

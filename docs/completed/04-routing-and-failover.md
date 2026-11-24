@@ -62,10 +62,11 @@ Add pools, retries and failover on top of the routing decision in the
   cooldown decisions.
 - Pools live in `[pool.*]` config and serve `/providers/{pool}/v1/...`:
   config validation rejects a duplicate member, an empty member list, a
-  weight that names a non-member or is set without `strategy = "weighted"`,
-  and a pool name colliding with a provider (`validate_pool_config_against`,
-  `provider_registry.rs`), and every attempt of a pool's ladder writes its
-  own `AttemptCompleted` row — `pool_survives_a_429…`, `…a_5xx_then_a_
+  weight that names a non-member, weighs 0 or is set without
+  `strategy = "weighted"`, and a pool name colliding with a provider
+  (`validate_pool_config_against`, `provider_registry.rs`), and every
+  attempt of a pool's ladder writes its own `AttemptCompleted` row —
+  `pool_survives_a_429…`, `…a_5xx_then_a_
   connect_error…` and `a_direct_provider_route_never_fails_over…`
   (`crates/llm-proxy-engine/tests/pools_and_failover.rs`) pin the done-when
   lines, over HTTP in `crates/llm-proxy-server/tests/routing_pools.rs`.
@@ -133,18 +134,27 @@ Add pools, retries and failover on top of the routing decision in the
   `failover_works_under_every_strategy`). Under `weighted` the members left
   share the requests by their own weights, and the one that cooled takes its
   share when it is back (`weighted_keeps_to_the_weights_while_a_member_cools`).
-  A sticky pool's pinned session stays on its member, in a request and in a
-  stream, under strip and under refuse: under `rotate` its request takes no
-  turn, under `weighted` it pays the round
-  (`a_pinned_session_stays_on_its_member_under_rotate`,
-  `a_pinned_session_stays_on_its_member_in_a_stream_under_rotate`), and a
-  pin does not reach a pool that is not sticky
+  Under `rotate` a sticky pool's pinned session stays on its member, in a
+  request and in a stream, under strip and under refuse, and its requests
+  take no turn (`a_pinned_session_stays_on_its_member_under_rotate`,
+  `a_pinned_session_stays_on_its_member_in_a_stream_under_rotate`). Under
+  `weighted` a pinned request pays the round, and its order is the pinned
+  member, then the round's pick, then the rest as configured, so a failover
+  under strip from the pinned member goes to the pick
+  (`a_pinned_session_on_a_weighted_pool_fails_over_to_the_rounds_pick`, and
+  `a_pinned_member_pays_the_round_under_weighted` and
+  `a_pinned_member_goes_first_and_the_weighted_pick_follows_it` on the
+  ordering itself in `crates/llm-proxy-engine/src/ordering.rs`). A pin does
+  not reach a pool that is not sticky
   (`a_pin_does_not_reach_a_rotate_pool_that_is_not_sticky`). The turn and
   the running weights live in the engine and start afresh at a reload. One
   request sweeps health once (`a_request_sweeps_health_once_per_member`), a
   stream takes one turn like a request
-  (`a_stream_takes_the_pools_turn_like_any_other_request`), and the
-  reservation is made against the member that serves
+  (`a_stream_takes_the_pools_turn_like_any_other_request`), a request or a
+  stream answered without an upstream call of its own (a cache hit, an
+  idempotent replay or a single-flight join) takes no turn
+  (`a_served_copy_takes_no_turn_from_the_pool`), and the reservation is
+  made against the member that serves
   (`a_pools_reservation_is_made_on_the_member_its_strategy_picks` and
   `a_pools_stream_reservation_is_made…` in
   `crates/llm-proxy-engine/tests/admission_budgets.rs`). The spread is

@@ -19,12 +19,13 @@ use axum::routing::post;
 use futures::StreamExt;
 use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
-    AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, PoolConfig, PoolStrategy,
-    ProviderAdapterConfig, ProviderConfig, ProviderRegistry, ProviderRouteKind,
+    AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, IdempotencyConfig, PoolConfig,
+    PoolStrategy, ProviderAdapterConfig, ProviderConfig, ProviderRegistry, ProviderRouteKind,
     ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
 use llm_proxy_engine::{
     ClientDialect, CooldownStore, Cooldowns, Engine, EngineBuilder, EngineError, EngineRequest,
+    MemoryCache,
 };
 use llm_proxy_protocol::core::{
     CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
@@ -447,7 +448,31 @@ fn build_engine_on(
     (engine, bus)
 }
 
-fn core_request(stream: bool) -> CoreRequest {
+/// [`build_engine`] with `cache` behind the pool's answers and the
+/// idempotency store on, so a request can be served as a copy of another.
+fn build_engine_caching(
+    providers: Vec<ProviderConfig>,
+    pools: Vec<PoolConfig>,
+    cache: MemoryCache,
+) -> (Engine, Arc<RecordingBus>) {
+    let registry = ProviderRegistry::from_parts(providers, pools).expect("registry with pools");
+    let bus = Arc::new(RecordingBus::new());
+    let mut config = test_config();
+    config.server.idempotency = IdempotencyConfig {
+        enabled: true,
+        ttl: Duration::from_secs(3600),
+        max_entries: 1024,
+    };
+    let engine = EngineBuilder::new(config)
+        .providers(Arc::new(registry))
+        .cache(Arc::new(cache))
+        .event_bus(Arc::<RecordingBus>::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+    (engine, bus)
+}
+
+fn core_request(stream: bool, text: &str) -> CoreRequest {
     CoreRequest {
         model: ModelRef {
             requested: "claude-sonnet-4-6".to_owned(),
@@ -456,7 +481,7 @@ fn core_request(stream: bool) -> CoreRequest {
         messages: vec![CoreMessage {
             role: CoreRole::User,
             content: vec![CoreContent::Text {
-                text: "hello".to_owned(),
+                text: text.to_owned(),
                 cache: None,
             }],
         }],
@@ -475,7 +500,7 @@ fn engine_request(route: &str, stream: bool) -> EngineRequest {
         route,
         ProviderRouteKind::Messages,
         ClientDialect::Anthropic,
-        core_request(stream),
+        core_request(stream, "hello"),
         llm_proxy_engine::InboundRequest {
             auth: None,
             headers: Default::default(),
@@ -489,6 +514,31 @@ fn engine_request(route: &str, stream: bool) -> EngineRequest {
     .with_body_hash("hash")
 }
 
+/// A request to `route` that says `prompt`, and carries `key` as its
+/// `Idempotency-Key` when set. The prompt is the request's body digest too,
+/// so two requests saying the same thing share a cache entry or a flight.
+fn saying(route: &str, prompt: &str, key: Option<&str>, stream: bool) -> EngineRequest {
+    let mut headers = std::collections::HashMap::new();
+    if let Some(key) = key {
+        headers.insert("idempotency-key".to_owned(), key.to_owned());
+    }
+    EngineRequest::new(
+        route,
+        ProviderRouteKind::Messages,
+        ClientDialect::Anthropic,
+        core_request(stream, prompt),
+        llm_proxy_engine::InboundRequest {
+            auth: None,
+            headers,
+            wire: ClientWireRequest::new(
+                ClientWireFormat::AnthropicMessages,
+                serde_json::json!({}),
+            ),
+        },
+    )
+    .with_body_hash(prompt)
+}
+
 fn attempts(bus: &RecordingBus) -> Vec<AttemptCompleted> {
     bus.snapshot()
         .into_iter()
@@ -497,6 +547,15 @@ fn attempts(bus: &RecordingBus) -> Vec<AttemptCompleted> {
             _ => None,
         })
         .collect()
+}
+
+/// How many requests `bus` records as served without an upstream call of
+/// their own: a cache hit, a replay or a join.
+fn served_copies(bus: &RecordingBus) -> usize {
+    bus.snapshot()
+        .into_iter()
+        .filter(|event| matches!(event, ProxyEvent::ResponseCompleted(row) if row.cache_hit))
+        .count()
 }
 
 #[tokio::test]
@@ -2763,6 +2822,69 @@ async fn a_pinned_session_stays_on_its_member_under_rotate() {
 }
 
 #[tokio::test]
+async fn a_pinned_session_on_a_weighted_pool_fails_over_to_the_rounds_pick() {
+    // a serves two requests, then fails; b and c always serve.
+    let (b, _) = upstream_tagged("b", 0);
+    let (c, _) = upstream_tagged("c", 0);
+    let mut pool = routed(
+        "sticky",
+        &["a", "b", "c"],
+        PoolStrategy::Weighted,
+        &[("a", 9), ("b", 1), ("c", 8)],
+        one_attempt(Duration::from_secs(30)),
+    );
+    pool.affinity = AffinityConfig {
+        sticky: true,
+        on_conflict: AffinityConflictPolicy::Strip,
+    };
+    let (engine, bus) = build_engine(
+        vec![
+            member("a", spawn_upstream(upstream_dies_after("a", 2)).await, None),
+            member("b", spawn_upstream(b).await, None),
+            member("c", spawn_upstream(c).await, None),
+        ],
+        vec![pool],
+    );
+
+    // a outweighs the rest, so the session's first request is a's and pins
+    // it there; the pin keeps its second request on a, ahead of c.
+    for _ in 0..2 {
+        let served = engine
+            .execute(with_session("sticky", "sess-weighted"))
+            .await
+            .expect("served by the pinned member");
+        assert_eq!(response_text(&served), "from-a");
+    }
+
+    // a has now paid twice, so c is the pick: once a fails, the ladder
+    // reaches c before b.
+    let third = engine
+        .execute(with_session("sticky", "sess-weighted"))
+        .await
+        .expect("a fails and the request fails over");
+    assert_eq!(
+        response_text(&third),
+        "from-c",
+        "the pinned member, then the round's pick"
+    );
+    let rows = attempts(&bus);
+    let walked: Vec<(&str, AttemptOutcome)> = rows
+        .iter()
+        .map(|row| (row.provider.as_str(), row.outcome))
+        .collect();
+    assert_eq!(
+        walked,
+        [
+            ("a", AttemptOutcome::Succeeded),
+            ("a", AttemptOutcome::Succeeded),
+            ("a", AttemptOutcome::Failed),
+            ("c", AttemptOutcome::Succeeded),
+        ],
+        "the ladder walks the pinned member, then the pick, and never reaches b"
+    );
+}
+
+#[tokio::test]
 async fn a_pin_does_not_reach_a_rotate_pool_that_is_not_sticky() {
     let (members, _) = tagged_members(&["a", "b"], &[0, 0]).await;
     let mut maker = routed(
@@ -3067,6 +3189,116 @@ async fn a_pinned_session_stays_on_its_member_in_a_stream_under_rotate() {
             anonymous,
             ["from-b", "from-a", "from-b"],
             "{on_conflict:?}: streams without a session keep taking the pool's turns in order"
+        );
+    }
+}
+
+/// The member `request`'s answer names, a stream read to its end.
+async fn answered_by(engine: Engine, request: EngineRequest) -> String {
+    if request.core.stream {
+        let stream = engine
+            .execute_stream(request)
+            .await
+            .expect("the stream commits");
+        return stream_text(stream).await;
+    }
+    let response = engine.execute(request).await.expect("served");
+    response_text(&response)
+}
+
+/// `router` behind a pause of `delay` before each answer, so identical
+/// requests overlap in flight.
+fn paused(router: Router, delay: Duration) -> Router {
+    async fn pause(
+        axum::extract::State(delay): axum::extract::State<Duration>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        tokio::time::sleep(delay).await;
+        next.run(request).await
+    }
+    router.layer(axum::middleware::from_fn_with_state(delay, pause))
+}
+
+#[tokio::test]
+async fn a_served_copy_takes_no_turn_from_the_pool() {
+    // a weighs 3 and b 1, so a pool left to itself answers a, a, b, a, ...
+    // The original takes the first a; the three requests sent after the copy
+    // must take the next three turns. The rows are the ways a request is
+    // answered without an upstream call of its own, in the order the
+    // lifecycle meets them.
+    for (copied, stream, keyed, joins) in [
+        ("an idempotent replay", false, true, false),
+        ("a cache hit", false, false, false),
+        ("a single-flight join", false, false, true),
+        ("a stream's idempotent replay", true, true, false),
+        ("a stream's single-flight join", true, false, true),
+    ] {
+        // A paused upstream keeps the original in flight for the copy to
+        // join.
+        let pause = if joins {
+            Duration::from_millis(100)
+        } else {
+            Duration::ZERO
+        };
+        let mut members = Vec::new();
+        for tag in ["a", "b"] {
+            let router = if stream {
+                upstream_tagged_stream(tag, 0)
+            } else {
+                upstream_tagged(tag, 0).0
+            };
+            members.push(member(
+                tag,
+                spawn_upstream(paused(router, pause)).await,
+                None,
+            ));
+        }
+        let pool = routed(
+            "copies",
+            &["a", "b"],
+            PoolStrategy::Weighted,
+            &[("a", 3), ("b", 1)],
+            one_attempt(Duration::from_secs(30)),
+        );
+        let (engine, bus) = build_engine_caching(
+            members,
+            vec![pool],
+            MemoryCache::new(Duration::from_secs(60), 16),
+        );
+
+        let shared = || saying("copies", "shared", keyed.then_some("key"), stream);
+        let (first, second) = if joins {
+            futures::future::join(
+                answered_by(engine.clone(), shared()),
+                answered_by(engine.clone(), shared()),
+            )
+            .await
+        } else {
+            (
+                answered_by(engine.clone(), shared()).await,
+                answered_by(engine.clone(), shared()).await,
+            )
+        };
+        assert_eq!(
+            [first, second],
+            ["from-a"; 2],
+            "{copied}: both requests are answered, and alike"
+        );
+        assert_eq!(
+            served_copies(&bus),
+            1,
+            "{copied}: one of the two was served as a copy"
+        );
+
+        let mut after = Vec::new();
+        for prompt in ["one", "two", "three"] {
+            after.push(answered_by(engine.clone(), saying("copies", prompt, None, stream)).await);
+        }
+        assert_eq!(
+            after,
+            ["from-a", "from-b", "from-a"],
+            "{copied}: the turns run on from where the original left them"
         );
     }
 }
