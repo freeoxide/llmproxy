@@ -361,17 +361,18 @@ pub fn billed_cost(usage: &Usage, pricing: Option<&ModelPricing>) -> Option<Cost
 
 /// Slots 6 and 8 for one request: the token estimate, the context-window
 /// preflight (plan 05 step 8) and the admission reservation against the
-/// member the ladder will try first — cooldown reorder included, so the
-/// concurrency slot starts on the member that will actually serve (plan 05
-/// step 4). Cache hits never reach here, so they are neither preflighted
-/// nor charged.
+/// member the ladder will try first — cooldown reorder and pool strategy
+/// included, so the pricing and the concurrency slot start on the member
+/// that will actually serve (plan 05 step 4). `order` is the ladder's
+/// candidate order, settled once per request before this. Cache hits never
+/// reach here, so they are neither preflighted nor charged.
 async fn admit(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
     plan: &RoutePlan,
+    order: &[usize],
 ) -> Result<AdmissionTicket, EngineError> {
-    let first = ordered_candidates(inner, plan, OffsetDateTime::now_utc())
-        .await
+    let first = order
         .first()
         .and_then(|index| plan.candidates.get(*index))
         .or_else(|| plan.candidates.first());
@@ -510,31 +511,6 @@ impl Ladder {
             Some(first) if first != member => strip_provider_bound_state(&req.core),
             _ => req.core.clone(),
         }
-    }
-}
-
-/// The candidate order the ladder walks (plan 04 step 9): members past their
-/// cooldown first in configured order; when every member is cooling, the
-/// configured order stands — cooldowns reorder, they never refuse service.
-async fn ordered_candidates(
-    inner: &EngineInner,
-    plan: &RoutePlan,
-    now: OffsetDateTime,
-) -> Vec<usize> {
-    let mut available = Vec::new();
-    for (index, candidate) in plan.candidates.iter().enumerate() {
-        if inner
-            .health
-            .provider_available(&candidate.target.provider_name, now)
-            .await
-        {
-            available.push(index);
-        }
-    }
-    if available.is_empty() {
-        (0..plan.candidates.len()).collect()
-    } else {
-        available
     }
 }
 
@@ -1139,7 +1115,17 @@ async fn run_once_attempt(
     // provider still billed (a guard-rejected response) charges its usage.
     // An admission refusal reaches the followers as itself (402/429/…), not
     // through the lead drop backstop's internal error.
-    let ticket = match admit(inner, req, &plan).await {
+    // The candidate order is settled here, once per request: the reservation
+    // is made against the member that will serve, and a pool's strategy
+    // takes one step whether the request then succeeds or not.
+    let order = crate::ordering::candidate_order(
+        inner,
+        session_id_of(req).as_deref(),
+        &plan,
+        OffsetDateTime::now_utc(),
+    )
+    .await;
+    let ticket = match admit(inner, req, &plan, &order).await {
         Ok(ticket) => ticket,
         Err(error) => {
             if let Some(lead) = lead {
@@ -1154,7 +1140,7 @@ async fn run_once_attempt(
     // below, which settle explicitly.
     let mut settle_guard = UnsettledLeaseGuard::new(Arc::clone(&inner.admission), &ticket);
 
-    match run_ladder_once(inner, req, plan, &ticket, &cache_key).await {
+    match run_ladder_once(inner, req, plan, order, &ticket, &cache_key).await {
         Ok(response) => {
             // run_ladder_once settled on success (slot 13) before
             // returning; dropping here must not settle twice.
@@ -1190,7 +1176,8 @@ async fn run_once_attempt(
 }
 
 /// Slots 7-13 of the non-streaming lifecycle against a reserved ticket: the
-/// attempt loop (plan 04 steps 1-5). The success path settles the ticket;
+/// attempt loop (plan 04 steps 1-5), walking `order` — the candidate order
+/// the reservation was made against. The success path settles the ticket;
 /// every failure propagates to [`run_once`], which settles it as failed
 /// (with the billed usage when the failure carries one).
 #[expect(
@@ -1203,6 +1190,7 @@ async fn run_ladder_once(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
     plan: RoutePlan,
+    order: Vec<usize>,
     ticket: &AdmissionTicket,
     cache_key: &CacheKey<'_>,
 ) -> Result<EngineResponse, LadderFailure> {
@@ -1223,7 +1211,7 @@ async fn run_ladder_once(
         deadline: ladder_deadline(inner, &plan, req.start),
         seq: 0,
         first_member: None,
-        order: ordered_candidates(inner, &plan, OffsetDateTime::now_utc()).await,
+        order,
         request_id: req.request_id.clone(),
         current_credential: None,
         plan,
@@ -1687,7 +1675,17 @@ async fn execute_stream_attempt(
     // An admission refusal reaches the joiners as itself (402/429/…), not
     // through the lead drop backstop's internal error — same rule as the
     // non-streaming path.
-    let ticket = match admit(&inner, &req, &plan).await {
+    // The candidate order is settled here, once per request, as in
+    // [`run_once_attempt`]: the task below walks the order the reservation
+    // was made against.
+    let order = crate::ordering::candidate_order(
+        &inner,
+        session_id_of(&req).as_deref(),
+        &plan,
+        OffsetDateTime::now_utc(),
+    )
+    .await;
+    let ticket = match admit(&inner, &req, &plan, &order).await {
         Ok(ticket) => ticket,
         Err(error) => {
             emit_response_failed(
@@ -1719,6 +1717,7 @@ async fn execute_stream_attempt(
         Arc::clone(&inner),
         req,
         plan,
+        order,
         ticket,
         first_byte_tx,
         Arc::clone(&failure_recorded),
@@ -2023,6 +2022,7 @@ fn build_core_event_stream(
     inner: Arc<EngineInner>,
     req: EngineRequest,
     plan: RoutePlan,
+    order: Vec<usize>,
     ticket: AdmissionTicket,
     first_byte_tx: tokio::sync::oneshot::Sender<FirstByteResult>,
     failure_recorded: Arc<AtomicBool>,
@@ -2051,7 +2051,7 @@ fn build_core_event_stream(
                     deadline: ladder_deadline(&inner, &plan, req.start),
                     seq: 0,
                     first_member: None,
-                    order: ordered_candidates(&inner, &plan, OffsetDateTime::now_utc()).await,
+                    order,
                     request_id: req.request_id.clone(),
                     current_credential: None,
                     plan,

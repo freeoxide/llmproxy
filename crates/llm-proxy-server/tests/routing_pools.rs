@@ -14,8 +14,8 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use llm_proxy_adapters::ProviderAdapterRegistry;
 use llm_proxy_core::{
-    AppConfig, AuthStyle, BareV1Config, PoolConfig, ProviderAdapterConfig, ProviderConfig,
-    ProviderRegistry, ProviderRoutesConfig, RetryConfig, ServerConfig,
+    AppConfig, AuthStyle, BareV1Config, PoolConfig, PoolStrategy, ProviderAdapterConfig,
+    ProviderConfig, ProviderRegistry, ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
 use llm_proxy_server::{AppState, BuildInfo, build_router};
 use llm_proxy_storage::{EventBus, ProxyEvent, RecordingBus};
@@ -188,6 +188,8 @@ async fn a_pool_route_survives_its_first_members_429_over_http() {
         vec![PoolConfig {
             name: "team".to_owned(),
             members: vec!["limited".to_owned(), "healthy".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: ladder(),
             affinity: Default::default(),
             health: Default::default(),
@@ -234,6 +236,8 @@ async fn an_exhausted_pool_carries_the_retry_terminality_signals() {
         vec![PoolConfig {
             name: "limited".to_owned(),
             members: vec!["first".to_owned(), "second".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: ladder(),
             affinity: Default::default(),
             health: Default::default(),
@@ -435,6 +439,8 @@ async fn bare_v1_resolves_a_model_to_a_pool_when_enabled() {
         vec![PoolConfig {
             name: "team".to_owned(),
             members: vec!["limited".to_owned(), "healthy".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: ladder(),
             affinity: Default::default(),
             health: Default::default(),
@@ -463,4 +469,81 @@ async fn bare_v1_resolves_a_model_to_a_pool_when_enabled() {
         .filter(|event| matches!(event, ProxyEvent::AttemptCompleted(_)))
         .count();
     assert_eq!(attempt_rows, 2);
+}
+
+/// A 200 whose text names the member that served it.
+fn tagged_body(tag: &str) -> String {
+    format!(
+        r#"{{"id":"msg_{tag}","type":"message","role":"assistant","content":[{{"type":"text","text":"from-{tag}"}}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","stop_sequence":null,"usage":{{"input_tokens":10,"output_tokens":4}}}}"#
+    )
+}
+
+async fn spawn_tagged_upstream(tag: &'static str) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake upstream");
+    let addr = listener.local_addr().expect("addr");
+    let router = Router::new().route(
+        "/{*path}",
+        post(move || async move {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                tagged_body(tag),
+            )
+        }),
+    );
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, router).await {
+            tracing::trace!(%error, "fake upstream stopped");
+        }
+    });
+    format!("http://{addr}/v1/messages")
+}
+
+#[tokio::test]
+async fn a_rotate_pool_takes_its_turns_over_http() {
+    let first = spawn_tagged_upstream("first").await;
+    let second = spawn_tagged_upstream("second").await;
+    let state = state_with(
+        vec![member("first", first), member("second", second)],
+        vec![PoolConfig {
+            name: "turns".to_owned(),
+            members: vec!["first".to_owned(), "second".to_owned()],
+            strategy: PoolStrategy::Rotate,
+            weights: Default::default(),
+            retry: ladder(),
+            affinity: Default::default(),
+            health: Default::default(),
+        }],
+        BareV1Config::default(),
+        Arc::new(RecordingBus::new()),
+    );
+    let app = build_router(state);
+
+    let mut served = Vec::new();
+    for _ in 0..4 {
+        let response = app
+            .clone()
+            .oneshot(messages_request(
+                "/providers/turns/v1/messages",
+                "claude-sonnet-4-6",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        let member = ["first", "second"]
+            .into_iter()
+            .find(|member| body.contains(&format!("from-{member}")));
+        served.push(member.unwrap_or_else(|| panic!("a member's body, got {body}")));
+    }
+    assert_eq!(
+        served,
+        ["first", "second", "first", "second"],
+        "the strategy set on the pool reaches the engine the server runs"
+    );
 }

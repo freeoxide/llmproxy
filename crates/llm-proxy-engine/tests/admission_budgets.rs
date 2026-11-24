@@ -18,8 +18,8 @@ use axum::routing::post;
 use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
     AppConfig, AuthStyle, ClientKeySpec, KeyBudgetConfig, KeyWindowLimits, PoolConfig,
-    ProviderAdapterConfig, ProviderConcurrencyConfig, ProviderConfig, ProviderRegistry,
-    ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
+    PoolStrategy, ProviderAdapterConfig, ProviderConcurrencyConfig, ProviderConfig,
+    ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
 use llm_proxy_engine::{
     Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, Cache, CacheEntry, CacheKey,
@@ -603,6 +603,8 @@ async fn capped_spare_pool() -> (
         vec![PoolConfig {
             name: "pooled".to_owned(),
             members: vec!["flaky".to_owned(), "spare".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: RetryConfig {
                 max_attempts: 1,
                 backoff: Duration::from_millis(5),
@@ -720,6 +722,136 @@ async fn a_streaming_pool_failover_respects_the_serving_members_concurrency_cap(
 
     release.send_replace(true);
     first.await.expect("held request joins");
+}
+
+/// A `rotate` pool whose first member is capped at one in-flight request and
+/// parked on a gated upstream; its second member is `quick`.
+async fn turned_capped_pool(
+    quick: Router,
+) -> (
+    llm_proxy_engine::Engine,
+    Arc<tokio::sync::watch::Sender<bool>>,
+    Arc<AtomicUsize>,
+) {
+    let release = Arc::new(tokio::sync::watch::Sender::new(false));
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    let parked = spawn_upstream(upstream_held_counting(
+        Arc::new(release.subscribe()),
+        Arc::clone(&arrivals),
+    ))
+    .await;
+    let quick = spawn_upstream(quick).await;
+    let registry = ProviderRegistry::from_parts(
+        vec![
+            pool_member(
+                "parked",
+                parked,
+                Some(ProviderConcurrencyConfig {
+                    total: Some(1),
+                    models: HashMap::new(),
+                }),
+            ),
+            pool_member("quick", quick, None),
+        ],
+        vec![PoolConfig {
+            name: "turned".to_owned(),
+            members: vec!["parked".to_owned(), "quick".to_owned()],
+            strategy: PoolStrategy::Rotate,
+            weights: Default::default(),
+            retry: RetryConfig {
+                max_attempts: 1,
+                backoff: Duration::from_millis(5),
+                cooldown: Duration::ZERO,
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            affinity: Default::default(),
+            health: Default::default(),
+        }],
+    )
+    .expect("registry with pool");
+    let admission = Arc::new(PolicyAdmission::from_config(
+        &llm_proxy_core::AuthConfig::default(),
+        &registry,
+    ));
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+        .build()
+        .expect("engine");
+    (engine, release, arrivals)
+}
+
+/// One request parks on the capped member of a `rotate` pool; a second,
+/// streaming when `stream`, takes the pool's next turn and must be reserved
+/// on the member that serves it.
+async fn assert_reservation_follows_the_turn(quick: Router, stream: bool) {
+    let (engine, release, arrivals) = turned_capped_pool(quick).await;
+
+    // The pool's first turn is "parked": its request holds the member's one
+    // in-flight slot.
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .execute(pool_engine_request("turned", "one", false))
+                .await
+                .expect("held request completes after release")
+        }
+    });
+    await_arrivals(&arrivals, 1).await;
+
+    // The second turn is "quick", and the reservation is made there. One
+    // made on the plan's first member would meet "parked"'s taken slot and
+    // refuse the request before it reaches "quick".
+    let answers_at_once = Duration::from_secs(5);
+    let second = if stream {
+        match tokio::time::timeout(
+            answers_at_once,
+            engine.execute_stream(pool_engine_request("turned", "two", true)),
+        )
+        .await
+        .expect("quick commits at once")
+        {
+            Ok(stream) => {
+                let mut tail = stream.tail;
+                while futures::StreamExt::next(&mut tail).await.is_some() {}
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        tokio::time::timeout(
+            answers_at_once,
+            engine.execute(pool_engine_request("turned", "two", false)),
+        )
+        .await
+        .expect("quick answers at once")
+        .map(|_| ())
+    };
+    assert!(
+        second.is_ok(),
+        "the request is reserved on the member that serves it: {second:?}"
+    );
+    assert_eq!(
+        arrivals.load(Ordering::SeqCst),
+        1,
+        "no second request reached the capped member"
+    );
+
+    release.send_replace(true);
+    first.await.expect("held request joins");
+}
+
+#[tokio::test]
+async fn a_pools_reservation_is_made_on_the_member_its_strategy_picks() {
+    assert_reservation_follows_the_turn(upstream_always_ok(), false).await;
+}
+
+#[tokio::test]
+async fn a_pools_stream_reservation_is_made_on_the_member_its_strategy_picks() {
+    assert_reservation_follows_the_turn(upstream_stream_in_one_body(), true).await;
 }
 
 #[tokio::test]

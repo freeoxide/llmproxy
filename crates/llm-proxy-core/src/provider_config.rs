@@ -575,6 +575,29 @@ pub struct PoolHealthConfig {
     pub probe_interval: Option<Duration>,
 }
 
+/// How a pool chooses the member a request starts on (plan 04 step 4).
+///
+/// A member still cooling down is left out while another can serve, and a
+/// session a sticky pool is pinned to stays on its member. `rotate` and
+/// `weighted` keep a turn and running weights in the engine, which start
+/// afresh at a reload or a restart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PoolStrategy {
+    /// The members in their configured order: the first healthy one serves.
+    #[default]
+    Ordered,
+    /// Each request starts one healthy member further along, in configured
+    /// order.
+    Rotate,
+    /// Smooth weighted round robin: a member takes a share of the requests
+    /// matching its weight, spread out rather than in bursts. A sticky
+    /// pool charges a pinned request to the pinned member, and the picks
+    /// after it make up the difference, so they can run longer than a
+    /// weight.
+    Weighted,
+}
+
 /// A named pool of providers served at `/providers/{pool}/v1/...`
 /// (plan 04 step 4, conflict 1): fallback inside the pool, same URL shape as
 /// a single provider. A pool name may not collide with a provider name.
@@ -586,6 +609,13 @@ pub struct PoolConfig {
     /// Member provider names, in failover order. Duplicates and unknown
     /// names are rejected at config validation.
     pub members: Vec<String>,
+    /// How a request picks the member it starts on. Default `ordered`.
+    #[serde(default)]
+    pub strategy: PoolStrategy,
+    /// Each member's weight under `strategy = "weighted"`, by member name.
+    /// A member without an entry weighs 1.
+    #[serde(default)]
+    pub weights: HashMap<String, u32>,
     /// Retry ladder applied to the pool and inherited as the per-member
     /// attempt policy.
     #[serde(default)]
@@ -3060,9 +3090,10 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
 }
 
 /// Validates one pool definition in isolation: non-empty name and members,
-/// no duplicate members, a valid retry ladder. Membership and name collisions
-/// with providers are checked by [`validate_registry_pools`], which sees both
-/// sets.
+/// no duplicate members, a valid retry ladder, and weights that name
+/// members and are set only under `strategy = "weighted"`. Membership and
+/// name collisions with providers are checked by [`validate_registry_pools`],
+/// which sees both sets.
 ///
 /// # Errors
 ///
@@ -3109,6 +3140,30 @@ pub(crate) fn validate_pool_config_against(
         if !known_providers.is_empty() && !known_providers.iter().any(|p| p == member) {
             return Err(invalid(format!(
                 "member \"{member}\" is not a configured provider"
+            )));
+        }
+    }
+    if pool.strategy != PoolStrategy::Weighted && !pool.weights.is_empty() {
+        return Err(invalid(
+            "weights are set, but only read under strategy = \"weighted\"".to_owned(),
+        ));
+    }
+    // A map iterates in no fixed order: the lowest name that is no member is
+    // reported, then the members are read in theirs.
+    let outsider = pool
+        .weights
+        .keys()
+        .filter(|name| !pool.members.contains(name))
+        .min();
+    if let Some(member) = outsider {
+        return Err(invalid(format!(
+            "weight is set for \"{member}\", which is not a member"
+        )));
+    }
+    for member in &pool.members {
+        if pool.weights.get(member) == Some(&0) {
+            return Err(invalid(format!(
+                "weight of \"{member}\" must be at least 1"
             )));
         }
     }
@@ -5992,5 +6047,125 @@ db_host = "postgres.example"
             !debug.contains("super-secret-admin-token"),
             "Debug must redact the admin token, got: {debug}"
         );
+    }
+
+    /// The `[pool]` file of a two-member pool, followed by the settings a
+    /// test varies.
+    fn pool_file(settings: &str) -> Result<PoolConfig, toml::de::Error> {
+        toml::from_str::<PoolFile>(&format!(
+            "[pool]\nname = \"both\"\nmembers = [\"alpha\", \"beta\"]\n{settings}"
+        ))
+        .map(|file| file.pool)
+    }
+
+    /// What pool validation rejects in `settings`, or panics when it does
+    /// not.
+    fn pool_problem(settings: &str) -> String {
+        let pool = pool_file(settings).expect("the settings parse");
+        match validate_pool_config(&pool) {
+            Err(ConfigValidationError::InvalidPool { pool, message }) if pool == "both" => message,
+            other => panic!("expected InvalidPool for \"both\", got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pool_file_without_strategy_parses_as_ordered() {
+        let pool = pool_file("").expect("a file with neither setting parses");
+        assert_eq!(
+            pool.strategy,
+            PoolStrategy::Ordered,
+            "a pool that names no strategy keeps the failover order"
+        );
+        assert!(pool.weights.is_empty());
+        validate_pool_config(&pool).expect("valid without the settings");
+    }
+
+    #[test]
+    fn an_unknown_strategy_is_rejected_with_the_allowed_names() {
+        const ALLOWED: [(&str, PoolStrategy); 3] = [
+            ("ordered", PoolStrategy::Ordered),
+            ("rotate", PoolStrategy::Rotate),
+            ("weighted", PoolStrategy::Weighted),
+        ];
+        for (name, strategy) in ALLOWED {
+            let pool =
+                pool_file(&format!("strategy = \"{name}\"\n")).expect("a named strategy parses");
+            assert_eq!(pool.strategy, strategy, "{name}");
+        }
+
+        let error = pool_file("strategy = \"shuffled\"\n")
+            .expect_err("a strategy outside the allowed names is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown variant `shuffled`"),
+            "the error names what was written: {message}"
+        );
+        for (name, _) in ALLOWED {
+            assert!(
+                message.contains(&format!("`{name}`")),
+                "the error lists {name} among the allowed names: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn weights_naming_a_non_member_or_set_with_another_strategy_are_rejected() {
+        assert!(
+            pool_problem("strategy = \"weighted\"\nweights = { alpha = 3, ghost = 1 }\n")
+                .contains("\"ghost\""),
+            "a weight may only name a member"
+        );
+        assert!(
+            pool_problem("strategy = \"weighted\"\nweights = { alpha = 0 }\n")
+                .contains("at least 1"),
+            "a member cannot be weighed out of the pool"
+        );
+        for other in ["ordered", "rotate"] {
+            assert!(
+                pool_problem(&format!(
+                    "strategy = \"{other}\"\nweights = {{ alpha = 3 }}\n"
+                ))
+                .contains("strategy = \"weighted\""),
+                "weights under {other} say where they are read"
+            );
+        }
+
+        let weighted =
+            pool_file("strategy = \"weighted\"\n\n[pool.weights]\nalpha = 3\nbeta = 1\n")
+                .expect("a weights table parses");
+        assert_eq!(
+            weighted.weights,
+            HashMap::from([("alpha".to_owned(), 3), ("beta".to_owned(), 1)])
+        );
+        validate_pool_config(&weighted).expect("a weighted pool with member weights is valid");
+        let rotate = pool_file("strategy = \"rotate\"\n").expect("rotate parses");
+        validate_pool_config(&rotate).expect("a pool that names no weights is valid");
+    }
+
+    #[test]
+    fn the_weight_an_error_names_does_not_depend_on_the_maps_order() {
+        // Two weights naming no member, then two members weighed out: with
+        // more than one broken weight, the one named must not follow the
+        // map's iteration order.
+        for (settings, named) in [
+            (
+                "strategy = \"weighted\"\n\n[pool.weights]\nghost = 1\nalien = 1\n",
+                "weight is set for \"alien\", which is not a member",
+            ),
+            (
+                "strategy = \"weighted\"\n\n[pool.weights]\nbeta = 0\nalpha = 0\n",
+                "weight of \"alpha\" must be at least 1",
+            ),
+        ] {
+            let mut reported = std::collections::BTreeSet::new();
+            for _ in 0..16 {
+                reported.insert(pool_problem(settings));
+            }
+            assert_eq!(
+                reported.iter().map(String::as_str).collect::<Vec<_>>(),
+                [named],
+                "every parse builds a fresh map, and all of them must name the same weight"
+            );
+        }
     }
 }

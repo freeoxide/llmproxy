@@ -348,4 +348,73 @@ enabled = true
             "the validate error names the section and the unknown target: {message}"
         );
     }
+
+    #[test]
+    fn cmd_validate_rejects_a_pool_strategy_outside_the_allowed_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            dir.path().join("providers/alpha.toml"),
+            r#"[provider]
+name = "alpha"
+api_key = "k"
+auth_style = "bearer"
+
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "https://api.example.com/v1/chat/completions"
+
+[provider.routes]
+chat_completions = "chat"
+"#,
+        )
+        .unwrap();
+        let pool = dir.path().join("providers/both.toml");
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            r#"[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "t"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &pool,
+            r#"[pool]
+name = "both"
+members = ["alpha"]
+strategy = "shuffled"
+"#,
+        )
+        .unwrap();
+        let err = cmd_validate(Some(&config))
+            .expect_err("a strategy outside the allowed names is a configuration error");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("shuffled")
+                && ["ordered", "rotate", "weighted"]
+                    .iter()
+                    .all(|name| message.contains(name)),
+            "the validate error names what was written and what is allowed: {message}"
+        );
+
+        std::fs::write(
+            &pool,
+            r#"[pool]
+name = "both"
+members = ["alpha"]
+strategy = "weighted"
+
+[pool.weights]
+alpha = 3
+"#,
+        )
+        .unwrap();
+        cmd_validate(Some(&config)).expect("a named strategy with member weights validates");
+    }
 }

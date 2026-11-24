@@ -841,6 +841,8 @@ members = [{members}]
         let pool = PoolConfig {
             name: "clash".to_owned(),
             members: vec!["clash".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: Default::default(),
             affinity: Default::default(),
             health: Default::default(),
@@ -854,6 +856,8 @@ members = [{members}]
         let pool = PoolConfig {
             name: "empty".to_owned(),
             members: vec![],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: Default::default(),
             affinity: Default::default(),
             health: Default::default(),

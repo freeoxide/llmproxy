@@ -67,8 +67,12 @@ pub struct RouteQuery<'a> {
 pub struct RoutePlan {
     /// The route the client addressed: a provider name or a pool name.
     pub route: String,
-    /// Candidate targets in failover order. A direct provider route has
-    /// exactly one; a pool has one per member.
+    /// Candidate targets in configured failover order, the member a sticky
+    /// session is pinned to first. A direct provider route has exactly one;
+    /// a pool has one per member. The engine leaves out members still in a
+    /// cooldown (when every member is cooling this order stands) and applies
+    /// the pool's strategy over the rest, so the order the ladder walks can
+    /// differ from this one.
     pub candidates: Vec<ResolvedTarget>,
     /// The retry/failover ladder for this route: attempts per member, one
     /// deadline across all attempts, and the streaming hold budget.

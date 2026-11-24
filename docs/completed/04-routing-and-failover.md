@@ -61,8 +61,9 @@ Add pools, retries and failover on top of the routing decision in the
   durations; the ladder consumes it through `next_wait` for backoff and
   cooldown decisions.
 - Pools live in `[pool.*]` config and serve `/providers/{pool}/v1/...`:
-  config validation rejects a duplicate member, an empty member list and a
-  pool name colliding with a provider (`validate_pool_config_against`,
+  config validation rejects a duplicate member, an empty member list, a
+  weight that names a non-member or is set without `strategy = "weighted"`,
+  and a pool name colliding with a provider (`validate_pool_config_against`,
   `provider_registry.rs`), and every attempt of a pool's ladder writes its
   own `AttemptCompleted` row — `pool_survives_a_429…`, `…a_5xx_then_a_
   connect_error…` and `a_direct_provider_route_never_fails_over…`
@@ -115,6 +116,42 @@ Add pools, retries and failover on top of the routing decision in the
   `a_direct_route_does_not_pin_the_session`,
   `refuse_policy_holds_when_the_pinned_member_is_already_cooling`). A
   provider switch strips provider-bound state (`strip_provider_bound_state`).
+- A pool's `strategy` picks the member a request starts on: `ordered` (the
+  default: the failover order), `rotate` (each request starts one healthy
+  member further along) or `weighted` (smooth weighted round robin by each
+  member's `weights` entry; a member without one weighs 1). A pool file
+  without the setting parses as ordered
+  (`a_pool_file_without_strategy_parses_as_ordered`), and a name outside
+  those three is a configuration error
+  (`an_unknown_strategy_is_rejected_with_the_allowed_names`,
+  `cmd_validate_rejects_a_pool_strategy_outside_the_allowed_names`), in
+  `crates/llm-proxy-core/src/provider_config.rs` and
+  `apps/llm-proxy/src/commands/validate.rs`.
+- Members still cooling down are left out under every strategy while
+  another can serve, and failover walks the rest
+  (`a_cooling_member_is_skipped_under_every_strategy`,
+  `failover_works_under_every_strategy`). Under `weighted` the members left
+  share the requests by their own weights, and the one that cooled takes its
+  share when it is back (`weighted_keeps_to_the_weights_while_a_member_cools`).
+  A sticky pool's pinned session stays on its member, in a request and in a
+  stream, under strip and under refuse: under `rotate` its request takes no
+  turn, under `weighted` it pays the round
+  (`a_pinned_session_stays_on_its_member_under_rotate`,
+  `a_pinned_session_stays_on_its_member_in_a_stream_under_rotate`), and a
+  pin does not reach a pool that is not sticky
+  (`a_pin_does_not_reach_a_rotate_pool_that_is_not_sticky`). The turn and
+  the running weights live in the engine and start afresh at a reload. One
+  request sweeps health once (`a_request_sweeps_health_once_per_member`), a
+  stream takes one turn like a request
+  (`a_stream_takes_the_pools_turn_like_any_other_request`), and the
+  reservation is made against the member that serves
+  (`a_pools_reservation_is_made_on_the_member_its_strategy_picks` and
+  `a_pools_stream_reservation_is_made…` in
+  `crates/llm-proxy-engine/tests/admission_budgets.rs`). The spread is
+  `rotate_spreads_requests_evenly_over_healthy_members` (30 of 90 per member
+  of three) and `weighted_follows_the_member_weights` (30 and 10 at 3:1),
+  all in `crates/llm-proxy-engine/tests/pools_and_failover.rs`, and
+  `a_rotate_pool_takes_its_turns_over_http` in `routing_pools.rs`.
 - Bare `/v1/*` is off by default and 404s while off
   (`bare_v1_routes_return_404_when_left_off`); enabled it resolves a model
   to a provider or pool and runs the same failover

@@ -5,9 +5,12 @@
 
 #![cfg(test)]
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
@@ -16,7 +19,7 @@ use axum::routing::post;
 use futures::StreamExt;
 use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
-    AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, PoolConfig,
+    AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, PoolConfig, PoolStrategy,
     ProviderAdapterConfig, ProviderConfig, ProviderRegistry, ProviderRouteKind,
     ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
@@ -323,10 +326,91 @@ fn pool(
     PoolConfig {
         name: name.to_owned(),
         members: members.into_iter().map(str::to_owned).collect(),
+        strategy: Default::default(),
+        weights: Default::default(),
         retry,
         affinity,
         health: Default::default(),
     }
+}
+
+/// [`pool`] routed by `strategy`, reading `weights` under `weighted`.
+fn routed(
+    name: &str,
+    members: &[&str],
+    strategy: PoolStrategy,
+    weights: &[(&str, u32)],
+    retry: RetryConfig,
+) -> PoolConfig {
+    let mut config = pool(name, members.to_vec(), retry, Default::default());
+    config.strategy = strategy;
+    config.weights = weights
+        .iter()
+        .map(|(member, weight)| ((*member).to_owned(), *weight))
+        .collect();
+    config
+}
+
+/// One attempt per member, then a `cooldown` after a transient failure.
+fn one_attempt(cooldown: Duration) -> RetryConfig {
+    RetryConfig {
+        max_attempts: 1,
+        backoff: Duration::from_millis(5),
+        cooldown,
+        total_timeout: Duration::ZERO,
+        hold: Duration::ZERO,
+    }
+}
+
+/// Members named and tagged `tags`; the one at each position fails its first
+/// `fail_first` calls there with a 500. Returns the members and the counter
+/// of calls each one took.
+async fn tagged_members(
+    tags: &[&'static str],
+    fail_first: &[u32],
+) -> (Vec<ProviderConfig>, Vec<Arc<std::sync::Mutex<u32>>>) {
+    let mut members = Vec::new();
+    let mut calls = Vec::new();
+    for (tag, fail_first) in tags.iter().zip(fail_first) {
+        let (router, calls_on_member) = upstream_tagged(tag, *fail_first);
+        members.push(member(tag, spawn_upstream(router).await, None));
+        calls.push(calls_on_member);
+    }
+    (members, calls)
+}
+
+fn call_counts(calls: &[Arc<std::sync::Mutex<u32>>]) -> Vec<u32> {
+    calls
+        .iter()
+        .map(|calls| *calls.lock().expect("call counter"))
+        .collect()
+}
+
+/// Who served each of `requests` sequential requests to `route`.
+async fn served_by(engine: &Engine, route: &str, requests: usize) -> Vec<String> {
+    let mut served = Vec::with_capacity(requests);
+    for _ in 0..requests {
+        let response = engine
+            .execute(engine_request(route, false))
+            .await
+            .expect("served");
+        served.push(response_text(&response));
+    }
+    served
+}
+
+/// Waits until `cooldowns` no longer holds `member` out.
+async fn await_cooldown(cooldowns: &CooldownStore, member: &str) {
+    for _ in 0..200 {
+        if cooldowns
+            .provider_available(member, time::OffsetDateTime::now_utc())
+            .await
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{member} is still cooling after two seconds");
 }
 
 fn ladder_retry() -> RetryConfig {
@@ -1618,6 +1702,8 @@ async fn the_health_probe_clears_a_members_cooldown_when_it_recovers() {
         vec![PoolConfig {
             name: "probing".to_owned(),
             members: vec!["probed".to_owned(), "spare".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: RetryConfig {
                 max_attempts: 1,
                 backoff: Duration::from_millis(5),
@@ -2365,4 +2451,622 @@ async fn a_spent_last_member_ends_a_pool_like_any_other_last_failure() {
     assert_eq!(rows.len(), 3, "{rows:?}");
     assert_eq!(rows[2].provider, "spent");
     assert_eq!(rows[2].http_status, Some(429));
+}
+
+/// How many of `served` each answer appears in.
+fn tally(served: &[String]) -> HashMap<&str, usize> {
+    let mut tally = HashMap::new();
+    for answer in served {
+        *tally.entry(answer.as_str()).or_default() += 1;
+    }
+    tally
+}
+
+/// Who served each of `requests` sequential requests to `route`, as counted
+/// by the text of the answer.
+async fn served_counts(engine: &Engine, route: &str, requests: usize) -> HashMap<String, usize> {
+    let served = served_by(engine, route, requests).await;
+    tally(&served)
+        .into_iter()
+        .map(|(answer, count)| (answer.to_owned(), count))
+        .collect()
+}
+
+#[tokio::test]
+async fn rotate_spreads_requests_evenly_over_healthy_members() {
+    let (members, _) = tagged_members(&["a", "b", "c"], &[0, 0, 0]).await;
+    let (engine, _) = build_engine(
+        members,
+        vec![routed(
+            "turn",
+            &["a", "b", "c"],
+            PoolStrategy::Rotate,
+            &[],
+            one_attempt(Duration::from_secs(30)),
+        )],
+    );
+
+    let served = served_counts(&engine, "turn", 90).await;
+    assert_eq!(
+        served,
+        HashMap::from([
+            ("from-a".to_owned(), 30),
+            ("from-b".to_owned(), 30),
+            ("from-c".to_owned(), 30)
+        ]),
+        "ninety requests, thirty per member"
+    );
+}
+
+#[tokio::test]
+async fn weighted_follows_the_member_weights() {
+    let (members, _) = tagged_members(&["a", "b"], &[0, 0]).await;
+    let (engine, _) = build_engine(
+        members,
+        vec![routed(
+            "shares",
+            &["a", "b"],
+            PoolStrategy::Weighted,
+            &[("a", 3), ("b", 1)],
+            one_attempt(Duration::from_secs(30)),
+        )],
+    );
+
+    let served = served_counts(&engine, "shares", 40).await;
+    assert_eq!(
+        served,
+        HashMap::from([("from-a".to_owned(), 30), ("from-b".to_owned(), 10)]),
+        "a member weighing 3 takes three requests for every one of the member weighing 1"
+    );
+}
+
+#[tokio::test]
+async fn a_cooling_member_is_skipped_under_every_strategy() {
+    // a fails its first call; b and c always serve. Under `weighted` a and b
+    // weigh 3 and c 1, so the first pick is still a.
+    for (strategy, weights) in [
+        (PoolStrategy::Ordered, vec![]),
+        (PoolStrategy::Rotate, vec![]),
+        (PoolStrategy::Weighted, vec![("a", 3), ("b", 3), ("c", 1)]),
+    ] {
+        let (members, calls) = tagged_members(&["a", "b", "c"], &[1, 0, 0]).await;
+        let cooldowns = Arc::new(CooldownStore::new());
+        let pool = routed(
+            "cooling",
+            &["a", "b", "c"],
+            strategy,
+            &weights,
+            one_attempt(Duration::from_millis(300)),
+        );
+        let (engine, _) = build_engine_on(
+            members,
+            vec![pool],
+            Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+        );
+
+        let served = served_by(&engine, "cooling", 6).await;
+        assert_eq!(
+            served.first().map(String::as_str),
+            Some("from-b"),
+            "{strategy:?}: the request that met a's 500 is served by the next member"
+        );
+        assert_eq!(
+            call_counts(&calls)[0],
+            1,
+            "{strategy:?}: a takes no request while it cools down"
+        );
+        assert!(
+            !cooldowns
+                .provider_available("a", time::OffsetDateTime::now_utc())
+                .await,
+            "the later requests ran inside a's cooldown"
+        );
+
+        await_cooldown(&cooldowns, "a").await;
+        served_by(&engine, "cooling", 12).await;
+        assert!(
+            call_counts(&calls)[0] >= 2,
+            "{strategy:?}: a serves again once its cooldown has passed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn weighted_keeps_to_the_weights_while_a_member_cools() {
+    // a fails its first call and weighs what b does; c weighs 1.
+    let (members, calls) = tagged_members(&["a", "b", "c"], &[1, 0, 0]).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let pool = routed(
+        "cooling",
+        &["a", "b", "c"],
+        PoolStrategy::Weighted,
+        &[("a", 3), ("b", 3), ("c", 1)],
+        one_attempt(Duration::from_millis(300)),
+    );
+    let (engine, _) = build_engine_on(
+        members,
+        vec![pool],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    // a's 500 meets the pool's first request and b serves it; the four after
+    // it run inside a's cooldown.
+    let served = served_by(&engine, "cooling", 5).await;
+    assert_eq!(
+        served.first().map(String::as_str),
+        Some("from-b"),
+        "the request that met a's 500 fails over"
+    );
+    assert_eq!(
+        tally(&served[1..]),
+        HashMap::from([("from-b", 3), ("from-c", 1)]),
+        "while a cools, b and c share the requests by their own weights"
+    );
+    assert_eq!(
+        call_counts(&calls)[0],
+        1,
+        "a takes no request while it cools down"
+    );
+    assert!(
+        !cooldowns
+            .provider_available("a", time::OffsetDateTime::now_utc())
+            .await,
+        "the later requests ran inside a's cooldown"
+    );
+
+    await_cooldown(&cooldowns, "a").await;
+    let back = served_by(&engine, "cooling", 7).await;
+    assert_eq!(
+        tally(&back),
+        HashMap::from([("from-a", 3), ("from-b", 3), ("from-c", 1)]),
+        "a takes its share again as soon as it is back"
+    );
+}
+
+#[tokio::test]
+async fn failover_works_under_every_strategy() {
+    // alpha and beta fail their first call; spare always serves. One attempt
+    // per member, so every failure is a failover to the next in the order.
+    // Under `rotate` and `weighted` the turn also reaches beta, behind
+    // spare; `ordered` starts on spare once alpha is cooling.
+    for (strategy, failed_members) in [
+        (PoolStrategy::Ordered, vec!["alpha"]),
+        (PoolStrategy::Rotate, vec!["alpha", "beta"]),
+        (PoolStrategy::Weighted, vec!["alpha", "beta"]),
+    ] {
+        let (members, _) = tagged_members(&["alpha", "spare", "beta"], &[1, 0, 1]).await;
+        let (engine, bus) = build_engine(
+            members,
+            vec![routed(
+                "ladder",
+                &["alpha", "spare", "beta"],
+                strategy,
+                &[],
+                one_attempt(Duration::from_secs(30)),
+            )],
+        );
+
+        let mut served = Vec::new();
+        for request in 1..=3 {
+            let response = engine
+                .execute(
+                    engine_request("ladder", false).with_request_id(format!("request-{request}")),
+                )
+                .await
+                .expect("served");
+            served.push(response_text(&response));
+        }
+        assert_eq!(
+            served,
+            ["from-spare", "from-spare", "from-spare"],
+            "{strategy:?}: every request ends on the member that serves"
+        );
+
+        let rows = attempts(&bus);
+        let mut failed_per_member = BTreeMap::new();
+        for request in 1..=3 {
+            let id = format!("request-{request}");
+            let own: Vec<&AttemptCompleted> =
+                rows.iter().filter(|row| row.request_id == id).collect();
+            let Some((last, before)) = own.split_last() else {
+                panic!("{strategy:?}, {id}: the request has a ledger row");
+            };
+            assert_eq!(
+                last.outcome,
+                AttemptOutcome::Succeeded,
+                "{strategy:?}, {id}: the request ends on its success"
+            );
+            for row in before {
+                assert_eq!(
+                    row.outcome,
+                    AttemptOutcome::Failed,
+                    "{strategy:?}, {id}: every attempt before it failed"
+                );
+                *failed_per_member.entry(row.provider.as_str()).or_default() += 1;
+            }
+        }
+        let expected: BTreeMap<&str, usize> =
+            failed_members.iter().map(|member| (*member, 1)).collect();
+        assert_eq!(
+            failed_per_member, expected,
+            "{strategy:?}: each member the strategy started on failed exactly once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_session_stays_on_its_member_under_rotate() {
+    // a fails its first call; b always serves.
+    for on_conflict in [
+        AffinityConflictPolicy::Strip,
+        AffinityConflictPolicy::Refuse,
+    ] {
+        let (members, calls) = tagged_members(&["a", "b"], &[1, 0]).await;
+        let cooldowns = Arc::new(CooldownStore::new());
+        let mut pool = routed(
+            "sticky",
+            &["a", "b"],
+            PoolStrategy::Rotate,
+            &[],
+            one_attempt(Duration::from_millis(80)),
+        );
+        pool.affinity = AffinityConfig {
+            sticky: true,
+            on_conflict,
+        };
+        let (engine, _) = build_engine_on(
+            members,
+            vec![pool],
+            Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+        );
+
+        // The pool's first turn is a: its 500 hands the session to b, which
+        // takes the pin.
+        let first = engine
+            .execute(with_session("sticky", "sess-turn"))
+            .await
+            .expect("served");
+        assert_eq!(response_text(&first), "from-b");
+        await_cooldown(&cooldowns, "a").await;
+
+        // a is healthy again and the rotation keeps reaching it, so a session
+        // started anywhere but on b would be switched (or, under `refuse`,
+        // refused).
+        let mut anonymous = Vec::new();
+        let mut pinned = Vec::new();
+        for _ in 0..3 {
+            anonymous.push(response_text(
+                &engine
+                    .execute(engine_request("sticky", false))
+                    .await
+                    .expect("served"),
+            ));
+            pinned.push(response_text(
+                &engine
+                    .execute(with_session("sticky", "sess-turn"))
+                    .await
+                    .expect("the pinned session is served"),
+            ));
+        }
+        assert_eq!(
+            pinned,
+            ["from-b", "from-b", "from-b"],
+            "{on_conflict:?}: the session stays on the member it is pinned to"
+        );
+        assert_eq!(
+            anonymous,
+            ["from-b", "from-a", "from-b"],
+            "{on_conflict:?}: requests without a session keep taking the pool's turns in order"
+        );
+        assert_eq!(call_counts(&calls), [2, 6], "{on_conflict:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_pin_does_not_reach_a_rotate_pool_that_is_not_sticky() {
+    let (members, _) = tagged_members(&["a", "b"], &[0, 0]).await;
+    let mut maker = routed(
+        "maker",
+        &["a", "b"],
+        PoolStrategy::Ordered,
+        &[],
+        one_attempt(Duration::from_secs(30)),
+    );
+    maker.affinity = AffinityConfig {
+        sticky: true,
+        on_conflict: AffinityConflictPolicy::Strip,
+    };
+    let loose = routed(
+        "loose",
+        &["a", "b"],
+        PoolStrategy::Rotate,
+        &[],
+        one_attempt(Duration::from_secs(30)),
+    );
+    let (engine, _) = build_engine(members, vec![maker, loose]);
+
+    // The sticky pool serves the session from a and pins it there.
+    let pinned = engine
+        .execute(with_session("maker", "sess-shared"))
+        .await
+        .expect("served");
+    assert_eq!(response_text(&pinned), "from-a");
+
+    // The pin is the sticky pool's own: on the pool that is not sticky the
+    // session takes the turns like any other request.
+    let mut served = Vec::new();
+    for _ in 0..4 {
+        served.push(response_text(
+            &engine
+                .execute(with_session("loose", "sess-shared"))
+                .await
+                .expect("served"),
+        ));
+    }
+    assert_eq!(
+        served,
+        ["from-a", "from-b", "from-a", "from-b"],
+        "a pin made by another pool does not hold the session here"
+    );
+}
+
+/// A [`CooldownStore`] that counts how often it is asked whether a member is
+/// past its cooldown.
+#[derive(Debug, Default)]
+struct CountingCooldowns {
+    store: CooldownStore,
+    checks: AtomicUsize,
+}
+
+#[async_trait]
+impl Cooldowns for CountingCooldowns {
+    async fn cooldown_provider(&self, provider: &str, until: time::OffsetDateTime) {
+        self.store.cooldown_provider(provider, until).await;
+    }
+
+    async fn cooldown_credential(
+        &self,
+        provider: &str,
+        credential_id: &str,
+        until: time::OffsetDateTime,
+    ) {
+        self.store
+            .cooldown_credential(provider, credential_id, until)
+            .await;
+    }
+
+    async fn clear_provider(&self, provider: &str) {
+        self.store.clear_provider(provider).await;
+    }
+
+    async fn provider_available(&self, provider: &str, now: time::OffsetDateTime) -> bool {
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.store.provider_available(provider, now).await
+    }
+
+    async fn cooling_credentials(&self, provider: &str, now: time::OffsetDateTime) -> Vec<String> {
+        self.store.cooling_credentials(provider, now).await
+    }
+
+    async fn provider_remaining(
+        &self,
+        provider: &str,
+        now: time::OffsetDateTime,
+    ) -> Option<Duration> {
+        self.store.provider_remaining(provider, now).await
+    }
+
+    async fn soonest_reset(
+        &self,
+        providers: &[&str],
+        now: time::OffsetDateTime,
+    ) -> Option<Duration> {
+        self.store.soonest_reset(providers, now).await
+    }
+}
+
+#[tokio::test]
+async fn a_request_sweeps_health_once_per_member() {
+    let (members, _) = tagged_members(&["a", "b", "c"], &[0, 0, 0]).await;
+    let cooldowns = Arc::new(CountingCooldowns::default());
+    let pool = routed(
+        "swept",
+        &["a", "b", "c"],
+        PoolStrategy::Rotate,
+        &[],
+        one_attempt(Duration::from_secs(30)),
+    );
+    let (engine, _) = build_engine_on(
+        members,
+        vec![pool],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    engine
+        .execute(engine_request("swept", false))
+        .await
+        .expect("served");
+
+    assert_eq!(
+        cooldowns.checks.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "one sweep of the three members serves both the reservation and the ladder"
+    );
+}
+
+/// An SSE stream whose text names the member that served it; the member's
+/// first `fail_first` calls answer a 500 instead.
+fn upstream_tagged_stream(tag: &'static str, fail_first: u32) -> Router {
+    let calls = Arc::new(std::sync::Mutex::new(0u32));
+    Router::new().route(
+        "/{*path}",
+        post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                let call = {
+                    let mut calls = calls.lock().expect("call counter");
+                    *calls += 1;
+                    *calls
+                };
+                if call <= fail_first {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":"warming up"}"#.to_owned(),
+                    )
+                        .into_response();
+                }
+                let events = vec![
+                    Event::default().event("message_start").data(
+                        r#"{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}}"#,
+                    ),
+                    Event::default().event("content_block_delta").data(format!(
+                        r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"from-{tag}"}}}}"#
+                    )),
+                    Event::default()
+                        .event("message_stop")
+                        .data(r#"{"type":"message_stop"}"#),
+                ];
+                let stream = futures::stream::iter(
+                    events.into_iter().map(Ok::<_, std::convert::Infallible>),
+                );
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Sse::new(stream).into_response(),
+                )
+                    .into_response()
+            }
+        }),
+    )
+}
+
+/// The text a committed stream carries, read to its end.
+async fn stream_text(stream: llm_proxy_engine::EngineStream) -> String {
+    let mut text = String::new();
+    let mut events = stream.head;
+    let mut tail = stream.tail;
+    while let Some(event) = tail.next().await {
+        events.push(event);
+    }
+    for event in events {
+        if let CoreEvent::TextDelta { text: delta, .. } = event {
+            text.push_str(&delta);
+        }
+    }
+    text
+}
+
+#[tokio::test]
+async fn a_stream_takes_the_pools_turn_like_any_other_request() {
+    let mut members = Vec::new();
+    for tag in ["a", "b", "c"] {
+        let endpoint = spawn_upstream(upstream_tagged_stream(tag, 0)).await;
+        members.push(member(tag, endpoint, None));
+    }
+    let (engine, _) = build_engine(
+        members,
+        vec![routed(
+            "streams",
+            &["a", "b", "c"],
+            PoolStrategy::Rotate,
+            &[],
+            one_attempt(Duration::from_secs(30)),
+        )],
+    );
+
+    let mut served = Vec::new();
+    for _ in 0..4 {
+        served.push(
+            stream_text(
+                engine
+                    .execute_stream(engine_request("streams", true))
+                    .await
+                    .expect("the stream commits"),
+            )
+            .await,
+        );
+    }
+    assert_eq!(
+        served,
+        ["from-a", "from-b", "from-c", "from-a"],
+        "a stream is one turn of the rotation, like a request"
+    );
+}
+
+/// A streaming request to `route` that carries `session`.
+fn session_stream(route: &str, session: &str) -> EngineRequest {
+    let mut request = engine_request(route, true);
+    request
+        .inbound
+        .headers
+        .insert("x-claude-code-session-id".to_owned(), session.to_owned());
+    request
+}
+
+#[tokio::test]
+async fn a_pinned_session_stays_on_its_member_in_a_stream_under_rotate() {
+    // a fails its first call; b always serves.
+    for on_conflict in [
+        AffinityConflictPolicy::Strip,
+        AffinityConflictPolicy::Refuse,
+    ] {
+        let a = spawn_upstream(upstream_tagged_stream("a", 1)).await;
+        let b = spawn_upstream(upstream_tagged_stream("b", 0)).await;
+        let cooldowns = Arc::new(CooldownStore::new());
+        let mut pool = routed(
+            "sticky-stream",
+            &["a", "b"],
+            PoolStrategy::Rotate,
+            &[],
+            one_attempt(Duration::from_millis(80)),
+        );
+        pool.affinity = AffinityConfig {
+            sticky: true,
+            on_conflict,
+        };
+        let (engine, _) = build_engine_on(
+            vec![member("a", a, None), member("b", b, None)],
+            vec![pool],
+            Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+        );
+
+        // The pool's first turn is a: its 500 hands the session's stream to
+        // b, which takes the pin.
+        let first = engine
+            .execute_stream(session_stream("sticky-stream", "sess-stream"))
+            .await
+            .expect("the stream fails over to the next member");
+        assert_eq!(stream_text(first).await, "from-b");
+        await_cooldown(&cooldowns, "a").await;
+
+        // a is healthy again and the rotation keeps reaching it, so a stream
+        // started anywhere but on b would switch (or, under `refuse`, be
+        // refused).
+        let mut anonymous = Vec::new();
+        let mut pinned = Vec::new();
+        for _ in 0..3 {
+            let stream = engine
+                .execute_stream(engine_request("sticky-stream", true))
+                .await
+                .expect("the stream commits");
+            anonymous.push(stream_text(stream).await);
+            let stream = engine
+                .execute_stream(session_stream("sticky-stream", "sess-stream"))
+                .await
+                .expect("the pinned session's stream is served");
+            pinned.push(stream_text(stream).await);
+        }
+        assert_eq!(
+            pinned,
+            ["from-b", "from-b", "from-b"],
+            "{on_conflict:?}: the session's streams stay on the member it is pinned to"
+        );
+        assert_eq!(
+            anonymous,
+            ["from-b", "from-a", "from-b"],
+            "{on_conflict:?}: streams without a session keep taking the pool's turns in order"
+        );
+    }
 }

@@ -42,6 +42,7 @@ pub mod error_policy;
 pub mod headers;
 pub mod health;
 pub mod lifecycle;
+mod ordering;
 pub mod preflight;
 pub mod probe;
 pub mod traits;
@@ -158,6 +159,9 @@ pub(crate) struct EngineInner {
     pub(crate) health: Arc<dyn Cooldowns>,
     /// Sticky-session pins (plan 04 step 10).
     pub(crate) affinity: Arc<AffinityTable>,
+    /// The turn and running weights of pools routed `rotate` or `weighted`
+    /// (plan 04 step 4).
+    pub(crate) ordering: ordering::OrderingState,
     /// The token counter behind the input estimate admission and preflight
     /// share (plan 05 steps 4 and 8).
     pub(crate) counter: Counter,
@@ -186,6 +190,7 @@ impl std::fmt::Debug for EngineInner {
             .field("metrics", &self.metrics)
             .field("health", &self.health)
             .field("affinity", &self.affinity)
+            .field("ordering", &self.ordering)
             .field("counter", &self.counter)
             .field("singleflight", &self.singleflight)
             .field("stream_shares", &self.stream_shares)
@@ -565,6 +570,7 @@ impl EngineBuilder {
             metrics: self.metrics.unwrap_or_else(|| Arc::new(Metrics::new())),
             health,
             affinity,
+            ordering: ordering::OrderingState::default(),
             counter: self.counter.unwrap_or_default(),
             singleflight: Arc::new(SingleFlight::new()),
             stream_shares: Arc::new(StreamShares::new()),
