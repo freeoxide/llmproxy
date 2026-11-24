@@ -291,6 +291,9 @@ impl From<llm_proxy_engine::EngineError> for RouteError {
     fn from(error: llm_proxy_engine::EngineError) -> Self {
         use llm_proxy_engine::EngineError as E;
         let secs = |wait: Option<std::time::Duration>| wait.map(|w| w.as_secs().max(1));
+        // For an upstream error this is the longer of its header's advice
+        // and the reset a 429's body named.
+        let advised = error.retry_after();
         match error {
             E::InvalidProviderName(m) => Self::InvalidProviderName(m),
             E::UnknownProvider(m) => Self::UnknownProvider(m),
@@ -303,7 +306,7 @@ impl From<llm_proxy_engine::EngineError> for RouteError {
                 status,
                 body,
                 auth_owner,
-                retry_after,
+                ..
             } => {
                 let owner = match auth_owner {
                     llm_proxy_engine::AuthOwner::Client => AuthOwner::Client,
@@ -314,7 +317,7 @@ impl From<llm_proxy_engine::EngineError> for RouteError {
                     status: code,
                     body,
                     auth_owner: owner,
-                    retry_after_secs: secs(retry_after),
+                    retry_after_secs: secs(advised),
                 }
             }
             E::UpstreamTimeout(m) => Self::UpstreamTimeout(m),

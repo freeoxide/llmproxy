@@ -316,6 +316,61 @@ async fn a_direct_provider_route_429_follows_the_policy_table() {
     );
 }
 
+/// A 429 whose error object says its quota is back in 30 seconds: the body
+/// alone, no reset header.
+const SPENT_FOR_30S: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":30}}"#;
+
+#[tokio::test]
+async fn a_direct_route_429_whose_body_names_a_reset_carries_it_as_retry_after() {
+    let solo = spawn_json_upstream(StatusCode::TOO_MANY_REQUESTS, SPENT_FOR_30S, None).await;
+    let mut provider = member("solo", solo);
+    // Two attempts per member: the second would only meet the same spent quota.
+    provider.retry = Some(RetryConfig {
+        max_attempts: 2,
+        ..ladder()
+    });
+    let bus = Arc::new(RecordingBus::new());
+    let state = state_with(
+        vec![provider],
+        vec![],
+        BareV1Config::default(),
+        Arc::clone(&bus),
+    );
+    let app = build_router(state);
+
+    let response = app
+        .oneshot(messages_request(
+            "/providers/solo/v1/messages",
+            "claude-sonnet-4-6",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        header("retry-after").as_deref(),
+        Some("30"),
+        "the reset the body named is the client's advice"
+    );
+    assert_eq!(
+        header("x-should-retry").as_deref(),
+        Some("true"),
+        "the proxy made one call and did not retry: the policy table's 429 row stands"
+    );
+    let attempt_rows = bus
+        .snapshot()
+        .iter()
+        .filter(|event| matches!(event, ProxyEvent::AttemptCompleted(_)))
+        .count();
+    assert_eq!(attempt_rows, 1);
+}
+
 #[tokio::test]
 async fn bare_v1_routes_return_404_when_left_off() {
     let bus = Arc::new(RecordingBus::new());

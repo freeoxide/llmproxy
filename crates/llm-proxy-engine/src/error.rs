@@ -6,7 +6,9 @@ use std::time::Duration;
 use llm_proxy_adapters::ProviderError;
 use llm_proxy_core::ProviderRouteResolutionError;
 
-use crate::classification::rate_limit_reset;
+use time::OffsetDateTime;
+
+use crate::classification::{longest_advised, quota_reset, rate_limit_reset};
 use crate::error_policy::{policy_for, should_retry as policy_should_retry};
 
 /// Who owns the credential an upstream auth failure implicates.
@@ -95,6 +97,9 @@ pub enum EngineError {
         /// The upstream-advised wait parsed from `Retry-After` or a
         /// rate-limit reset header, when the error response carried one.
         retry_after: Option<Duration>,
+        /// The reset of a spent quota or balance, when a 429's body named
+        /// one: the member has nothing to serve until then.
+        quota_reset: Option<Duration>,
     },
     /// The upstream timed out.
     #[error("upstream request timed out: {0}")]
@@ -194,12 +199,17 @@ impl EngineError {
     }
 
     /// The upstream-advised or ladder-computed wait, when this error carries
-    /// one (the value the server renders as `Retry-After`).
+    /// one (the value the server renders as `Retry-After`). For an upstream
+    /// error it is the longer of the header's advice and the body's reset.
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Upstream { retry_after, .. }
-            | Self::RateLimited { retry_after, .. }
+            Self::Upstream {
+                retry_after,
+                quota_reset,
+                ..
+            } => longest_advised(*retry_after, *quota_reset),
+            Self::RateLimited { retry_after, .. }
             | Self::BudgetExhausted { retry_after, .. }
             | Self::Overloaded { retry_after, .. }
             | Self::RetryExhausted { retry_after, .. } => *retry_after,
@@ -250,7 +260,7 @@ pub fn map_upstream_status(upstream: u16, auth_owner: AuthOwner) -> u16 {
 
 /// Maps an adapter/transport error to an engine error, given who owns the
 /// credential. `Api` errors keep their response headers' reset advice as
-/// `retry_after`.
+/// `retry_after`, and a 429's body reset as `quota_reset`.
 #[must_use]
 pub fn map_provider_error(error: &ProviderError, passthrough_auth: bool) -> EngineError {
     let auth_owner = if passthrough_auth {
@@ -268,6 +278,13 @@ pub fn map_provider_error(error: &ProviderError, passthrough_auth: bool) -> Engi
             body: body.clone(),
             auth_owner,
             retry_after: retry_after_from_headers(headers),
+            // Only a 429 fails over; a 402 or 403 that names a reset is
+            // still terminal, so its reset is not read as a cooldown.
+            quota_reset: if *status == 429 {
+                quota_reset(body, OffsetDateTime::now_utc())
+            } else {
+                None
+            },
         },
         other => {
             if other.is_timeout() {
@@ -278,6 +295,7 @@ pub fn map_provider_error(error: &ProviderError, passthrough_auth: bool) -> Engi
                     body: fully_sanitize(other),
                     auth_owner,
                     retry_after: None,
+                    quota_reset: None,
                 }
             }
         }
@@ -292,7 +310,7 @@ pub fn retry_after_from_headers(headers: &[(String, String)]) -> Option<std::tim
 }
 
 const MAX_SANITIZE_LEN: usize = 512;
-const SANITIZE_SUFFIX: &str = "...[truncated]";
+pub(crate) const SANITIZE_SUFFIX: &str = "...[truncated]";
 #[expect(
     clippy::expect_used,
     reason = "the pattern is a compile-time-constant regex literal; a failure is a programming \
@@ -328,4 +346,129 @@ pub fn fully_sanitize_upstream_error(msg: &str) -> String {
 
 fn fully_sanitize(error: &ProviderError) -> String {
     fully_sanitize_upstream_error(&error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// A ChatGPT-shaped 429 body: `resets_at` names a reset `secs` off,
+    /// `in_seconds` says it in words instead.
+    fn spent_body(resets_at: Option<u64>, in_seconds: Option<u64>) -> String {
+        let resets_at = resets_at.map_or("null".to_owned(), |secs| {
+            (OffsetDateTime::now_utc().unix_timestamp()
+                + i64::try_from(secs).expect("a small number of seconds"))
+            .to_string()
+        });
+        let in_seconds = in_seconds.map_or("null".to_owned(), |secs| secs.to_string());
+        format!(
+            r#"{{"error":{{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_at":{resets_at},"resets_in_seconds":{in_seconds}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_429_body_reset_reaches_the_client_advice() {
+        let started = Instant::now();
+        let error =
+            map_provider_error(&ProviderError::api(429, spent_body(Some(120), None)), false);
+        let elapsed = started.elapsed();
+        let EngineError::Upstream {
+            quota_reset: Some(reset),
+            ..
+        } = &error
+        else {
+            panic!("the body's reset is kept, got {error:?}");
+        };
+        // `resets_at` is a whole second, so the wait falls up to a second
+        // short of 120s.
+        assert!(
+            *reset <= Duration::from_secs(120) && *reset + elapsed > Duration::from_secs(119),
+            "a reset 120s off read as {reset:?} over {elapsed:?}"
+        );
+        assert_eq!(error.retry_after(), Some(*reset));
+    }
+
+    #[test]
+    fn a_reset_the_body_excerpt_cuts_short_is_not_read() {
+        // A long Zhipu body: the excerpt's cut falls right after the time's
+        // minutes, so the seconds are missing. Read as HH:MM:00 it would
+        // still be two hours off, so it would pass for a reset.
+        let beijing = time::UtcOffset::from_hms(8, 0, 0).expect("a real zone");
+        let reset = (OffsetDateTime::now_utc() + time::Duration::hours(2)).to_offset(beijing);
+        let up_to_the_minutes = format!(
+            "已达到 5 小时的使用上限。您的限额将在 {:04}-{:02}-{:02} {:02}:{:02}",
+            reset.year(),
+            u8::from(reset.month()),
+            reset.day(),
+            reset.hour(),
+            reset.minute()
+        );
+        let head = r#"{"error":{"code":"1308","message":""#;
+        let kept = MAX_SANITIZE_LEN - SANITIZE_SUFFIX.len();
+        let padding = "x".repeat(kept - head.len() - up_to_the_minutes.len());
+        let tail = ":37 重置，您的额度将在窗口结束后恢复，请耐心等待。\"}}";
+        let body = format!("{head}{padding}{up_to_the_minutes}{tail}");
+        let error = map_provider_error(&ProviderError::api(429, body), false);
+        let EngineError::Upstream {
+            body, quota_reset, ..
+        } = &error
+        else {
+            panic!("an upstream error, got {error:?}");
+        };
+        assert!(
+            body.ends_with(&format!("{up_to_the_minutes}{SANITIZE_SUFFIX}")),
+            "the excerpt is cut right after the minutes: {body}"
+        );
+        assert_eq!(
+            quota_reset, &None,
+            "a time cut short of its seconds is no reset"
+        );
+    }
+
+    #[test]
+    fn the_longer_of_a_header_advice_and_a_body_reset_reaches_the_client() {
+        let advised = |body: &str, retry_after: &str| {
+            map_provider_error(
+                &ProviderError::api_with_headers(
+                    429,
+                    body.to_owned(),
+                    vec![("retry-after".to_owned(), retry_after.to_owned())],
+                ),
+                false,
+            )
+            .retry_after()
+        };
+        assert_eq!(
+            advised(&spent_body(None, Some(90)), "20"),
+            Some(Duration::from_secs(90)),
+            "the body's longer reset wins"
+        );
+        assert_eq!(
+            advised(&spent_body(None, Some(30)), "60"),
+            Some(Duration::from_secs(60)),
+            "the header's longer advice wins"
+        );
+    }
+
+    #[test]
+    fn a_reset_in_the_body_of_another_status_is_not_kept() {
+        for status in [400, 401, 402, 403, 500, 503] {
+            let error = map_provider_error(
+                &ProviderError::api(status, spent_body(Some(120), Some(120))),
+                false,
+            );
+            assert!(
+                matches!(
+                    error,
+                    EngineError::Upstream {
+                        quota_reset: None,
+                        retry_after: None,
+                        ..
+                    }
+                ),
+                "a {status} is not a throttle: {error:?}"
+            );
+        }
+    }
 }

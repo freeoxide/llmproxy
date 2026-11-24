@@ -75,6 +75,23 @@ Add pools, retries and failover on top of the routing decision in the
   reset time cools the member until it (`upstream_429_with_retry_after`)
   and the optional synthetic probe clears it on recovery
   (`the_health_probe_clears_a_members_cooldown_when_it_recovers`).
+- A 429 whose body names a reset (`quota_reset`) cools the key, and the
+  member while it has no other key, until that reset, capped at an hour; when
+  a header's advice and the body's reset are both present, the longer wins.
+  The ladder does not wait for that reset: the next member is tried at once
+  (`a_body_named_reset_fails_over_at_once_and_cools_the_member_until_it`),
+  the next key after the configured backoff
+  (`a_body_named_reset_moves_to_the_next_key_without_waiting`,
+  `a_stream_429_with_a_body_named_reset_moves_to_the_next_key`). A spent
+  quota that refused the ladder's only call is not answered as a retried
+  request: the client gets the upstream's 429 and the reset as
+  `Retry-After`
+  (`a_direct_route_with_a_body_named_reset_makes_one_call_and_advises_the_client`).
+  A pool is answered as an exhausted ladder, `x-should-retry: false` with the
+  reset as `Retry-After`
+  (`a_pool_whose_members_are_all_spent_answers_as_an_exhausted_ladder`).
+  Spent words with no time stay a plain transient 429
+  (`spent_words_with_no_time_stay_a_plain_transient_429`).
 - Credential pools rotate `api_keys` with failure feedback: a rejected key
   stays out of rotation while it cools and the used key id lands on the
   attempt and usage rows (`a_rejected_key_stays_out_of_rotation…`,

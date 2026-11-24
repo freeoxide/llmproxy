@@ -32,7 +32,7 @@ use crate::cache::{
     StoredOutcome, StreamAcquire, StreamLead, StreamShare, is_flight_leader_lost,
     is_stream_leader_lost,
 };
-use crate::classification::{ErrorClass, classify, next_wait};
+use crate::classification::{ErrorClass, classify, longest_advised, next_wait};
 use crate::error::{AuthOwner, EngineError, map_provider_error, sanitize_upstream_error_body};
 use crate::headers::select_forwarded_headers;
 use crate::traits::{
@@ -175,7 +175,7 @@ pub(crate) fn emit_response_failed(
         status,
         body,
         auth_owner,
-        retry_after: _,
+        ..
     } = error
     {
         tracing::warn!(
@@ -596,13 +596,57 @@ fn class_for_ladder(inner: &EngineInner, member: &str, error: &EngineError) -> E
     }
 }
 
+/// Whether the failure spent a quota until a reset: the upstream's body
+/// named one.
+fn quota_spent(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::Upstream {
+            quota_reset: Some(_),
+            ..
+        }
+    )
+}
+
+/// Whether a spent quota refused the ladder's only call. The proxy made one
+/// call and did not retry, so the client gets the upstream's own 429, not
+/// the `RetryExhausted` wrap.
+fn single_spent_call(error: &EngineError, calls: u32) -> bool {
+    quota_spent(error) && calls == 1
+}
+
+/// The wait before another attempt against the same member, or `None` to
+/// leave it for the next one at once. A header's advice is slept as it is,
+/// unless the same failure's body names a reset: a spent quota does not
+/// come back inside one request, so nothing is waited for it. The ladder
+/// returns to the member only for an untried key, after the configured
+/// backoff.
+fn same_member_wait(
+    advised: Option<Duration>,
+    spent: bool,
+    untried_key: bool,
+    attempts_left: bool,
+    backoff: Duration,
+    remaining: Option<Duration>,
+) -> Option<Duration> {
+    if !attempts_left || (spent && !untried_key) {
+        return None;
+    }
+    Some(next_wait(
+        if spent { None } else { advised },
+        backoff,
+        remaining,
+    ))
+}
+
 /// Updates passive health (plan 04 step 9): a throttle with real reset
-/// advice cools until the reported reset; any other transient failure cools
-/// for the ladder's configured cooldown. A failure that belongs to one
-/// operator key cools that key, and the member only while it has no other
-/// key to serve with; a failure deterministic for this request (a
-/// client-side 4xx, the client's own passthrough token being rejected)
-/// cools nothing — see [`member_cooldown_applies`].
+/// advice, from a header or from a 429's body, cools until the longer of
+/// them; any other transient failure cools for the ladder's configured
+/// cooldown. A failure that belongs to one operator key cools that key, and
+/// the member only while it has no other key to serve with; a failure
+/// deterministic for this request (a client-side 4xx, the client's own
+/// passthrough token being rejected) cools nothing — see
+/// [`member_cooldown_applies`].
 async fn apply_cooldowns(
     inner: &EngineInner,
     ladder: &Ladder,
@@ -613,7 +657,11 @@ async fn apply_cooldowns(
 ) {
     let now = OffsetDateTime::now_utc();
     let advised = match error {
-        EngineError::Upstream { retry_after, .. } => *retry_after,
+        EngineError::Upstream {
+            retry_after,
+            quota_reset,
+            ..
+        } => longest_advised(*retry_after, *quota_reset),
         _ => None,
     };
     let until = now + advised.unwrap_or(ladder.plan.retry.cooldown);
@@ -1255,12 +1303,23 @@ async fn run_ladder_once(
                     ) {
                         return Err(engine_error.into());
                     }
-                    if attempt_in_member + 1 < ladder.attempts_per_member() {
-                        let wait = next_wait(
-                            engine_error.retry_after(),
-                            ladder.plan.retry.backoff,
-                            ladder.remaining(),
-                        );
+                    let spent = quota_spent(&engine_error);
+                    let untried_key = spent
+                        && another_key_available(
+                            inner,
+                            &member,
+                            ladder.current_credential.as_deref(),
+                            OffsetDateTime::now_utc(),
+                        )
+                        .await;
+                    if let Some(wait) = same_member_wait(
+                        engine_error.retry_after(),
+                        spent,
+                        untried_key,
+                        attempt_in_member + 1 < ladder.attempts_per_member(),
+                        ladder.plan.retry.backoff,
+                        ladder.remaining(),
+                    ) {
                         tokio::time::sleep(wait).await;
                         continue;
                     }
@@ -1412,11 +1471,12 @@ async fn run_ladder_once(
     }
 
     // Every candidate exhausted: wrap for the client when the route had a
-    // ladder (plan 04 step 12).
+    // ladder (plan 04 step 12), unless a spent quota refused the ladder's
+    // only call: the proxy did not retry.
     let last = last_error.unwrap_or_else(|| {
         EngineError::Internal("retry ladder ended without attempting".to_owned())
     });
-    if ladder_had_capacity(&ladder.plan) {
+    if ladder_had_capacity(&ladder.plan) && !single_spent_call(&last, ladder.seq) {
         Err(exhausted(inner, &ladder.plan, ladder.seq, last)
             .await
             .into())
@@ -2015,11 +2075,13 @@ fn build_core_event_stream(
                 }
             }
 
-            // Every candidate exhausted before commit.
+            // Every candidate exhausted before commit: wrap for the client
+            // unless a spent quota refused the ladder's only call.
             let last = stream.last_error.clone().unwrap_or_else(|| {
                 EngineError::Internal("retry ladder ended without attempting".to_owned())
             });
-            stop_with(&inner, &mut stream, last, true).await;
+            let wrap = !single_spent_call(&last, stream.ladder.seq);
+            stop_with(&inner, &mut stream, last, wrap).await;
         }
         .instrument(stream_span),
     );
@@ -2284,7 +2346,7 @@ async fn stream_attempt(
             Ok(byte_stream) => byte_stream,
             Err(error) => {
                 let engine_error = map_provider_error(&error, attempt.passthrough);
-                if !pre_commit_failure(
+                let next = pre_commit_failure(
                     inner,
                     stream,
                     &member,
@@ -2292,11 +2354,12 @@ async fn stream_attempt(
                     attempt_start,
                     attempt_in_member,
                 )
-                .await
-                {
-                    return false;
+                .await;
+                match next {
+                    FailureMove::Retry => continue,
+                    FailureMove::Stop => return false,
+                    FailureMove::NextMember => break,
                 }
-                continue;
             }
         };
 
@@ -2315,6 +2378,7 @@ async fn stream_attempt(
         .await
         {
             PreCommit::Retry => continue,
+            PreCommit::NextMember => break,
             PreCommit::Stop => return false,
             PreCommit::Committed(committed) => {
                 commit_and_stream(
@@ -2403,6 +2467,16 @@ struct CommittedStream {
     head: Vec<CoreEvent>,
 }
 
+/// How one pre-commit failure moves the ladder on.
+enum FailureMove {
+    /// The task must return: the failure was signalled and the ticket settled.
+    Stop,
+    /// Another attempt against the same member.
+    Retry,
+    /// Leave this member for the next one.
+    NextMember,
+}
+
 /// The buffered pre-commit phase's outcome.
 enum PreCommit {
     /// The stream is committed: the (possibly empty) head crosses the
@@ -2410,6 +2484,8 @@ enum PreCommit {
     Committed(Box<CommittedStream>),
     /// The attempt failed pre-commit and the ladder continues.
     Retry,
+    /// The attempt failed pre-commit and the ladder leaves this member.
+    NextMember,
     /// The task must return: cancelled, terminal or exhausted — the caller
     /// was signalled and the ticket settled inside.
     Stop,
@@ -2651,7 +2727,7 @@ async fn failure_or_retry(
     attempt_start: Instant,
     attempt_in_member: u32,
 ) -> PreCommit {
-    if pre_commit_failure(
+    match pre_commit_failure(
         inner,
         stream_ladder,
         member,
@@ -2661,20 +2737,18 @@ async fn failure_or_retry(
     )
     .await
     {
-        PreCommit::Retry
-    } else {
-        PreCommit::Stop
+        FailureMove::Retry => PreCommit::Retry,
+        FailureMove::NextMember => PreCommit::NextMember,
+        FailureMove::Stop => PreCommit::Stop,
     }
 }
 
 /// Handles one pre-commit streaming failure inside the buffer phase:
-/// record it (row, cooldowns, feedback) and decide the next move. Returns
-/// `true` when the ladder continues with another attempt (the caller breaks
-/// the buffer loop and retries), `false` when the task must return — the
-/// terminal and exhausted cases signal the caller and settle here. The
-/// settles charge the prefix usage the caller stashed on the ladder (a
-/// retried attempt may report its own; the last reported one is what
-/// settlement charges).
+/// record it (row, cooldowns, feedback) and decide the next move. `Stop`
+/// when the task must return — the terminal and exhausted cases signal the
+/// caller and settle here. The settles charge the prefix usage the caller
+/// stashed on the ladder (a retried attempt may report its own; the last
+/// reported one is what settlement charges).
 async fn pre_commit_failure(
     inner: &Arc<EngineInner>,
     stream: &mut StreamLadder,
@@ -2682,7 +2756,7 @@ async fn pre_commit_failure(
     error: &EngineError,
     attempt_start: Instant,
     attempt_in_member: u32,
-) -> bool {
+) -> FailureMove {
     stream.last_error = Some(error.clone());
     let ladder = &mut stream.ladder;
     record_attempt_failure(inner, ladder, member, error, attempt_start).await;
@@ -2701,32 +2775,53 @@ async fn pre_commit_failure(
                 None,
             );
             stream.finish_stream(StreamEnd::Failed(final_error));
-            false
+            FailureMove::Stop
         }
         ErrorClass::Transient { retry_after } => {
-            if is_last_member_attempt && ladder.is_last_member(member) {
-                // Ladder exhausted (plan 04 step 12): wrap for the client.
-                let final_error = exhausted(inner, &ladder.plan, ladder.seq, error.clone()).await;
-                inner.metrics.record_failure();
-                signal_pre_stream_error(inner, stream, final_error.clone());
-                settle(
+            let attempts_left = !is_last_member_attempt;
+            let spent = quota_spent(error);
+            let untried_key = spent
+                && attempts_left
+                && another_key_available(
                     inner,
-                    &stream.ticket,
-                    false,
-                    stream.last_usage.as_ref(),
-                    None,
-                );
-                stream.finish_stream(StreamEnd::Failed(final_error));
-                false
-            } else {
-                if !is_last_member_attempt {
-                    // Another attempt against the same member: honour the
-                    // advised wait, clamped to the deadline.
-                    let wait =
-                        next_wait(retry_after, ladder.plan.retry.backoff, ladder.remaining());
+                    member,
+                    ladder.current_credential.as_deref(),
+                    OffsetDateTime::now_utc(),
+                )
+                .await;
+            let wait = same_member_wait(
+                retry_after,
+                spent,
+                untried_key,
+                attempts_left,
+                ladder.plan.retry.backoff,
+                ladder.remaining(),
+            );
+            match wait {
+                Some(wait) => {
+                    // Another attempt against the same member: after the
+                    // advised wait, or after the backoff when a spent quota
+                    // leaves an untried key; clamped to the deadline.
                     tokio::time::sleep(wait).await;
+                    FailureMove::Retry
                 }
-                true
+                // Ladder exhausted (plan 04 step 12): wrap for the client.
+                None if !spent && is_last_member_attempt && ladder.is_last_member(member) => {
+                    let final_error =
+                        exhausted(inner, &ladder.plan, ladder.seq, error.clone()).await;
+                    inner.metrics.record_failure();
+                    signal_pre_stream_error(inner, stream, final_error.clone());
+                    settle(
+                        inner,
+                        &stream.ticket,
+                        false,
+                        stream.last_usage.as_ref(),
+                        None,
+                    );
+                    stream.finish_stream(StreamEnd::Failed(final_error));
+                    FailureMove::Stop
+                }
+                None => FailureMove::NextMember,
             }
         }
     }
@@ -3273,12 +3368,18 @@ fn replay_events_stream(
 mod tests {
     use super::*;
 
-    fn upstream(status: u16, retry_after: Option<Duration>, auth_owner: AuthOwner) -> EngineError {
+    fn upstream(
+        status: u16,
+        retry_after: Option<Duration>,
+        quota_reset: Option<Duration>,
+        auth_owner: AuthOwner,
+    ) -> EngineError {
         EngineError::Upstream {
             status,
             body: String::new(),
             auth_owner,
             retry_after,
+            quota_reset,
         }
     }
 
@@ -3290,16 +3391,33 @@ mod tests {
         member_cooldown_applies(&class, error, feedback, another_key_available)
     }
 
+    /// The wait before the next attempt, as both ladders compute it.
+    fn next_attempt_wait(
+        error: &EngineError,
+        untried_key: bool,
+        attempts_left: bool,
+    ) -> Option<Duration> {
+        let spent = quota_spent(error);
+        same_member_wait(
+            error.retry_after(),
+            spent,
+            spent && untried_key,
+            attempts_left,
+            Duration::from_millis(10),
+            None,
+        )
+    }
+
     #[test]
     fn client_faults_never_cool_the_member() {
         for status in [400, 404, 413, 422] {
             assert!(
-                !cools_member(&upstream(status, None, AuthOwner::Operator), false),
+                !cools_member(&upstream(status, None, None, AuthOwner::Operator), false),
                 "a {status} is deterministic for this request, not a verdict on the member"
             );
         }
         assert!(
-            !cools_member(&upstream(401, None, AuthOwner::Client), false),
+            !cools_member(&upstream(401, None, None, AuthOwner::Client), false),
             "a rejected passthrough token is the client's to fix"
         );
     }
@@ -3307,7 +3425,7 @@ mod tests {
     #[test]
     fn upstream_faults_cool_the_member() {
         assert!(cools_member(
-            &upstream(500, None, AuthOwner::Operator),
+            &upstream(500, None, None, AuthOwner::Operator),
             true
         ));
         assert!(cools_member(
@@ -3315,19 +3433,19 @@ mod tests {
             true
         ));
         assert!(
-            cools_member(&upstream(429, None, AuthOwner::Operator), true),
+            cools_member(&upstream(429, None, None, AuthOwner::Operator), true),
             "a throttle without reset advice is not attributed to one key"
         );
         assert!(
             cools_member(
-                &upstream(503, Some(Duration::from_secs(5)), AuthOwner::Operator),
+                &upstream(503, Some(Duration::from_secs(5)), None, AuthOwner::Operator),
                 true
             ),
             "a 5xx with Retry-After is still the member's fault"
         );
         assert!(
             cools_member(
-                &upstream(429, Some(Duration::from_secs(5)), AuthOwner::Client),
+                &upstream(429, Some(Duration::from_secs(5)), None, AuthOwner::Client),
                 true
             ),
             "a throttled passthrough token cannot be pinned on one operator key"
@@ -3336,9 +3454,20 @@ mod tests {
 
     #[test]
     fn a_rejected_operator_key_cools_the_member_only_when_no_other_key_can_serve() {
-        let rejected = upstream(401, None, AuthOwner::Operator);
-        let throttled = upstream(429, Some(Duration::from_secs(30)), AuthOwner::Operator);
-        for error in [&rejected, &throttled] {
+        let rejected = upstream(401, None, None, AuthOwner::Operator);
+        let throttled = upstream(
+            429,
+            Some(Duration::from_secs(30)),
+            None,
+            AuthOwner::Operator,
+        );
+        let spent = upstream(
+            429,
+            None,
+            Some(Duration::from_secs(30)),
+            AuthOwner::Operator,
+        );
+        for error in [&rejected, &throttled, &spent] {
             assert!(
                 !cools_member(error, true),
                 "with a spare key the member keeps serving: {error:?}"
@@ -3348,5 +3477,32 @@ mod tests {
                 "with no spare key the member cannot serve: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_spent_quota_is_never_waited_for_and_a_headers_advice_is() {
+        let advised = Duration::from_secs(90);
+        let by_header = upstream(429, Some(advised), None, AuthOwner::Operator);
+        let by_body = upstream(429, None, Some(advised), AuthOwner::Operator);
+        assert_eq!(
+            next_attempt_wait(&by_header, false, true),
+            Some(advised),
+            "a header's advice is slept before the same member is tried again"
+        );
+        assert_eq!(
+            next_attempt_wait(&by_body, false, true),
+            None,
+            "a reset the body named is never slept: the ladder moves on"
+        );
+        assert_eq!(
+            next_attempt_wait(&by_body, true, true),
+            Some(Duration::from_millis(10)),
+            "with an untried key the member is tried again after the backoff"
+        );
+        assert_eq!(
+            next_attempt_wait(&by_header, true, false),
+            None,
+            "with no attempt left the ladder moves on"
+        );
     }
 }

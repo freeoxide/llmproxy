@@ -20,7 +20,9 @@ use llm_proxy_core::{
     ProviderAdapterConfig, ProviderConfig, ProviderRegistry, ProviderRouteKind,
     ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
-use llm_proxy_engine::{ClientDialect, Engine, EngineBuilder, EngineError, EngineRequest};
+use llm_proxy_engine::{
+    ClientDialect, CooldownStore, Cooldowns, Engine, EngineBuilder, EngineError, EngineRequest,
+};
 use llm_proxy_protocol::core::{
     CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
 };
@@ -341,10 +343,20 @@ fn build_engine(
     providers: Vec<ProviderConfig>,
     pools: Vec<PoolConfig>,
 ) -> (Engine, Arc<RecordingBus>) {
+    build_engine_on(providers, pools, Arc::new(CooldownStore::new()))
+}
+
+/// [`build_engine`] on a cooldown store the test keeps, to read what cooled.
+fn build_engine_on(
+    providers: Vec<ProviderConfig>,
+    pools: Vec<PoolConfig>,
+    cooldowns: Arc<dyn Cooldowns>,
+) -> (Engine, Arc<RecordingBus>) {
     let registry = ProviderRegistry::from_parts(providers, pools).expect("registry with pools");
     let bus = Arc::new(RecordingBus::new());
     let engine = EngineBuilder::new(test_config())
         .providers(Arc::new(registry))
+        .cooldowns(cooldowns)
         .event_bus(Arc::<RecordingBus>::clone(&bus) as Arc<dyn EventBus>)
         .build()
         .expect("engine builds");
@@ -1674,3 +1686,683 @@ fn probed_upstream() -> Router {
 
 const PROBED_OK_BODY: &str = r#"{"id":"msg_p","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"#;
 const SPARE_OK_BODY: &str = r#"{"id":"msg_s","type":"message","role":"assistant","content":[{"type":"text","text":"spare"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":1}}"#;
+
+/// A 429 whose error object says its quota is back in a few seconds: the
+/// body alone, no reset header.
+const SPENT_FOR_30S: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":30}}"#;
+const SPENT_FOR_3S: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":3}}"#;
+const SPENT_FOR_1S: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":1}}"#;
+
+/// Spent words that name no time.
+const HIT_LIMIT_NO_TIME: &str = r#"{"type":"error","error":{"type":"rate_limit_error","message":"You've hit your usage limit"}}"#;
+
+/// A 429 carrying `body` and, when given, `Retry-After: retry_after`.
+fn upstream_429_with(body: &'static str, retry_after: Option<&'static str>) -> Router {
+    Router::new().route(
+        "/{*path}",
+        post(move || async move {
+            let mut response = (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response();
+            if let Some(retry_after) = retry_after {
+                response.headers_mut().insert(
+                    header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static(retry_after),
+                );
+            }
+            response
+        }),
+    )
+}
+
+/// An upstream whose first call is refused by a spent quota: a 429 whose
+/// error object names a reset `seconds_ahead` away (`resets_at`), with no
+/// reset header. Every later call is served by a body naming `tag`.
+fn upstream_spent_once(seconds_ahead: i64, tag: &'static str) -> Router {
+    let calls = Arc::new(std::sync::Mutex::new(0u32));
+    Router::new().route(
+        "/{*path}",
+        post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                let first = {
+                    let mut calls = calls.lock().expect("calls");
+                    *calls += 1;
+                    *calls == 1
+                };
+                if !first {
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        tagged_ok_body(tag),
+                    );
+                }
+                let resets_at = time::OffsetDateTime::now_utc().unix_timestamp() + seconds_ahead;
+                let body = format!(
+                    r#"{{"error":{{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":{resets_at}}}}}"#
+                );
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        }),
+    )
+}
+
+/// An upstream whose `spent_key` has spent its quota (a 429 whose body says
+/// so) while its other keys serve; every key seen is recorded.
+fn upstream_key_spent(spent_key: &'static str, seen: Arc<std::sync::Mutex<Vec<String>>>) -> Router {
+    Router::new().route(
+        "/{*path}",
+        post(move |headers: axum::http::HeaderMap| async move {
+            let got = headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            seen.lock().expect("seen lock").push(got.clone());
+            if got == spent_key {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    SPENT_FOR_30S.to_owned(),
+                )
+            } else {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    ANTHROPIC_OK_BODY.to_owned(),
+                )
+            }
+        }),
+    )
+}
+
+/// How much longer `member` stays out of the pool at `cooldowns`.
+async fn remaining(cooldowns: &CooldownStore, member: &str) -> Option<Duration> {
+    cooldowns
+        .provider_remaining(member, time::OffsetDateTime::now_utc())
+        .await
+}
+
+fn quota_pool() -> PoolConfig {
+    pool(
+        "quota",
+        vec!["spent", "spare"],
+        ladder_retry(),
+        Default::default(),
+    )
+}
+
+#[tokio::test]
+async fn a_body_named_reset_fails_over_at_once_and_cools_the_member_until_it() {
+    let spent = spawn_upstream(upstream_spent_once(3, "spent")).await;
+    let spare = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, bus) = build_engine_on(
+        vec![member("spent", spent, None), member("spare", spare, None)],
+        vec![quota_pool()],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    let first = engine
+        .execute(engine_request("quota", false))
+        .await
+        .expect("the pool fails over past the spent member");
+    assert_eq!(first.core.usage.input_tokens, 2, "the spare served it");
+
+    // max_attempts is 2: a plain 429 is retried on the same member first.
+    let rows = attempts(&bus);
+    assert_eq!(
+        rows.len(),
+        2,
+        "one attempt on the spent member, then the spare: {rows:?}"
+    );
+    assert_eq!(rows[0].provider, "spent");
+    assert_eq!(rows[0].outcome, AttemptOutcome::Failed);
+    assert_eq!(rows[0].http_status, Some(429));
+    assert_eq!(rows[1].provider, "spare");
+    assert_eq!(rows[1].outcome, AttemptOutcome::Succeeded);
+
+    // The body's reset sets the cooldown, not the configured 50ms. `resets_at`
+    // is a whole second, so the wait falls up to a second short of 3s.
+    let left = remaining(&cooldowns, "spent")
+        .await
+        .expect("the spent member is cooling");
+    assert!(
+        left > Duration::from_millis(1500) && left <= Duration::from_secs(3),
+        "cooled for {left:?}"
+    );
+    assert!(
+        remaining(&cooldowns, "spare").await.is_none(),
+        "the member that served is not cooling"
+    );
+
+    // Before the reset the spare still serves, and spent is not asked.
+    let before = engine
+        .execute(engine_request("quota", false))
+        .await
+        .expect("served");
+    assert_eq!(before.core.usage.input_tokens, 2);
+    assert_eq!(attempts(&bus).len(), 3);
+
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    let after = engine
+        .execute(engine_request("quota", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&after),
+        "from-spent",
+        "once the reset has passed the member is asked again"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_429_with_a_body_named_reset_fails_over_before_commit() {
+    let spent = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let spare = spawn_upstream(upstream_ok_stream()).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, bus) = build_engine_on(
+        vec![member("spent", spent, None), member("spare", spare, None)],
+        vec![quota_pool()],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    let started = std::time::Instant::now();
+    let stream = engine
+        .execute_stream(engine_request("quota", true))
+        .await
+        .expect("the spare's stream commits");
+    let mut tail = stream.tail;
+    while tail.next().await.is_some() {}
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the ladder did not wait for the reset"
+    );
+
+    let rows = attempts(&bus);
+    assert_eq!(
+        rows.len(),
+        2,
+        "one attempt on the spent member, then the spare: {rows:?}"
+    );
+    assert_eq!(rows[0].provider, "spent");
+    assert_eq!(rows[0].outcome, AttemptOutcome::Failed);
+    assert_eq!(rows[0].http_status, Some(429));
+    assert_eq!(rows[1].provider, "spare");
+    assert_eq!(rows[1].outcome, AttemptOutcome::Streaming);
+    assert!(
+        remaining(&cooldowns, "spent")
+            .await
+            .is_some_and(|left| left > Duration::from_secs(1)),
+        "the spent member cools until its reset"
+    );
+}
+
+#[tokio::test]
+async fn a_body_named_reset_moves_to_the_next_key_without_waiting() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let upstream = spawn_upstream(upstream_key_spent("base-key", Arc::clone(&seen))).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, bus) = build_engine_on(
+        vec![member("keys", upstream, Some(vec!["extra-key"]))],
+        vec![pool("keyed", vec!["keys"], key_retry(), Default::default())],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    let started = std::time::Instant::now();
+    let first = engine
+        .execute(engine_request("keyed", false))
+        .await
+        .expect("the member's other key serves");
+    let elapsed = started.elapsed();
+    assert_eq!(first.core.usage.input_tokens, 10);
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "the next key is tried after the configured backoff, not at once: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the ladder moved to the next key instead of waiting out the reset"
+    );
+    assert_eq!(
+        seen.lock().expect("seen lock").clone(),
+        vec!["base-key".to_owned(), "extra-key".to_owned()],
+        "the spent key once, then the next one"
+    );
+    let rows = attempts(&bus);
+    assert_eq!(rows.len(), 2, "two attempts, both on the member");
+    assert!(rows.iter().all(|row| row.provider == "keys"));
+    assert_eq!(rows[0].credential_id.as_deref(), Some("key-0"));
+    assert_eq!(rows[0].outcome, AttemptOutcome::Failed);
+    assert_eq!(rows[1].credential_id.as_deref(), Some("key-1"));
+    assert_eq!(rows[1].outcome, AttemptOutcome::Succeeded);
+    assert_eq!(
+        cooldowns
+            .cooling_credentials("keys", time::OffsetDateTime::now_utc())
+            .await,
+        vec!["key-0".to_owned()],
+        "only the spent key cools"
+    );
+    assert!(
+        remaining(&cooldowns, "keys").await.is_none(),
+        "a member with a key to serve does not cool"
+    );
+
+    // The next request goes straight to the key that can serve.
+    let second = engine
+        .execute(engine_request("keyed", false))
+        .await
+        .expect("served");
+    assert_eq!(second.core.usage.input_tokens, 10);
+    assert_eq!(
+        seen.lock().expect("seen lock").clone(),
+        vec![
+            "base-key".to_owned(),
+            "extra-key".to_owned(),
+            "extra-key".to_owned()
+        ],
+        "a spent key is not asked again while it cools"
+    );
+}
+
+#[tokio::test]
+async fn a_direct_route_with_a_body_named_reset_makes_one_call_and_advises_the_client() {
+    let solo = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let mut provider = member("solo", solo, None);
+    provider.retry = Some(ladder_retry());
+    let (engine, bus) = build_engine(vec![provider], vec![]);
+
+    let started = std::time::Instant::now();
+    let error = engine
+        .execute(engine_request("solo", false))
+        .await
+        .expect_err("the spent 429 surfaces to the client");
+    assert!(
+        matches!(error, EngineError::Upstream { status: 429, .. }),
+        "one call, answered with the upstream's own 429: {error:?}"
+    );
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(30)));
+    assert_eq!(
+        attempts(&bus).len(),
+        1,
+        "a retry would only meet the same spent quota"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the ladder did not sleep the reset"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_429_with_a_body_named_reset_on_a_direct_route_advises_the_client() {
+    let solo = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let mut provider = member("solo", solo, None);
+    provider.retry = Some(ladder_retry());
+    let (engine, bus) = build_engine(vec![provider], vec![]);
+
+    let error = engine
+        .execute_stream(engine_request("solo", true))
+        .await
+        .expect_err("nothing was committed, so the spent 429 surfaces");
+    assert!(
+        matches!(error, EngineError::Upstream { status: 429, .. }),
+        "one call, answered with the upstream's own 429: {error:?}"
+    );
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(30)));
+    assert_eq!(attempts(&bus).len(), 1);
+}
+
+#[tokio::test]
+async fn the_longer_of_a_header_advice_and_a_body_reset_sets_the_cooldown() {
+    for (retry_after, body) in [("1", SPENT_FOR_3S), ("3", SPENT_FOR_1S)] {
+        let limited = spawn_upstream(upstream_429_with(body, Some(retry_after))).await;
+        let spare = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+        let cooldowns = Arc::new(CooldownStore::new());
+        let (engine, bus) = build_engine_on(
+            vec![
+                member("limited", limited, None),
+                member("spare", spare, None),
+            ],
+            vec![pool(
+                "quota",
+                vec!["limited", "spare"],
+                ladder_retry(),
+                Default::default(),
+            )],
+            Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+        );
+
+        let started = std::time::Instant::now();
+        let response = engine
+            .execute(engine_request("quota", false))
+            .await
+            .expect("the spare serves");
+        assert_eq!(response.core.usage.input_tokens, 2);
+        assert_eq!(
+            attempts(&bus).len(),
+            2,
+            "Retry-After: {retry_after}: the limited member is not retried"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Retry-After: {retry_after} was not slept beside the body's reset"
+        );
+        let left = remaining(&cooldowns, "limited")
+            .await
+            .unwrap_or(Duration::ZERO);
+        assert!(
+            left > Duration::from_secs(2) && left <= Duration::from_secs(3),
+            "Retry-After: {retry_after} with a body reset cooled for {left:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn spent_words_with_no_time_stay_a_plain_transient_429() {
+    let limited = spawn_upstream(upstream_429_with(HIT_LIMIT_NO_TIME, None)).await;
+    let spare = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, bus) = build_engine_on(
+        vec![
+            member("limited", limited, None),
+            member("spare", spare, None),
+        ],
+        vec![pool(
+            "quota",
+            vec!["limited", "spare"],
+            ladder_retry(),
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    let response = engine
+        .execute(engine_request("quota", false))
+        .await
+        .expect("the spare serves");
+    assert_eq!(response.core.usage.input_tokens, 2);
+    let rows = attempts(&bus);
+    assert_eq!(
+        rows.len(),
+        3,
+        "a 429 that names no reset is retried on its member before the failover: {rows:?}"
+    );
+    assert!(rows[..2].iter().all(|row| row.provider == "limited"));
+    assert!(
+        remaining(&cooldowns, "limited")
+            .await
+            .is_none_or(|left| left <= Duration::from_millis(100)),
+        "the configured 50ms cooldown applies, not a quota's"
+    );
+
+    // The configured cooldown passed: the member is back in rotation.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    engine
+        .execute(engine_request("quota", false))
+        .await
+        .expect("served");
+    let rows = attempts(&bus);
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    assert_eq!(rows[3].provider, "limited");
+}
+
+/// A retry ladder whose backoff is long enough to be seen on a clock.
+fn key_retry() -> RetryConfig {
+    RetryConfig {
+        max_attempts: 2,
+        backoff: Duration::from_millis(300),
+        cooldown: Duration::from_millis(50),
+        total_timeout: Duration::ZERO,
+        hold: Duration::ZERO,
+    }
+}
+
+/// [`upstream_key_spent`] for streams: the spent key's 429, or an SSE
+/// stream.
+fn upstream_key_spent_stream(
+    spent_key: &'static str,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+) -> Router {
+    Router::new().route(
+        "/{*path}",
+        post(move |headers: axum::http::HeaderMap| async move {
+            let got = headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            seen.lock().expect("seen lock").push(got.clone());
+            if got == spent_key {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    SPENT_FOR_30S.to_owned(),
+                )
+                    .into_response();
+            }
+            let events = vec![
+                Event::default()
+                    .event("message_start")
+                    .data(r#"{"type":"message_start","message":{"id":"msg_k","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}}"#),
+                Event::default()
+                    .event("message_stop")
+                    .data(r#"{"type":"message_stop"}"#),
+            ];
+            let stream =
+                futures::stream::iter(events.into_iter().map(Ok::<_, std::convert::Infallible>));
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Sse::new(stream).into_response(),
+            )
+                .into_response()
+        }),
+    )
+}
+
+/// Reads a committed stream to its end.
+async fn drain(stream: llm_proxy_engine::EngineStream) {
+    let mut tail = stream.tail;
+    while tail.next().await.is_some() {}
+}
+
+#[tokio::test]
+async fn a_stream_429_with_a_body_named_reset_moves_to_the_next_key() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let upstream = spawn_upstream(upstream_key_spent_stream("base-key", Arc::clone(&seen))).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, bus) = build_engine_on(
+        vec![member("keys", upstream, Some(vec!["extra-key"]))],
+        vec![pool("keyed", vec!["keys"], key_retry(), Default::default())],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    let started = std::time::Instant::now();
+    let stream = engine
+        .execute_stream(engine_request("keyed", true))
+        .await
+        .expect("the member's next key serves the stream");
+    let committed = started.elapsed();
+    drain(stream).await;
+    assert!(
+        committed >= Duration::from_millis(300),
+        "the next key is tried after the configured backoff, not at once: {committed:?}"
+    );
+    assert!(
+        committed < Duration::from_secs(5),
+        "the ladder moved to the next key instead of waiting out the reset"
+    );
+    assert_eq!(
+        seen.lock().expect("seen lock").clone(),
+        vec!["base-key".to_owned(), "extra-key".to_owned()],
+        "the spent key once, then the next one"
+    );
+    let rows = attempts(&bus);
+    assert_eq!(rows.len(), 2, "two attempts, both on the member: {rows:?}");
+    assert_eq!(rows[0].provider, "keys");
+    assert_eq!(rows[0].credential_id.as_deref(), Some("key-0"));
+    assert_eq!(rows[0].outcome, AttemptOutcome::Failed);
+    assert_eq!(rows[0].http_status, Some(429));
+    assert_eq!(rows[1].provider, "keys");
+    assert_eq!(rows[1].credential_id.as_deref(), Some("key-1"));
+    assert_eq!(rows[1].outcome, AttemptOutcome::Streaming);
+    assert_eq!(
+        cooldowns
+            .cooling_credentials("keys", time::OffsetDateTime::now_utc())
+            .await,
+        vec!["key-0".to_owned()],
+        "only the spent key cools"
+    );
+
+    // The next stream goes straight to the key that can serve.
+    drain(
+        engine
+            .execute_stream(engine_request("keyed", true))
+            .await
+            .expect("served"),
+    )
+    .await;
+    assert_eq!(
+        seen.lock().expect("seen lock").clone(),
+        vec![
+            "base-key".to_owned(),
+            "extra-key".to_owned(),
+            "extra-key".to_owned()
+        ],
+        "a spent key is not asked again while it cools"
+    );
+}
+
+#[tokio::test]
+async fn a_pool_whose_members_are_all_spent_answers_as_an_exhausted_ladder() {
+    let first = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let second = spawn_upstream(upstream_429_with(SPENT_FOR_3S, None)).await;
+    let (engine, bus) = build_engine(
+        vec![member("first", first, None), member("second", second, None)],
+        vec![pool(
+            "spent",
+            vec!["first", "second"],
+            ladder_retry(),
+            Default::default(),
+        )],
+    );
+
+    let error = engine
+        .execute(engine_request("spent", false))
+        .await
+        .expect_err("no member has anything to serve");
+    let EngineError::RetryExhausted {
+        attempts: calls,
+        last,
+        retry_after,
+    } = &error
+    else {
+        panic!("a pool that walked its members is an exhausted ladder, got {error:?}");
+    };
+    assert_eq!(
+        *calls, 2,
+        "one call per member: a spent member is not retried"
+    );
+    assert!(matches!(
+        last.as_ref(),
+        EngineError::Upstream { status: 429, .. }
+    ));
+    assert_eq!(
+        *retry_after,
+        Some(Duration::from_secs(3)),
+        "the last member's reset is the advice"
+    );
+    assert_eq!(error.status_code(), 429);
+    assert!(
+        !error.should_retry(),
+        "as for a pool exhausted by header-advised 429s"
+    );
+    assert_eq!(attempts(&bus).len(), 2);
+}
+
+#[tokio::test]
+async fn a_stream_from_a_pool_whose_members_are_all_spent_answers_as_an_exhausted_ladder() {
+    let first = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let second = spawn_upstream(upstream_429_with(SPENT_FOR_3S, None)).await;
+    let (engine, bus) = build_engine(
+        vec![member("first", first, None), member("second", second, None)],
+        vec![pool(
+            "spent",
+            vec!["first", "second"],
+            ladder_retry(),
+            Default::default(),
+        )],
+    );
+
+    let error = engine
+        .execute_stream(engine_request("spent", true))
+        .await
+        .expect_err("nothing was committed and no member has anything to serve");
+    let EngineError::RetryExhausted {
+        attempts: calls,
+        last,
+        ..
+    } = &error
+    else {
+        panic!("a pool that walked its members is an exhausted ladder, got {error:?}");
+    };
+    assert_eq!(*calls, 2, "one call per member");
+    assert!(matches!(
+        last.as_ref(),
+        EngineError::Upstream { status: 429, .. }
+    ));
+    assert!(!error.should_retry());
+    assert_eq!(attempts(&bus).len(), 2);
+}
+
+#[tokio::test]
+async fn a_spent_last_member_ends_a_pool_like_any_other_last_failure() {
+    let down = spawn_upstream(upstream_json(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        r#"{"error":"down"}"#,
+    ))
+    .await;
+    let spent = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let (engine, bus) = build_engine(
+        vec![member("down", down, None), member("spent", spent, None)],
+        vec![pool(
+            "mixed",
+            vec!["down", "spent"],
+            ladder_retry(),
+            Default::default(),
+        )],
+    );
+
+    let error = engine
+        .execute(engine_request("mixed", false))
+        .await
+        .expect_err("no member serves");
+    let EngineError::RetryExhausted {
+        attempts: calls,
+        last,
+        ..
+    } = &error
+    else {
+        panic!("the pool's ladder ran out, got {error:?}");
+    };
+    assert_eq!(
+        *calls, 3,
+        "two on the member that failed transiently, one on the spent one"
+    );
+    assert!(matches!(
+        last.as_ref(),
+        EngineError::Upstream { status: 429, .. }
+    ));
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(30)));
+    let rows = attempts(&bus);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2].provider, "spent");
+    assert_eq!(rows[2].http_status, Some(429));
+}
