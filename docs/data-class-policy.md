@@ -19,6 +19,10 @@ token counts, costs, model names and error kinds. A test
 (`cache_and_dedup::with_every_opt_in_off_nothing_is_stored_and_every_request_runs`)
 asserts that no recorded row contains prompt or response text.
 
+A key's budget windows (`[[auth.clients.<id>.windows]]`) are rebuilt from
+these rows when the daemon starts, so a week or month window outlives a
+restart. Without `[storage]` they start empty.
+
 ## Opt-in stores
 
 ### Response cache — `[server.cache] enabled = true`
@@ -112,16 +116,23 @@ features)
 - **Stores:** the same data the in-process admission state holds —
   per-caller request counts, token reservations, micro-USD spend and
   reservations, in-flight slot counts, lease records (caller, member,
-  model, reserved amounts), cooldown reset times, and usage events as
-  JSON (the same ledger rows, no prompt or response bytes). No prompt or
-  response content crosses this seam; the body digest is the only body
-  derivative.
+  model, reserved amounts, and the budget windows a lease holds),
+  cooldown reset times, and usage events as JSON (the same ledger rows,
+  no prompt or response bytes). A budget window adds its own counters,
+  keyed by caller, window, bucket and, for a model-scoped window, the
+  model globs from the key's configuration. No prompt or response content
+  crosses this seam; the body digest is the only body derivative.
 - **Where:** the configured Redis (keyed under the shared prefix; keys
   expire on their window TTLs, leases after 1h) or Postgres (the
   replica schema; window rows are purged on a timer).
-- **Retention:** window rows live only as long as their window (plus a
-  bounded grace); usage events live until the operator drains or drops
+- **Retention:** window rows live only as long as their window plus 48 h
+  for late settlements (a week's for 7 days and 48 h, a month's for its
+  length and 48 h); usage events live until the operator drains or drops
   them.
+- **Leases never settled** (a crashed replica): Postgres releases what a
+  lease held when the purge drops it, an hour after it was made. In Redis
+  the lease record expires after 1h, but what it reserved stays in its
+  counters until they expire with their window.
 
 ### MCP gateway — `[mcp]` (the `mcp-gateway` feature)
 

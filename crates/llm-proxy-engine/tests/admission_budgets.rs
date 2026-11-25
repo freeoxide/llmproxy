@@ -17,9 +17,10 @@ use axum::http::{StatusCode, header};
 use axum::routing::post;
 use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
-    AppConfig, AuthStyle, ClientKeySpec, KeyBudgetConfig, KeyWindowLimits, PoolConfig,
-    PoolStrategy, ProviderAdapterConfig, ProviderConcurrencyConfig, ProviderConfig,
+    AppConfig, AuthStyle, BudgetWindow, ClientKeySpec, KeyBudgetConfig, KeyWindowLimits,
+    PoolConfig, PoolStrategy, ProviderAdapterConfig, ProviderConcurrencyConfig, ProviderConfig,
     ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
+    WindowMetric, WindowPeriod,
 };
 use llm_proxy_engine::{
     Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, Cache, CacheEntry, CacheKey,
@@ -31,6 +32,7 @@ use llm_proxy_protocol::core::{
     SamplingOptions, Usage,
 };
 use llm_proxy_storage::{EventBus, ProxyEvent, RecordingBus};
+use time::OffsetDateTime;
 
 async fn spawn_upstream(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -326,10 +328,114 @@ fn fake_auth_config() -> llm_proxy_core::AuthConfig {
                     unestimatable: llm_proxy_core::UnestimatableCostPolicy::Reject,
                     assumed_max_output_tokens: 5,
                 }),
+                windows: Vec::new(),
             },
         )]),
         admin: None,
     }
+}
+
+/// An upstream that answers at once and counts the calls it served.
+fn upstream_counting(calls: Arc<AtomicUsize>) -> Router {
+    Router::new().route(
+        "/{*path}",
+        post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":4}}"#,
+                )
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_cost_window_refuses_with_402_before_the_upstream_and_names_its_boundary() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ok = spawn_upstream(upstream_counting(Arc::clone(&calls))).await;
+    // Output at 0.01 USD a token: one answer (10 in, 4 out) bills
+    // 0.0401 USD, and a request reserves 0.05 for its 5 output tokens.
+    let mut priced = provider(ok, None);
+    if let Some(price) = priced
+        .pricing
+        .get_mut(&llm_proxy_core::ModelId::new("claude-sonnet-4-6"))
+    {
+        price.output = "0.01".parse().expect("decimal");
+    }
+    let registry = ProviderRegistry::from_providers(vec![priced]).expect("registry");
+    let mut auth = fake_auth_config();
+    let ClientKeySpec::Policy {
+        budget, windows, ..
+    } = auth.clients.get_mut("laptop").expect("the key")
+    else {
+        panic!("laptop is a policy key");
+    };
+    *budget = None;
+    windows.push(BudgetWindow {
+        period: WindowPeriod::Week,
+        days: None,
+        hours: None,
+        metric: WindowMetric::Cost,
+        max: "0.06".parse().expect("decimal"),
+        models: vec!["claude-*".to_owned()],
+    });
+    // Sunday noon UTC: this week's window ends at Monday 00:00.
+    let sunday = OffsetDateTime::parse(
+        "2026-11-22T12:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("fixed clock");
+    let admission =
+        Arc::new(PolicyAdmission::from_config(&auth, &registry).with_clock(move || sunday));
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+        .build()
+        .expect("engine");
+
+    engine
+        .execute(distinct_engine_request(
+            "laptop",
+            "claude-sonnet-4-6",
+            "one",
+        ))
+        .await
+        .expect("the first request fits the week's window");
+    let error = engine
+        .execute(distinct_engine_request(
+            "laptop",
+            "claude-sonnet-4-6",
+            "two",
+        ))
+        .await
+        .expect_err("0.0401 billed + 0.05 estimated is over the 0.06 window");
+    let EngineError::BudgetExhausted {
+        message,
+        retry_after,
+    } = &error
+    else {
+        panic!("expected BudgetExhausted, got {error:?}");
+    };
+    assert_eq!(error.status_code(), 402);
+    assert!(
+        message.contains("cost limit 0.06 USD per week on claude-*"),
+        "got {message}"
+    );
+    assert_eq!(
+        *retry_after,
+        Some(Duration::from_secs(12 * 3_600)),
+        "Retry-After ends at Monday 00:00 UTC"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the refused request never reached the upstream"
+    );
 }
 
 #[tokio::test]

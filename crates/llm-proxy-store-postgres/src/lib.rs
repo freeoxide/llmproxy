@@ -36,9 +36,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use llm_proxy_core::WindowMetric;
 use llm_proxy_engine::{
-    AdmissionBackend, EngineError, KeyPolicy, LeaseId, PolicyAdmission, ReservationDemand,
-    Settlement,
+    AdmissionBackend, EngineError, KeyPolicy, LeaseId, LimitWindow, PolicyAdmission,
+    ReservationDemand, Settlement, WindowLoad,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -193,10 +194,11 @@ impl PostgresStore {
     }
 
     /// Deletes window rows that can no longer be queried: minute rows
-    /// older than two minutes, day rows older than one day, and leases
-    /// older than the lease TTL. An expired lease held in-flight slots,
-    /// reserved tokens and reserved budget until its owner died; deleting
-    /// it without releasing those would leak them permanently (after `cap`
+    /// older than two minutes, day rows older than one day, budget-window
+    /// rows whose bucket ended more than 48 hours ago, and leases older
+    /// than the lease TTL. An expired lease held in-flight slots, reserved
+    /// tokens and reserved budget until its owner died; deleting it
+    /// without releasing those would leak them permanently (after `cap`
     /// crashed leases a member sits at its in-flight cap forever), so the
     /// purge releases exactly what [`PostgresAdmissionBackend::settle`]
     /// would have — in one transaction, locking the lease rows so a
@@ -207,10 +209,18 @@ impl PostgresStore {
     ///
     /// [`PostgresStoreError::Query`] when the release or deletes fail.
     pub async fn purge_expired(&self) -> Result<u64, PostgresStoreError> {
-        let minute_cut = unix_minute(OffsetDateTime::now_utc()) - 2;
-        let today = OffsetDateTime::now_utc().date();
+        let now = OffsetDateTime::now_utc();
+        let minute_cut = unix_minute(now) - 2;
+        let today = now.date();
         let day_cut = pg_date(today.previous_day().unwrap_or(today));
-        let lease_cut = OffsetDateTime::now_utc() - LEASE_TTL;
+        let lease_cut = now
+            .checked_sub(time::Duration::seconds(
+                i64::try_from(LEASE_TTL.as_secs()).unwrap_or(i64::MAX),
+            ))
+            .unwrap_or(now);
+        let window_cut = now
+            .unix_timestamp()
+            .saturating_sub(i64::try_from(WINDOW_GRACE.as_secs()).unwrap_or(i64::MAX));
         let mut client = self.connection().await?;
         let tx = client.transaction().await?;
         let expired = tx
@@ -221,41 +231,7 @@ impl PostgresStore {
             .await?;
         let ids: Vec<uuid::Uuid> = expired.iter().map(|row| row.get(0)).collect();
         if !ids.is_empty() {
-            tx.execute(
-                "UPDATE admission_minutes w \
-                 SET tokens = GREATEST(w.tokens - l.reserved_tokens, 0) \
-                 FROM admission_leases l \
-                 WHERE l.id = ANY($1) AND l.reserved_tokens > 0 \
-                 AND w.caller = l.caller AND w.minute = l.minute",
-                &[&ids],
-            )
-            .await?;
-            tx.execute(
-                "UPDATE admission_days d \
-                 SET reserved_usd = GREATEST(d.reserved_usd - l.reserved_usd, 0) \
-                 FROM admission_leases l \
-                 WHERE l.id = ANY($1) AND l.reserved_usd <> 0 \
-                 AND d.caller = l.caller AND d.day = l.day",
-                &[&ids],
-            )
-            .await?;
-            tx.execute(
-                "UPDATE admission_inflight_members m \
-                 SET count = GREATEST(m.count - 1, 0) \
-                 FROM admission_leases l \
-                 WHERE l.id = ANY($1) AND l.holds_member_slot AND m.member = l.member",
-                &[&ids],
-            )
-            .await?;
-            tx.execute(
-                "UPDATE admission_inflight_models g \
-                 SET count = GREATEST(g.count - 1, 0) \
-                 FROM admission_leases l \
-                 WHERE l.id = ANY($1) AND l.holds_model_slot \
-                 AND g.member = l.member AND g.model = l.model",
-                &[&ids],
-            )
-            .await?;
+            release_expired_leases(&tx, &ids).await?;
         }
         let rows = tx
             .execute("DELETE FROM admission_leases WHERE id = ANY($1)", &[&ids])
@@ -271,6 +247,13 @@ impl PostgresStore {
         let total = total.saturating_add(rows);
         let rows = client
             .execute("DELETE FROM admission_days WHERE day < $1", &[&day_cut])
+            .await?;
+        let total = total.saturating_add(rows);
+        let rows = client
+            .execute(
+                "DELETE FROM admission_windows WHERE bucket_end < $1",
+                &[&window_cut],
+            )
             .await?;
         Ok(total.saturating_add(rows))
     }
@@ -300,6 +283,14 @@ fn until_next_day(now: OffsetDateTime) -> Duration {
 /// How long an unsettled lease holds its reservation before the purge
 /// drops it (a crashed replica's crash bound).
 const LEASE_TTL: Duration = Duration::from_secs(3600);
+
+/// How long a budget window's counters outlive their bucket, so a late
+/// settlement still lands; the purge deletes them after it.
+const WINDOW_GRACE: Duration = Duration::from_secs(48 * 3600);
+
+/// How a lease's window hold names what it holds, in `admission_lease_windows`.
+const METRIC_TOKENS: &str = "tokens";
+const METRIC_COST: &str = "cost";
 
 /// The advisory-lock key serializing schema creation across every
 /// process sharing the database (see [`PostgresStore::ensure_schema`]).
@@ -372,8 +363,20 @@ impl PostgresAdmissionBackend {
         let reserved_usd: i64 = row.get(6);
         let holds_member_slot: bool = row.get(7);
         let holds_model_slot: bool = row.get(8);
+        let holds = tx
+            .query(
+                "SELECT window_name, scope, bucket_start, metric, reserved \
+                 FROM admission_lease_windows WHERE lease_id = $1",
+                &[&id],
+            )
+            .await?;
         tx.execute("DELETE FROM admission_leases WHERE id = $1", &[&id])
             .await?;
+        tx.execute(
+            "DELETE FROM admission_lease_windows WHERE lease_id = $1",
+            &[&id],
+        )
+        .await?;
 
         // Token window: release the estimate, charge the reported total,
         // into the minute the reservation was made in.
@@ -414,6 +417,9 @@ impl PostgresAdmissionBackend {
             )
             .await?;
         }
+
+        self.settle_window_holds(&tx, lease, &caller, holds, settlement)
+            .await?;
 
         if holds_member_slot {
             tx.execute(
@@ -522,6 +528,67 @@ impl PostgresAdmissionBackend {
                     ),
                     retry_after: Some(until_next_day(demand.now)),
                 });
+            }
+        }
+        Ok(())
+    }
+
+    /// Each budget window's check inside the same transaction, in
+    /// configured order: the bucket's counter takes what the request
+    /// reserves, and the first bucket that cannot hold it refuses. An
+    /// uncommitted transaction rolls back on drop, so a refusal leaves no
+    /// counter behind, in any window or shorthand check before it.
+    async fn check_budget_windows(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        demand: &ReservationDemand<'_>,
+    ) -> Result<(), EngineError> {
+        for window in demand.windows {
+            let now = demand.now.unix_timestamp();
+            let bucket = window.bucket_at(now)?;
+            let name = window.window.to_string();
+            let amount = i64::try_from(window.reserved).unwrap_or(i64::MAX);
+            let max = i64::try_from(window.max).unwrap_or(i64::MAX);
+            let over = |used: u64| window.exhausted(bucket, now, WindowLoad { used, reserved: 0 });
+            let take = |column: &'static str, returning: &'static str, amount: i64| {
+                take_from_window(
+                    tx,
+                    demand.caller,
+                    &name,
+                    &window.scope,
+                    bucket,
+                    column,
+                    returning,
+                    amount,
+                )
+            };
+            match window.metric {
+                WindowMetric::Requests => {
+                    let row = take("requests", "requests", 1).await?;
+                    let requests: i64 = row.get(0);
+                    if requests > max {
+                        return Err(over(u64::try_from((requests - 1).max(0)).unwrap_or(0)));
+                    }
+                }
+                WindowMetric::Tokens => {
+                    let row = take("tokens", "tokens", amount).await?;
+                    let tokens: i64 = row.get(0);
+                    if tokens > max {
+                        return Err(over(u64::try_from((tokens - amount).max(0)).unwrap_or(0)));
+                    }
+                }
+                WindowMetric::Cost => {
+                    let row = take("reserved_usd", "spent_usd, reserved_usd", amount).await?;
+                    let spent: i64 = row.get(0);
+                    let reserved: i64 = row.get(1);
+                    if spent.saturating_add(reserved) > max {
+                        return Err(window.exhausted(
+                            bucket,
+                            now,
+                            WindowLoad::money(spent, reserved - amount),
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -636,6 +703,92 @@ impl PostgresAdmissionBackend {
         Ok(())
     }
 
+    /// Settlement of a lease's budget-window holds: each is released into
+    /// the bucket it was made in, and what the request used is charged to
+    /// the bucket current at settlement, so nothing is dropped at a
+    /// boundary.
+    async fn settle_window_holds(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        lease: &LeaseId,
+        caller: &str,
+        holds: Vec<tokio_postgres::Row>,
+        settlement: &Settlement,
+    ) -> Result<(), PostgresStoreError> {
+        let now = settlement.now.unix_timestamp();
+        for hold in holds {
+            let (name, scope, made, metric, reserved): (String, String, i64, String, i64) = (
+                hold.get(0),
+                hold.get(1),
+                hold.get(2),
+                hold.get(3),
+                hold.get(4),
+            );
+            let placed =
+                LimitWindow::from_name(&name).and_then(|window| window.bucket_containing(now));
+            let Some(bucket) = placed else {
+                tracing::warn!(
+                    window = %name,
+                    lease = lease.as_str(),
+                    "admission settle: the hold's window or the bucket current now cannot be \
+                     placed on the calendar; the hold stays until the purge releases it"
+                );
+                continue;
+            };
+            match metric.as_str() {
+                METRIC_TOKENS => {
+                    tx.execute(
+                        "UPDATE admission_windows \
+                     SET tokens = GREATEST(tokens - $1, 0) \
+                     WHERE caller = $2 AND window_name = $3 AND scope = $4 AND bucket_start = $5",
+                        &[&reserved, &caller, &name, &scope, &made],
+                    )
+                    .await?;
+                    if let Some(tokens) = settlement.usage_tokens {
+                        let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
+                        tx.execute(
+                            "INSERT INTO admission_windows \
+                         (caller, window_name, scope, bucket_start, bucket_end, tokens) \
+                         VALUES ($1, $2, $3, $4, $5, $6) \
+                         ON CONFLICT (caller, window_name, scope, bucket_start) DO UPDATE \
+                         SET tokens = admission_windows.tokens + $6",
+                            &[&caller, &name, &scope, &bucket.start, &bucket.end, &tokens],
+                        )
+                        .await?;
+                    }
+                }
+                METRIC_COST => {
+                    tx.execute(
+                        "UPDATE admission_windows \
+                     SET reserved_usd = GREATEST(reserved_usd - $1, 0) \
+                     WHERE caller = $2 AND window_name = $3 AND scope = $4 AND bucket_start = $5",
+                        &[&reserved, &caller, &name, &scope, &made],
+                    )
+                    .await?;
+                    if let Some(charged) = settlement.charged_usd {
+                        tx.execute(
+                            "INSERT INTO admission_windows \
+                         (caller, window_name, scope, bucket_start, bucket_end, spent_usd) \
+                         VALUES ($1, $2, $3, $4, $5, $6) \
+                         ON CONFLICT (caller, window_name, scope, bucket_start) DO UPDATE \
+                         SET spent_usd = admission_windows.spent_usd + $6",
+                            &[&caller, &name, &scope, &bucket.start, &bucket.end, &charged],
+                        )
+                        .await?;
+                    }
+                }
+                other => {
+                    tracing::warn!(
+                        metric = other,
+                        lease = lease.as_str(),
+                        "admission settle: a lease hold with a metric this build does not know"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Inserts the lease row for an admission that passed every check;
     /// the purge drops it after the TTL even if the owning replica
     /// crashes mid-request.
@@ -647,6 +800,12 @@ impl PostgresAdmissionBackend {
         day: &PgDate,
     ) -> Result<LeaseId, EngineError> {
         let id = Uuid::new_v4();
+        // Only the daily budget reserves against the day's row; a cost
+        // window's estimate is held in its own bucket.
+        let day_reserved_usd: i64 = match demand.budget_usd_per_day {
+            Some(_) => demand.estimate_usd.unwrap_or(0),
+            None => 0,
+        };
         tx.execute(
             "INSERT INTO admission_leases \
              (id, caller, member, model, minute, day, reserved_tokens, reserved_usd, \
@@ -660,15 +819,156 @@ impl PostgresAdmissionBackend {
                 &minute,
                 day,
                 &(i64::try_from(demand.reserved_tokens).unwrap_or(0)),
-                &(demand.estimate_usd.unwrap_or(0)),
+                &day_reserved_usd,
                 &demand.member_cap.is_some(),
                 &demand.model_cap.is_some(),
             ],
         )
         .await
         .map_err(|error| store_error(&error))?;
+        // The window holds settlement releases: none for a requests
+        // window, whose count is final once taken. A window that cannot be
+        // placed has already refused the admission. The engine sends one
+        // demand per window, scope and metric, so these rows are distinct.
+        for window in demand
+            .windows
+            .iter()
+            .filter(|window| window.metric != WindowMetric::Requests)
+        {
+            let scope: &str = &window.scope;
+            if let Ok(bucket) = window.bucket_at(demand.now.unix_timestamp()) {
+                let amount = i64::try_from(window.reserved).unwrap_or(i64::MAX);
+                tx.execute(
+                    "INSERT INTO admission_lease_windows \
+                     (lease_id, window_name, scope, bucket_start, metric, reserved) \
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                    &[
+                        &id,
+                        &window.window.to_string(),
+                        &scope,
+                        &bucket.start,
+                        &window.metric.to_string(),
+                        &amount,
+                    ],
+                )
+                .await
+                .map_err(|error| store_error(&error))?;
+            }
+        }
         Ok(LeaseId::new(id.to_string()))
     }
+}
+
+/// What an expired lease held, released exactly as a settlement would
+/// have: its minute tokens, its day's reserved budget, its in-flight
+/// slots and its budget-window holds. Its window holds are deleted with it.
+async fn release_expired_leases(
+    tx: &tokio_postgres::Transaction<'_>,
+    ids: &[uuid::Uuid],
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute(
+        "UPDATE admission_minutes w \
+         SET tokens = GREATEST(w.tokens - l.reserved_tokens, 0) \
+         FROM admission_leases l \
+         WHERE l.id = ANY($1) AND l.reserved_tokens > 0 \
+         AND w.caller = l.caller AND w.minute = l.minute",
+        &[&ids],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE admission_days d \
+         SET reserved_usd = GREATEST(d.reserved_usd - l.reserved_usd, 0) \
+         FROM admission_leases l \
+         WHERE l.id = ANY($1) AND l.reserved_usd <> 0 \
+         AND d.caller = l.caller AND d.day = l.day",
+        &[&ids],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE admission_inflight_members m \
+         SET count = GREATEST(m.count - 1, 0) \
+         FROM admission_leases l \
+         WHERE l.id = ANY($1) AND l.holds_member_slot AND m.member = l.member",
+        &[&ids],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE admission_inflight_models g \
+         SET count = GREATEST(g.count - 1, 0) \
+         FROM admission_leases l \
+         WHERE l.id = ANY($1) AND l.holds_model_slot \
+         AND g.member = l.member AND g.model = l.model",
+        &[&ids],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE admission_windows w \
+         SET tokens = GREATEST(w.tokens - h.reserved, 0) \
+         FROM admission_lease_windows h \
+         JOIN admission_leases l ON l.id = h.lease_id \
+         WHERE h.lease_id = ANY($1) AND h.metric = 'tokens' \
+         AND w.caller = l.caller AND w.window_name = h.window_name \
+         AND w.scope = h.scope AND w.bucket_start = h.bucket_start",
+        &[&ids],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE admission_windows w \
+         SET reserved_usd = GREATEST(w.reserved_usd - h.reserved, 0) \
+         FROM admission_lease_windows h \
+         JOIN admission_leases l ON l.id = h.lease_id \
+         WHERE h.lease_id = ANY($1) AND h.metric = 'cost' \
+         AND w.caller = l.caller AND w.window_name = h.window_name \
+         AND w.scope = h.scope AND w.bucket_start = h.bucket_start",
+        &[&ids],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM admission_lease_windows WHERE lease_id = ANY($1)",
+        &[&ids],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Adds `amount` to one counter of one budget window's bucket, creating
+/// the bucket's row, and returns the columns `returning` names. `column`
+/// and `returning` are this file's literals, never input.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one statement's parts; a struct for them would only be taken apart here"
+)]
+async fn take_from_window(
+    tx: &tokio_postgres::Transaction<'_>,
+    caller: &str,
+    window: &str,
+    scope: &str,
+    bucket: llm_proxy_engine::WindowBucket,
+    column: &'static str,
+    returning: &'static str,
+    amount: i64,
+) -> Result<tokio_postgres::Row, EngineError> {
+    let sql = format!(
+        "INSERT INTO admission_windows \
+         (caller, window_name, scope, bucket_start, bucket_end, {column}) \
+         VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (caller, window_name, scope, bucket_start) DO UPDATE \
+         SET {column} = admission_windows.{column} + $6 \
+         RETURNING {returning}"
+    );
+    tx.query_one(
+        sql.as_str(),
+        &[
+            &caller,
+            &window,
+            &scope,
+            &bucket.start,
+            &bucket.end,
+            &amount,
+        ],
+    )
+    .await
+    .map_err(|error| store_error(&error))
 }
 
 fn parse_lease_id(lease: &LeaseId) -> Result<Uuid, PostgresStoreError> {
@@ -700,6 +1000,7 @@ impl AdmissionBackend for PostgresAdmissionBackend {
         if demand.tracks_caller() {
             self.check_windows(&tx, demand, minute, &day).await?;
             self.check_budget(&tx, demand, &day).await?;
+            self.check_budget_windows(&tx, demand).await?;
         }
         self.check_caps(&tx, demand).await?;
 

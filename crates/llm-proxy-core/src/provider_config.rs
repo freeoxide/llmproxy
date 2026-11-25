@@ -755,12 +755,17 @@ pub struct AuthConfig {
 /// rpd = 5_000
 /// [auth.clients.laptop.budget]
 /// usd_per_day = "10.00"
+///
+/// # more windows, each its own period, metric and cap
+/// [[auth.clients.laptop.windows]]
+/// period = "week"
+/// metric = "requests"
+/// max = 5_000
 /// ```
 /// `Serialize` is deliberately not implemented: verifiers must not be
 /// serializable, and the `[auth.clients]` map is `skip_serializing` on
 /// [`AuthConfig`] anyway.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
 pub enum ClientKeySpec {
     /// A bare PHC verifier string: no policy fields.
     Verifier(
@@ -774,19 +779,88 @@ pub enum ClientKeySpec {
         /// Model globs this key may request (`["*"]` or empty allows all).
         /// An empty or missing model in the request fails closed (backlog
         /// 18): a restricted key may not run unattributable work.
-        #[serde(default)]
         allow_models: Vec<String>,
         /// Provider (or pool) name globs this key may address. Empty allows
         /// all.
-        #[serde(default)]
         allow_providers: Vec<String>,
         /// Rate windows for this key (plan 05 step 5).
-        #[serde(default)]
         limits: Option<KeyWindowLimits>,
         /// Spend budget for this key (plan 05 step 4).
-        #[serde(default)]
         budget: Option<KeyBudgetConfig>,
+        /// More windows for this key, each with its own period, metric and
+        /// maximum: `[[auth.clients.<id>.windows]]`. Enforced beside
+        /// `limits` and `budget`.
+        windows: Vec<BudgetWindow>,
     },
+}
+
+/// The table half of [`ClientKeySpec`], as it reads from a config file.
+#[derive(Deserialize)]
+struct PolicyTable {
+    verifier: SecretString,
+    #[serde(default)]
+    allow_models: Vec<String>,
+    #[serde(default)]
+    allow_providers: Vec<String>,
+    #[serde(default)]
+    limits: Option<KeyWindowLimits>,
+    #[serde(default)]
+    budget: Option<KeyBudgetConfig>,
+    #[serde(default)]
+    windows: Vec<BudgetWindow>,
+}
+
+// By hand rather than `#[serde(untagged)]`: an untagged enum answers every
+// bad field with "did not match any variant" and drops the error naming it,
+// so a misspelled period or metric inside a window would go unexplained.
+impl<'de> Deserialize<'de> for ClientKeySpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Spec;
+
+        impl<'de> serde::de::Visitor<'de> for Spec {
+            type Value = ClientKeySpec;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a verifier string or a key table")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ClientKeySpec::Verifier(SecretString::from(value)))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let table =
+                    PolicyTable::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let PolicyTable {
+                    verifier,
+                    allow_models,
+                    allow_providers,
+                    limits,
+                    budget,
+                    windows,
+                } = table;
+                Ok(ClientKeySpec::Policy {
+                    verifier,
+                    allow_models,
+                    allow_providers,
+                    limits,
+                    budget,
+                    windows,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Spec)
+    }
 }
 
 impl ClientKeySpec {
@@ -816,6 +890,158 @@ pub struct KeyWindowLimits {
     /// Requests per UTC day.
     #[serde(default)]
     pub rpd: Option<u64>,
+}
+
+/// The period a [`BudgetWindow`] counts in.
+///
+/// A period that never resets (`total`) is not built: its counters live in
+/// memory and are rebuilt from the usage ledger, which keeps rows only as
+/// long as `[storage]` retention allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowPeriod {
+    /// Each UTC day, from 00:00.
+    Day,
+    /// Each week, from Monday 00:00 UTC.
+    Week,
+    /// Each calendar month, from the first day at 00:00 UTC.
+    Month,
+    /// A cycle of `days` days, counted from the unix epoch so no anchor is
+    /// stored and a restart cannot move it.
+    Days,
+    /// A cycle of `hours` hours, counted from the unix epoch.
+    Hours,
+}
+
+impl WindowPeriod {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Days => "days",
+            Self::Hours => "hours",
+        }
+    }
+}
+
+/// What a [`BudgetWindow`] caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMetric {
+    /// Admitted requests: one per request, counted when it is admitted.
+    Requests,
+    /// Tokens: the estimate is reserved at admission and replaced by the
+    /// provider-reported total at settlement.
+    Tokens,
+    /// Spend in USD: the estimated cost is reserved and replaced by what
+    /// the provider billed.
+    Cost,
+}
+
+impl std::fmt::Display for WindowMetric {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::Cost => "cost",
+        })
+    }
+}
+
+/// One budget window of a client key: a maximum of one metric per period,
+/// over the whole key or over some models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetWindow {
+    /// The period the window counts in.
+    pub period: WindowPeriod,
+    /// Days per cycle; set exactly when `period = "days"`.
+    #[serde(default)]
+    pub days: Option<u32>,
+    /// Hours per cycle; set exactly when `period = "hours"`.
+    #[serde(default)]
+    pub hours: Option<u32>,
+    /// What the window caps.
+    pub metric: WindowMetric,
+    /// The maximum per period: above zero, a whole number of requests or
+    /// tokens, a decimal for cost.
+    pub max: Decimal,
+    /// Model globs the window counts, matched against the model the client
+    /// asked for; empty counts every model. A glob may not contain a comma,
+    /// the separator the counters are named by.
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+/// Windows one client key may carry. Each is one more counter per request
+/// in every admission backend.
+const MAX_KEY_WINDOWS: usize = 8;
+/// Model globs one window may count.
+const MAX_WINDOW_MODELS: usize = 50;
+
+/// Refuses a key's windows that could not be enforced as written: a cap
+/// that is zero or not whole, a cycle length missing where its period needs
+/// one or set where it does not, a comma in a model glob, or too many of
+/// either.
+fn validate_key_windows(key_id: &str, windows: &[BudgetWindow]) -> Result<(), CoreError> {
+    let refuse = |message: String| CoreError::ConfigValidation {
+        message: format!("[auth.clients.{key_id}.windows] {message}"),
+        source: None,
+    };
+    if windows.len() > MAX_KEY_WINDOWS {
+        return Err(refuse(format!(
+            "{} windows listed, at most {MAX_KEY_WINDOWS}",
+            windows.len()
+        )));
+    }
+    for (index, window) in windows.iter().enumerate() {
+        let refuse = |message: String| refuse(format!("window {}: {message}", index + 1));
+        if window.max <= Decimal::ZERO {
+            return Err(refuse("max must be above 0".to_owned()));
+        }
+        if matches!(window.metric, WindowMetric::Requests | WindowMetric::Tokens)
+            && !window.max.fract().is_zero()
+        {
+            return Err(refuse(format!(
+                "max {} is not a whole number of {}",
+                window.max.normalize(),
+                window.metric
+            )));
+        }
+        for (field, period, length) in [
+            ("days", WindowPeriod::Days, window.days),
+            ("hours", WindowPeriod::Hours, window.hours),
+        ] {
+            match (length, window.period == period) {
+                (None, true) => {
+                    return Err(refuse(format!(
+                        "period \"{}\" needs {field} = <at least 1>",
+                        window.period.name()
+                    )));
+                }
+                (Some(0), true) => {
+                    return Err(refuse(format!("{field} must be at least 1")));
+                }
+                (Some(_), false) => {
+                    return Err(refuse(format!(
+                        "{field} is set, but the period is \"{}\"",
+                        window.period.name()
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if window.models.len() > MAX_WINDOW_MODELS {
+            return Err(refuse(format!("at most {MAX_WINDOW_MODELS} model globs")));
+        }
+        if let Some(glob) = window.models.iter().find(|glob| glob.contains(',')) {
+            return Err(refuse(format!(
+                "model glob {glob:?} may not contain a comma"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How a key's budget treats a request whose cost cannot be estimated (no
@@ -3040,8 +3266,13 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
     let policy_is_empty = |models: &[String],
                            providers: &[String],
                            limits: &Option<KeyWindowLimits>,
-                           budget: &Option<KeyBudgetConfig>| {
-        models.is_empty() && providers.is_empty() && limits.is_none() && budget.is_none()
+                           budget: &Option<KeyBudgetConfig>,
+                           windows: &[BudgetWindow]| {
+        models.is_empty()
+            && providers.is_empty()
+            && limits.is_none()
+            && budget.is_none()
+            && windows.is_empty()
     };
     match (current, next) {
         (ClientKeySpec::Verifier(_), ClientKeySpec::Verifier(_)) => true,
@@ -3051,6 +3282,7 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
                 allow_providers,
                 limits,
                 budget,
+                windows,
                 ..
             },
             ClientKeySpec::Policy {
@@ -3058,6 +3290,7 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
                 allow_providers: next_providers,
                 limits: next_limits,
                 budget: next_budget,
+                windows: next_windows,
                 ..
             },
         ) => {
@@ -3065,6 +3298,7 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
                 && allow_providers == next_providers
                 && limits == next_limits
                 && budget == next_budget
+                && windows == next_windows
         }
         (
             ClientKeySpec::Verifier(_),
@@ -3073,6 +3307,7 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
                 allow_providers,
                 limits,
                 budget,
+                windows,
                 ..
             },
         )
@@ -3082,10 +3317,11 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
                 allow_providers,
                 limits,
                 budget,
+                windows,
                 ..
             },
             ClientKeySpec::Verifier(_),
-        ) => policy_is_empty(allow_models, allow_providers, limits, budget),
+        ) => policy_is_empty(allow_models, allow_providers, limits, budget, windows),
     }
 }
 
@@ -3321,7 +3557,7 @@ fn validate_auth_config(auth: &AuthConfig, bind: SocketAddr) -> Result<(), CoreE
         }
         AuthMode::None | AuthMode::ClientKeys => {}
     }
-    for key_id in auth.clients.keys() {
+    for (key_id, spec) in &auth.clients {
         if key_id.is_empty() {
             return Err(CoreError::ConfigValidation {
                 message: "[auth.clients] contains an empty key id".to_owned(),
@@ -3336,6 +3572,9 @@ fn validate_auth_config(auth: &AuthConfig, bind: SocketAddr) -> Result<(), CoreE
                 ),
                 source: None,
             });
+        }
+        if let ClientKeySpec::Policy { windows, .. } = spec {
+            validate_key_windows(key_id, windows)?;
         }
     }
     Ok(())
@@ -3514,6 +3753,7 @@ unestimatable = { reserve_usd = { usd = "0.25" } }
             allow_providers,
             limits,
             budget,
+            windows,
         } = auth.clients.get("scoped").expect("scoped key")
         else {
             panic!("scoped key must parse as a policy table");
@@ -3535,6 +3775,7 @@ unestimatable = { reserve_usd = { usd = "0.25" } }
             }
         );
         assert_eq!(budget.assumed_max_output_tokens, 4096);
+        assert!(windows.is_empty(), "no windows listed, none carried");
     }
 
     #[test]
@@ -3554,6 +3795,293 @@ usd_per_day = "1"
             UnestimatableCostPolicy::Reject,
             "a key with a budget must fail closed on unpriced models unless told otherwise"
         );
+    }
+
+    const TEST_PHC: &str = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA";
+
+    /// Writes a client-keys config holding a bare key `phone` and one policy
+    /// key `laptop` whose table is `table`: the directory and the file.
+    fn write_auth_table(table: &str) -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nbind = \"127.0.0.1:3456\"\nrequest_timeout = \"30s\"\n\
+                 log_level = \"info\"\nserver_name = \"t\"\n\
+                 [auth]\nmode = \"client-keys\"\n\
+                 [auth.clients]\nphone = \"{TEST_PHC}\"\n\
+                 [auth.clients.laptop]\n{table}"
+            ),
+        )
+        .expect("write config");
+        (directory, path)
+    }
+
+    /// The `[auth]` such a config loads to.
+    fn load_auth_with_table(table: &str) -> Result<AuthConfig, CoreError> {
+        let (_directory, path) = write_auth_table(table);
+        load_app_config(&path).map(|config| config.auth)
+    }
+
+    /// [`load_auth_with_table`] over a key that carries its verifier and
+    /// then `policy`: further lines of the key's table, or tables under it.
+    fn load_auth_with(policy: &str) -> Result<AuthConfig, CoreError> {
+        load_auth_with_table(&format!("verifier = \"{TEST_PHC}\"\n{policy}"))
+    }
+
+    /// The one policy key of an `[auth]` section.
+    fn policy_of(auth: &AuthConfig) -> &ClientKeySpec {
+        auth.clients.get("laptop").expect("the policy key")
+    }
+
+    #[test]
+    fn an_old_key_config_still_parses() {
+        // A file written before windows existed: the shorthand limits and
+        // the daily budget, a bare verifier beside them.
+        let auth = load_auth_with(
+            "[auth.clients.laptop.limits]\nrpm = 60\nrpd = 1_000\n\n\
+             [auth.clients.laptop.budget]\nusd_per_day = \"10.00\"\n",
+        )
+        .expect("a config with no windows still loads");
+        assert!(matches!(
+            auth.clients.get("phone"),
+            Some(ClientKeySpec::Verifier(_))
+        ));
+        let ClientKeySpec::Policy {
+            limits,
+            budget,
+            windows,
+            ..
+        } = policy_of(&auth)
+        else {
+            panic!("the policy key stays a policy table");
+        };
+        let limits = limits.as_ref().expect("limits");
+        assert_eq!((limits.rpm, limits.rpd), (Some(60), Some(1_000)));
+        assert_eq!(
+            budget.as_ref().map(|b| b.usd_per_day.to_string()),
+            Some("10.00".to_owned())
+        );
+        assert!(
+            windows.is_empty(),
+            "a key that lists no windows carries none"
+        );
+    }
+
+    #[test]
+    fn windows_parse_with_their_period_metric_cap_and_scope() {
+        let auth = load_auth_with(
+            "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\nmax = 5_000\n\n\
+             [[auth.clients.laptop.windows]]\nperiod = \"hours\"\nhours = 5\nmetric = \"tokens\"\n\
+             max = 200_000\nmodels = [\"claude-*\", \"gpt-4o\"]\n\n\
+             [[auth.clients.laptop.windows]]\nperiod = \"days\"\ndays = 3\nmetric = \"cost\"\n\
+             max = \"20.00\"\n\n\
+             [[auth.clients.laptop.windows]]\nperiod = \"month\"\nmetric = \"cost\"\nmax = \"100\"\n",
+        )
+        .expect("well-formed windows load");
+        let ClientKeySpec::Policy { windows, .. } = policy_of(&auth) else {
+            panic!("the policy key stays a policy table");
+        };
+        let [week, hours, days, month] = windows.as_slice() else {
+            panic!("four windows, got {}", windows.len());
+        };
+        let shape = |w: &BudgetWindow| {
+            (
+                w.period,
+                w.days,
+                w.hours,
+                w.metric,
+                w.max.to_string(),
+                w.models.clone(),
+            )
+        };
+        assert_eq!(
+            shape(week),
+            (
+                WindowPeriod::Week,
+                None,
+                None,
+                WindowMetric::Requests,
+                "5000".to_owned(),
+                Vec::new(),
+            )
+        );
+        assert_eq!(
+            shape(hours),
+            (
+                WindowPeriod::Hours,
+                None,
+                Some(5),
+                WindowMetric::Tokens,
+                "200000".to_owned(),
+                vec!["claude-*".to_owned(), "gpt-4o".to_owned()],
+            )
+        );
+        assert_eq!(
+            shape(days),
+            (
+                WindowPeriod::Days,
+                Some(3),
+                None,
+                WindowMetric::Cost,
+                "20.00".to_owned(),
+                Vec::new(),
+            )
+        );
+        assert_eq!(
+            shape(month),
+            (
+                WindowPeriod::Month,
+                None,
+                None,
+                WindowMetric::Cost,
+                "100".to_owned(),
+                Vec::new(),
+            )
+        );
+    }
+
+    #[test]
+    fn an_invalid_window_is_a_config_error() {
+        let week_requests = "period = \"week\"\nmetric = \"requests\"\nmax = 5\n";
+        let window = |body: &str| format!("[[auth.clients.laptop.windows]]\n{body}");
+        let nine = std::iter::repeat_n(window(week_requests), 9)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fifty_one = std::iter::repeat_n("\"m\"", 51)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cases = [
+            (
+                window(&week_requests.replace("max = 5", "max = 0")),
+                "max must be above 0",
+            ),
+            (
+                window("period = \"days\"\nmetric = \"requests\"\nmax = 5\n"),
+                "period \"days\" needs days = <at least 1>",
+            ),
+            (
+                window("period = \"hours\"\nmetric = \"tokens\"\nmax = 5\n"),
+                "period \"hours\" needs hours = <at least 1>",
+            ),
+            (
+                window(&format!("{week_requests}days = 3")),
+                "days is set, but the period is \"week\"",
+            ),
+            (
+                window(&format!("{week_requests}hours = 5")),
+                "hours is set, but the period is \"week\"",
+            ),
+            (
+                window("period = \"hours\"\nhours = 0\nmetric = \"tokens\"\nmax = 5\n"),
+                "hours must be at least 1",
+            ),
+            (
+                window("period = \"days\"\ndays = 0\nmetric = \"tokens\"\nmax = 5\n"),
+                "days must be at least 1",
+            ),
+            (
+                window(&week_requests.replace("max = 5", "max = 2.5")),
+                "not a whole number of requests",
+            ),
+            (
+                window(
+                    &week_requests
+                        .replace("requests", "tokens")
+                        .replace("max = 5", "max = 1.5"),
+                ),
+                "not a whole number of tokens",
+            ),
+            (nine, "9 windows listed, at most 8"),
+            (
+                window(&format!("{week_requests}models = [{fifty_one}]")),
+                "at most 50 model globs",
+            ),
+            (
+                window(&format!("{week_requests}models = [\"a,b\"]")),
+                "may not contain a comma",
+            ),
+            (
+                window(&week_requests.replace("week", "fortnight")),
+                "unknown variant `fortnight`",
+            ),
+            (
+                window(&week_requests.replace("requests", "bytes")),
+                "unknown variant `bytes`",
+            ),
+            (
+                window(&format!("{week_requests}cache_reads = true")),
+                "unknown field `cache_reads`",
+            ),
+        ];
+        for (policy, expected) in cases {
+            let error = load_auth_with(&policy)
+                .err()
+                .unwrap_or_else(|| panic!("this window must be refused:\n{policy}"));
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(expected),
+                "expected {expected:?} in the refusal, got: {message}"
+            );
+        }
+        // A period that never resets has no counters that could survive a
+        // restart; the refusal names it and the periods that are built.
+        let error = load_auth_with(&window(&week_requests.replace("week", "total")))
+            .expect_err("a total window cannot be honoured");
+        let message = error.to_string();
+        assert!(message.contains("`total`"), "got: {message}");
+        for period in ["`day`", "`week`", "`month`", "`days`", "`hours`"] {
+            assert!(message.contains(period), "{period} missing from: {message}");
+        }
+    }
+
+    #[test]
+    fn a_changed_window_under_the_same_key_id_is_restart_required() {
+        // Admission rules are not rebuilt by a reload, so a window added or
+        // tightened under an existing key id must demand a restart.
+        let loaded = |policy: &str| AppConfig {
+            auth: load_auth_with(policy).expect("config loads"),
+            ..base_config()
+        };
+        let window = |max: &str| {
+            format!(
+                "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\nmax = {max}\n"
+            )
+        };
+        assert_eq!(
+            restart_required_changes(&loaded(""), &loaded(&window("5"))),
+            vec!["auth.clients.laptop".to_owned()],
+            "a table that adds a window is not the bare key it replaces"
+        );
+        assert_eq!(
+            restart_required_changes(&loaded(&window("5")), &loaded(&window("50"))),
+            vec!["auth.clients.laptop".to_owned()]
+        );
+        assert!(restart_required_changes(&loaded(&window("5")), &loaded(&window("5"))).is_empty());
+    }
+
+    #[test]
+    fn a_bad_field_inside_a_key_table_is_named_in_the_error() {
+        // An untagged enum answered every one of these with "did not match
+        // any variant of untagged enum ClientKeySpec".
+        for (table, expected) in [
+            ("", "missing field `verifier`"),
+            ("verifier = \"x\"\nlimits = 60\n", "invalid type: integer"),
+            (
+                "verifier = \"x\"\n[auth.clients.laptop.budget]\nusd_per_day = \"ten\"\n",
+                "expected a Decimal type",
+            ),
+        ] {
+            let error = load_auth_with_table(table)
+                .err()
+                .unwrap_or_else(|| panic!("this key table must be refused:\n{table}"));
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(expected),
+                "expected {expected:?} in the refusal, got: {message}"
+            );
+        }
     }
 
     #[test]
@@ -4247,6 +4775,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
                 allow_providers: Vec::new(),
                 limits: None,
                 budget: None,
+                windows: Vec::new(),
             },
         );
         assert_eq!(
@@ -4274,6 +4803,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
                 allow_providers: Vec::new(),
                 limits: None,
                 budget: None,
+                windows: Vec::new(),
             },
         );
         assert!(

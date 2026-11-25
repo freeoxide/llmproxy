@@ -56,10 +56,12 @@ use llm_proxy_core::{AppConfig, Counter, Metrics, ProviderRegistry};
 use llm_proxy_storage::EventBus;
 use llm_proxy_transport::ProxyClient;
 
-pub use admission::{KeyPolicy, PolicyAdmission};
+pub use admission::{
+    CallerUsage, KeyPolicy, PolicyAdmission, WindowRule, earliest_window_start, seed_windows,
+};
 pub use admission_backend::{
-    AdmissionBackend, LeaseId, MemoryAdmissionBackend, MicroUsd, ReservationDemand, Settlement,
-    from_micro_usd, to_micro_usd,
+    AdmissionBackend, LeaseId, LimitWindow, MemoryAdmissionBackend, MicroUsd, ReservationDemand,
+    Settlement, WindowBucket, WindowDemand, WindowLoad, WindowUsage, from_micro_usd, to_micro_usd,
 };
 pub use cache::{
     IdempotencyClaim, IdempotencyStore, MemoryCache, SingleFlight, StoredOutcome, StreamShares,

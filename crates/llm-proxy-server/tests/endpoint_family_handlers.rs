@@ -427,6 +427,7 @@ async fn a_tpm_limited_key_is_throttled_by_reported_family_usage() {
                 rpd: None,
             }),
             budget: None,
+            windows: Vec::new(),
         },
     );
     let registry =

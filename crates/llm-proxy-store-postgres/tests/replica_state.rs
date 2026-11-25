@@ -11,10 +11,17 @@
 
 #![cfg(test)]
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use llm_proxy_core::{KeyBudgetConfig, ModelPricing, UnestimatableCostPolicy};
-use llm_proxy_engine::{Admission, AdmissionClaim, AdmissionOutcome, Cooldowns, EngineError};
+use llm_proxy_core::{
+    KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy, WindowMetric,
+};
+use llm_proxy_engine::{
+    Admission, AdmissionClaim, AdmissionOutcome, Cooldowns, EngineError, KeyPolicy, LimitWindow,
+    WindowRule,
+};
 use llm_proxy_protocol::core::ModelRef;
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived};
 use llm_proxy_store_postgres::{
@@ -53,6 +60,61 @@ async fn store() -> PostgresStore {
     PostgresStore::connect(&url)
         .await
         .expect("connect to test Postgres")
+}
+
+fn window(period: LimitWindow, metric: WindowMetric, max: u64) -> WindowRule {
+    WindowRule::new(period, metric, max, Vec::new())
+}
+
+fn with_windows(caller: &str, windows: Vec<WindowRule>) -> HashMap<String, KeyPolicy> {
+    HashMap::from([(
+        caller.to_owned(),
+        KeyPolicy {
+            windows,
+            ..KeyPolicy::default()
+        },
+    )])
+}
+
+/// A policy clock several admissions share, reading Sunday 2026-11-22
+/// 12:00:00 UTC until the test moves it.
+fn sunday_clock() -> (
+    Arc<AtomicI64>,
+    Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+) {
+    let now = Arc::new(AtomicI64::new(
+        OffsetDateTime::parse(
+            "2026-11-22T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .expect("rfc 3339 instant")
+        .unix_timestamp(),
+    ));
+    let reader = Arc::clone(&now);
+    let clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync> = Arc::new(move || {
+        OffsetDateTime::from_unix_timestamp(reader.load(Ordering::SeqCst)).expect("timestamp")
+    });
+    (now, clock)
+}
+
+/// A refusal's message and advised wait.
+fn refusal_of(
+    result: Result<llm_proxy_engine::AdmissionTicket, EngineError>,
+) -> (String, Option<Duration>) {
+    let error = result.expect_err("the request must be refused");
+    match &error {
+        EngineError::RateLimited {
+            message,
+            retry_after,
+            ..
+        }
+        | EngineError::BudgetExhausted {
+            message,
+            retry_after,
+            ..
+        } => (message.clone(), *retry_after),
+        other => panic!("expected a window refusal, got {other:?}"),
+    }
 }
 
 /// The done-when of plan 09 step 1: two replica admissions over one
@@ -242,6 +304,273 @@ async fn purging_expired_leases_releases_their_inflight_slots_and_reserved_budge
         .reserve(&claim)
         .await
         .expect("the purged lease must have released its slot and budget");
+}
+
+/// A route with no token estimator reserves nothing; over the shared
+/// tables too, the window refuses it once the reported tokens have taken it
+/// over.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn a_request_reserving_no_tokens_is_refused_once_the_tokens_window_is_over() {
+    let store = store().await;
+    let caller = format!(
+        "winzero-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let (_now, clock) = sunday_clock();
+    let keys = with_windows(
+        &caller,
+        vec![window(
+            LimitWindow::Cycle { seconds: 5 * 3_600 },
+            WindowMetric::Tokens,
+            100,
+        )],
+    );
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let held = admission
+        .reserve(&claim(&caller))
+        .await
+        .expect("100 of 100 tokens estimated");
+    let nothing = AdmissionClaim {
+        estimated_input_tokens: 0,
+        max_output_tokens: None,
+        ..claim(&caller)
+    };
+    admission
+        .reserve(&nothing)
+        .await
+        .expect("nothing is over while the hold is exactly at the cap");
+    let billed = llm_proxy_protocol::core::Usage {
+        input_tokens: 150,
+        output_tokens: 0,
+        ..llm_proxy_protocol::core::Usage::default()
+    };
+    admission.settle(
+        &held,
+        &AdmissionOutcome {
+            succeeded: true,
+            usage: Some(&billed),
+            cost: None,
+        },
+    );
+    let settled = async {
+        loop {
+            if let Err(error) = admission.reserve(&nothing).await {
+                return error;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let error = tokio::time::timeout(Duration::from_secs(10), settled)
+        .await
+        .expect("the reported 150 tokens take the window over");
+    let (message, _) = refusal_of(Err(error));
+    assert!(
+        message.contains("tokens limit 100 per 5-hour cycle"),
+        "got {message}"
+    );
+}
+
+/// Two replica admissions over one database enforce one week window
+/// between them, and it starts again on Monday 00:00 UTC.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn windows_are_shared_across_instances_and_roll_over() {
+    let store = store().await;
+    let caller = format!(
+        "winweek-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let (now, clock) = sunday_clock();
+    let keys = with_windows(
+        &caller,
+        vec![window(LimitWindow::Week, WindowMetric::Requests, 2)],
+    );
+    let over = |store: PostgresStore| {
+        replica_admission(keys.clone(), pricing(), HashMap::new(), store).with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        })
+    };
+    let replica_a = over(store.clone());
+    let replica_b = over(store);
+    let request = claim(&caller);
+
+    replica_a
+        .reserve(&request)
+        .await
+        .expect("1/2 this week on replica a");
+    replica_b
+        .reserve(&request)
+        .await
+        .expect("2/2 this week on replica b");
+    let (message, wait) = refusal_of(replica_a.reserve(&request).await);
+    assert!(
+        message.contains("requests limit 2 per week"),
+        "got {message}"
+    );
+    assert_eq!(wait, Some(Duration::from_secs(12 * 3_600)));
+
+    now.store(
+        OffsetDateTime::parse(
+            "2026-11-23T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .expect("rfc 3339 instant")
+        .unix_timestamp(),
+        Ordering::SeqCst,
+    );
+    replica_a
+        .reserve(&request)
+        .await
+        .expect("the new week's first request");
+    replica_b
+        .reserve(&request)
+        .await
+        .expect("the new week's second request");
+    refusal_of(replica_b.reserve(&request).await);
+}
+
+/// A request the tokens window refuses has already been counted by the
+/// requests window before it; the refused request's transaction must leave
+/// neither count behind.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn a_window_refusal_leaves_no_counter_behind() {
+    let store = store().await;
+    let caller = format!(
+        "winroll-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let (_now, clock) = sunday_clock();
+    let keys = HashMap::from([(
+        caller.clone(),
+        KeyPolicy {
+            limits: KeyWindowLimits {
+                rpd: Some(3),
+                ..KeyWindowLimits::default()
+            },
+            windows: vec![
+                window(LimitWindow::Day, WindowMetric::Requests, 2),
+                window(
+                    LimitWindow::Cycle { seconds: 5 * 3_600 },
+                    WindowMetric::Tokens,
+                    100,
+                ),
+            ],
+            ..KeyPolicy::default()
+        },
+    )]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let small = AdmissionClaim {
+        estimated_input_tokens: 10,
+        max_output_tokens: None,
+        ..claim(&caller)
+    };
+
+    // Three oversized requests: each counted by rpd and by the day window
+    // before the tokens window refuses it.
+    for _ in 0..3 {
+        let (message, _) = refusal_of(admission.reserve(&claim(&caller)).await);
+        assert!(
+            message.contains("tokens limit 100"),
+            "a leaked count would have named a window before it: {message}"
+        );
+    }
+    // Had any stayed counted (three would fill rpd, one the day window),
+    // the second of these would be refused.
+    admission.reserve(&small).await.expect("1/2 of the day");
+    admission.reserve(&small).await.expect("2/2 of the day");
+    let (message, _) = refusal_of(admission.reserve(&small).await);
+    assert!(
+        message.contains("requests limit 2 per day"),
+        "exactly the two admitted requests were counted: {message}"
+    );
+}
+
+/// A crashed replica's lease holds its budget-window reservations until
+/// the TTL purge; the purge must release them, not merely delete the rows.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn purging_expired_leases_releases_their_window_holds() {
+    let store = store().await;
+    let caller = format!(
+        "winpurge-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let (_now, clock) = sunday_clock();
+    // 0.0001 USD a token: one claim (500 in, 500 out) takes the cycle's
+    // 1,000 tokens and 0.1 of the week's 0.15 USD.
+    let price = ModelPricing {
+        input: "0.0001".parse().expect("decimal"),
+        output: "0.0001".parse().expect("decimal"),
+        ..ModelPricing::default()
+    };
+    let keys = with_windows(
+        &caller,
+        vec![
+            window(
+                LimitWindow::Cycle { seconds: 5 * 3_600 },
+                WindowMetric::Tokens,
+                1_000,
+            ),
+            window(LimitWindow::Week, WindowMetric::Cost, 150_000),
+        ],
+    );
+    let admission = replica_admission(
+        keys,
+        HashMap::from([(("p".to_owned(), "m".to_owned()), price)]),
+        HashMap::new(),
+        store.clone(),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let request = claim(&caller);
+
+    admission
+        .reserve(&request)
+        .await
+        .expect("the first reservation takes the cycle's tokens");
+    let (message, _) = refusal_of(admission.reserve(&request).await);
+    assert!(
+        message.contains("tokens limit 1000"),
+        "the unsettled lease still holds them: {message}"
+    );
+
+    // Age that lease past the TTL, scoped to this caller so parallel
+    // tests' live leases are untouched.
+    let url = test_url().expect("LLM_PROXY_TEST_POSTGRES must be set");
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .expect("raw connect");
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::warn!(%error, "raw test connection ended");
+        }
+    });
+    client
+        .execute(
+            "UPDATE admission_leases SET created_at = now() - interval '2 hours' \
+             WHERE caller = $1",
+            &[&caller],
+        )
+        .await
+        .expect("age the lease");
+    drop(client);
+    store.purge_expired().await.expect("the purge runs");
+
+    admission
+        .reserve(&request)
+        .await
+        .expect("the purge released the tokens and the cost reservation");
 }
 
 #[tokio::test]

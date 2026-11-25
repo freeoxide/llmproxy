@@ -60,6 +60,19 @@ proposes three different admission models, and this plan replaces them with one.
   refunds a failure before any usage.
 - Preflight estimates input tokens once (shared with admission) and warns by
   default; enforce mode rejects only past the configured margin.
+- A key can carry budget windows beside `limits` and `budget`:
+  `[[auth.clients.<id>.windows]]`, each with a `period` (`day`, `week`,
+  `month`, a cycle of `days` or `hours` from the unix epoch), a `metric`
+  (`requests`, `tokens`, `cost`), a `max` and optional model globs. A
+  request must fit every window that counts it; the first that would be
+  exceeded refuses it (429 for requests and tokens, 402 for cost) and sets
+  `Retry-After` to the window's next boundary. A refusal moves no counter,
+  in the in-process, Redis and Postgres backends. Managed keys cannot carry
+  windows.
+- With `[storage]` set, a single node rebuilds its budget windows from the
+  usage ledger when it starts. Without it, and for the shorthand `rpd` and
+  `usd_per_day`, every counter starts empty at a restart. A replica store
+  keeps its own counters.
 - `llm-proxy pricing-sync` writes per-token pricing from models.dev into
   opted-in provider files, and unpriced rows report `cost: null` with an
   unpriced count in usage summaries (never `$0`).

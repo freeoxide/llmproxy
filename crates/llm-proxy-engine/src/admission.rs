@@ -13,6 +13,15 @@
 //!   the input estimate plus `max_tokens` is reserved at admission and
 //!   replaced by the provider-reported total at settlement. Refusals are 429
 //!   with `Retry-After` set to the window's reset.
+//! - **Budget windows**. A key may carry further limits, each a period
+//!   (`day`, `week`, `month`, a cycle of N days or N hours from the unix
+//!   epoch), a metric (`requests`, `tokens`, `cost`) and a maximum,
+//!   optionally scoped to model globs matched against the requested name.
+//!   A request must fit every window that counts it; the first that would
+//!   be exceeded refuses it (429 for requests and tokens, 402 for cost)
+//!   with `Retry-After` set to the window's next boundary. A request with
+//!   no token estimate (a route without one) reserves nothing, and is
+//!   still refused once the window is over.
 //! - **Budgets** (step 4). A key with `usd_per_day` reserves its estimated
 //!   cost (input estimate plus `max_tokens`, or the key's
 //!   `assumed_max_output_tokens`, at the member's pricing) before egress.
@@ -51,15 +60,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use llm_proxy_core::{
-    AuthConfig, ClientKeySpec, KeyBudgetConfig, KeyWindowLimits, ModelPricing, ProviderRegistry,
-    UnestimatableCostPolicy, glob_match,
+    AuthConfig, BudgetWindow, ClientKeySpec, KeyBudgetConfig, KeyWindowLimits, ModelPricing,
+    ProviderRegistry, UnestimatableCostPolicy, WindowMetric, WindowPeriod, glob_match,
 };
 use llm_proxy_protocol::core::Usage;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use time::OffsetDateTime;
 
 use crate::admission_backend::{
-    AdmissionBackend, MemoryAdmissionBackend, MicroUsd, ReservationDemand, Settlement, to_micro_usd,
+    AdmissionBackend, LimitWindow, MemoryAdmissionBackend, MicroUsd, ReservationDemand, Settlement,
+    WindowDemand, WindowUsage, to_micro_usd, unplaced_window,
 };
 use crate::error::EngineError;
 use crate::traits::{Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket};
@@ -75,6 +86,8 @@ pub struct KeyPolicy {
     pub limits: KeyWindowLimits,
     /// Spend budget.
     pub budget: Option<KeyBudgetConfig>,
+    /// Further budget windows, in configured order.
+    pub windows: Vec<WindowRule>,
 }
 
 impl KeyPolicy {
@@ -83,6 +96,71 @@ impl KeyPolicy {
             || !self.allow_providers.is_empty()
             || self.limits != KeyWindowLimits::default()
             || self.budget.is_some()
+            || !self.windows.is_empty()
+    }
+}
+
+/// One budget window of a key, as admission enforces it.
+#[derive(Debug, Clone)]
+pub struct WindowRule {
+    window: LimitWindow,
+    /// The model globs joined by commas, or empty for the whole key: what
+    /// the counters are kept under.
+    scope: Arc<str>,
+    metric: WindowMetric,
+    /// In the metric's unit: requests, tokens, or micro-USD for cost.
+    max: u64,
+    models: Vec<String>,
+}
+
+impl WindowRule {
+    /// A window capping `metric` at `max` per `window`, over every model
+    /// or over `models`. `max` is a number of requests or tokens, or
+    /// micro-USD for cost.
+    #[must_use]
+    pub fn new(window: LimitWindow, metric: WindowMetric, max: u64, models: Vec<String>) -> Self {
+        Self {
+            window,
+            scope: models.join(",").into(),
+            metric,
+            max,
+            models,
+        }
+    }
+
+    /// The window as configuration states it. A cycle length left out is
+    /// one day or one hour: config validation refuses the omission, and a
+    /// window built in code still gets the shortest cycle it could mean.
+    #[must_use]
+    pub fn from_config(window: &BudgetWindow) -> Self {
+        let cycle = |length: Option<u32>, unit: u64| u64::from(length.unwrap_or(1).max(1)) * unit;
+        let period = match window.period {
+            WindowPeriod::Day => LimitWindow::Day,
+            WindowPeriod::Week => LimitWindow::Week,
+            WindowPeriod::Month => LimitWindow::Month,
+            WindowPeriod::Days => LimitWindow::Cycle {
+                seconds: cycle(window.days, 86_400),
+            },
+            WindowPeriod::Hours => LimitWindow::Cycle {
+                seconds: cycle(window.hours, 3_600),
+            },
+        };
+        // A cap below one unit (or negative, which validation refuses)
+        // truncates to zero and refuses everything: fail closed.
+        let max = if window.metric == WindowMetric::Cost {
+            u64::try_from(to_micro_usd(window.max)).unwrap_or(0)
+        } else {
+            window.max.trunc().to_u64().unwrap_or(0)
+        };
+        Self::new(period, window.metric, max, window.models.clone())
+    }
+
+    /// Whether a request for `requested_model` counts against the window:
+    /// every request for an unscoped window, a matching one otherwise. A
+    /// request naming no model matches no scoped window.
+    #[must_use]
+    pub fn counts(&self, requested_model: &str) -> bool {
+        allowed_by(&self.models, requested_model, "")
     }
 }
 
@@ -94,6 +172,10 @@ struct MemberCaps {
 }
 
 type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
+
+/// Output tokens assumed for a cost estimate when the request sets no
+/// `max_tokens` and the key has no budget block to say otherwise.
+const DEFAULT_ASSUMED_MAX_OUTPUT_TOKENS: u64 = 4096;
 
 fn total_tokens(usage: &Usage) -> u64 {
     let parts = [
@@ -149,63 +231,7 @@ impl PolicyAdmission {
     /// keeping its counters in this process.
     #[must_use]
     pub fn from_config(auth: &AuthConfig, providers: &ProviderRegistry) -> Self {
-        let keys = auth
-            .clients
-            .iter()
-            .filter_map(|(id, spec)| match spec {
-                ClientKeySpec::Verifier(_) => None,
-                ClientKeySpec::Policy {
-                    allow_models,
-                    allow_providers,
-                    limits,
-                    budget,
-                    ..
-                } => Some((
-                    id.clone(),
-                    KeyPolicy {
-                        allow_models: allow_models.clone(),
-                        allow_providers: allow_providers.clone(),
-                        limits: limits.clone().unwrap_or_default(),
-                        budget: budget.clone(),
-                    },
-                )),
-            })
-            .collect();
-        let mut pricing = HashMap::new();
-        let mut caps: HashMap<String, (Option<u32>, HashMap<String, u32>)> = HashMap::new();
-        for provider in providers.iter() {
-            for (model, price) in &provider.pricing {
-                pricing.insert(
-                    (provider.name.clone(), model.as_str().to_owned()),
-                    price.clone(),
-                );
-            }
-            if let Some(concurrency) = &provider.concurrency {
-                caps.insert(
-                    provider.name.clone(),
-                    (
-                        concurrency.total,
-                        concurrency
-                            .models
-                            .iter()
-                            .map(|(model, cap)| (model.as_str().to_owned(), *cap))
-                            .collect(),
-                    ),
-                );
-            }
-        }
-        Self::new(keys, pricing, caps)
-    }
-
-    /// Builds from explicit parts: per-key policies, `(member, model)`
-    /// pricing, and per-member `(total, per-model)` caps.
-    #[must_use]
-    pub fn new(
-        keys: HashMap<String, KeyPolicy>,
-        pricing: HashMap<(String, String), ModelPricing>,
-        caps: HashMap<String, (Option<u32>, HashMap<String, u32>)>,
-    ) -> Self {
-        Self::over_backend(keys, pricing, caps, Arc::new(MemoryAdmissionBackend::new()))
+        Self::over_config_backend(auth, providers, Arc::new(MemoryAdmissionBackend::new()))
     }
 
     /// Builds from the same config surfaces [`PolicyAdmission::from_config`]
@@ -227,6 +253,7 @@ impl PolicyAdmission {
                     allow_providers,
                     limits,
                     budget,
+                    windows,
                     ..
                 } => Some((
                     id.clone(),
@@ -235,6 +262,7 @@ impl PolicyAdmission {
                         allow_providers: allow_providers.clone(),
                         limits: limits.clone().unwrap_or_default(),
                         budget: budget.clone(),
+                        windows: windows.iter().map(WindowRule::from_config).collect(),
                     },
                 )),
             })
@@ -263,6 +291,17 @@ impl PolicyAdmission {
             }
         }
         Self::over_backend(keys, pricing, caps, backend)
+    }
+
+    /// Builds from explicit parts: per-key policies, `(member, model)`
+    /// pricing, and per-member `(total, per-model)` caps.
+    #[must_use]
+    pub fn new(
+        keys: HashMap<String, KeyPolicy>,
+        pricing: HashMap<(String, String), ModelPricing>,
+        caps: HashMap<String, (Option<u32>, HashMap<String, u32>)>,
+    ) -> Self {
+        Self::over_backend(keys, pricing, caps, Arc::new(MemoryAdmissionBackend::new()))
     }
 
     /// Builds with the counters held by an [`AdmissionBackend`] — the
@@ -315,18 +354,19 @@ impl PolicyAdmission {
             && self.caps.is_empty()
     }
 
-    /// The reservation a budgeted key needs for this claim, or the refusal
-    /// its unestimatable policy dictates.
+    /// The reservation a request needs for its cost, or the refusal the
+    /// key's unestimatable policy dictates for a model with no pricing.
     fn estimate_usd(
         &self,
         claim: &AdmissionClaim<'_>,
-        budget: &KeyBudgetConfig,
+        unestimatable: &UnestimatableCostPolicy,
+        assumed_max_output_tokens: u64,
     ) -> Result<MicroUsd, EngineError> {
         let Some(price) = self
             .pricing
             .get(&(claim.member.to_owned(), claim.model.to_owned()))
         else {
-            return match &budget.unestimatable {
+            return match unestimatable {
                 UnestimatableCostPolicy::Reject => Err(EngineError::BudgetExhausted {
                     message: format!(
                         "cost of model \"{}\" on \"{}\" cannot be estimated (no pricing) and the key's policy rejects unestimatable requests",
@@ -337,9 +377,7 @@ impl PolicyAdmission {
                 UnestimatableCostPolicy::ReserveUsd { usd } => Ok(to_micro_usd(*usd)),
             };
         };
-        let output = claim
-            .max_output_tokens
-            .unwrap_or(budget.assumed_max_output_tokens);
+        let output = claim.max_output_tokens.unwrap_or(assumed_max_output_tokens);
         let input_cost = Decimal::from(claim.estimated_input_tokens)
             .checked_mul(price.input)
             .unwrap_or(Decimal::MAX);
@@ -393,21 +431,64 @@ impl Admission for PolicyAdmission {
             }
         }
 
-        // Budget estimate is computed before any counter moves: it reads
-        // only config.
-        let (budget_usd_per_day, estimate_usd) = match policy.and_then(|p| p.budget.as_ref()) {
-            Some(budget) => (Some(to_micro_usd(budget.usd_per_day)), {
-                let estimate = self.estimate_usd(claim, budget)?;
-                Some(estimate)
-            }),
-            None => (None, None),
+        // Cost is estimated before any counter moves: it reads only config.
+        // A cost window takes the key's budget policy when it has one, and
+        // fails closed otherwise.
+        let budget = policy.and_then(|p| p.budget.as_ref());
+        let (unestimatable, assumed_max_output_tokens) = budget.map_or(
+            (
+                &UnestimatableCostPolicy::Reject,
+                DEFAULT_ASSUMED_MAX_OUTPUT_TOKENS,
+            ),
+            |budget| (&budget.unestimatable, budget.assumed_max_output_tokens),
+        );
+        let cost_window = policy.is_some_and(|p| {
+            p.windows.iter().any(|window| {
+                window.metric == WindowMetric::Cost && window.counts(claim.requested_model)
+            })
+        });
+        let estimate_usd = if budget.is_some() || cost_window {
+            Some(self.estimate_usd(claim, unestimatable, assumed_max_output_tokens)?)
+        } else {
+            None
         };
+        let budget_usd_per_day = budget.map(|budget| to_micro_usd(budget.usd_per_day));
         let reserved_tokens = claim
             .estimated_input_tokens
             .saturating_add(claim.max_output_tokens.unwrap_or(0));
 
         let limits = policy.map_or(KeyWindowLimits::default(), |p| p.limits.clone());
         let (member_cap, model_cap) = self.caps_for(claim.member, claim.model);
+        // Every window that counts the requested model, in configured
+        // order. Windows configured alike (one period, scope and metric)
+        // share a counter, so they are one demand at the tightest of their
+        // caps: taken separately they would reserve twice over.
+        let mut windows: Vec<WindowDemand> = Vec::new();
+        for rule in policy
+            .into_iter()
+            .flat_map(|p| p.windows.iter())
+            .filter(|rule| rule.counts(claim.requested_model))
+        {
+            let alike = windows.iter_mut().find(|seen| {
+                seen.window == rule.window
+                    && seen.scope.as_ref() == rule.scope.as_ref()
+                    && seen.metric == rule.metric
+            });
+            match alike {
+                Some(seen) => seen.max = seen.max.min(rule.max),
+                None => windows.push(WindowDemand {
+                    window: rule.window,
+                    scope: Arc::clone(&rule.scope),
+                    metric: rule.metric,
+                    max: rule.max,
+                    reserved: match rule.metric {
+                        WindowMetric::Requests => 1,
+                        WindowMetric::Tokens => reserved_tokens,
+                        WindowMetric::Cost => u64::try_from(estimate_usd.unwrap_or(0)).unwrap_or(0),
+                    },
+                }),
+            }
+        }
         let demand = ReservationDemand {
             now,
             caller: claim.caller,
@@ -421,6 +502,7 @@ impl Admission for PolicyAdmission {
             reserved_tokens,
             member_cap,
             model_cap,
+            windows: &windows,
         };
         let lease = self.backend.admit(&demand).await?;
         Ok(AdmissionTicket {
@@ -442,13 +524,20 @@ impl Admission for PolicyAdmission {
             charged_usd: outcome.cost.map(|cost| to_micro_usd(cost.total)),
         };
         self.backend.settle(lease, &settlement);
+        let charges_cost = |policy: &KeyPolicy| {
+            policy.budget.is_some()
+                || policy
+                    .windows
+                    .iter()
+                    .any(|window| window.metric == WindowMetric::Cost)
+        };
         if outcome.cost.is_none()
             && outcome.usage.is_some()
-            && ticket.caller.as_deref().is_some_and(|caller| {
-                self.keys
-                    .get(caller)
-                    .is_some_and(|policy| policy.budget.is_some())
-            })
+            && ticket
+                .caller
+                .as_deref()
+                .and_then(|caller| self.keys.get(caller))
+                .is_some_and(charges_cost)
         {
             tracing::warn!(
                 caller = ticket.caller.as_deref().unwrap_or_default(),
@@ -478,10 +567,109 @@ impl Admission for PolicyAdmission {
     }
 }
 
+/// What one caller's requests for one model came to over a span: what a
+/// budget window is rebuilt from after a restart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CallerUsage<'a> {
+    /// The caller the requests are attributed to.
+    pub caller: &'a str,
+    /// The model the client asked for; `None` for a request that named none.
+    pub model: Option<&'a str>,
+    /// Requests that were admitted into the proxy.
+    pub requests: u64,
+    /// The tokens those requests reported.
+    pub tokens: u64,
+    /// What those requests were charged, in total.
+    pub cost: Decimal,
+}
+
+/// When the earliest budget window configured under `auth` began, as unix
+/// seconds: the instant a usage ledger has to be read from to rebuild them
+/// all at `now`. `None` when no key carries a window.
+///
+/// # Errors
+///
+/// [`EngineError::Internal`] when a window cannot be placed on the calendar
+/// at `now`.
+pub fn earliest_window_start(
+    auth: &AuthConfig,
+    now: OffsetDateTime,
+) -> Result<Option<i64>, EngineError> {
+    let now = now.unix_timestamp();
+    let mut earliest: Option<i64> = None;
+    for spec in auth.clients.values() {
+        let ClientKeySpec::Policy { windows, .. } = spec else {
+            continue;
+        };
+        for window in windows {
+            let period = WindowRule::from_config(window).window;
+            let bucket = period
+                .bucket_containing(now)
+                .ok_or_else(|| unplaced_window(period))?;
+            earliest = Some(earliest.map_or(bucket.start, |start| start.min(bucket.start)));
+        }
+    }
+    Ok(earliest)
+}
+
+/// Starts every budget window configured under `auth` in `backend` at what
+/// `usage` records: each window's bucket holding `now` opens with the
+/// requests, tokens and cost of the rows that count for it, and nothing
+/// reserved. A single node keeps its counters in memory, so without this a
+/// restart would start every week and month window empty; a replica store
+/// keeps its own and needs none of it. Call once at startup, before the
+/// backend serves: a bucket is replaced, not added to.
+///
+/// Only what the usage records is rebuilt. A request still in flight when
+/// the previous process stopped leaves nothing behind, and its window
+/// forgets it.
+///
+/// # Errors
+///
+/// [`EngineError::Internal`] when a window cannot be placed on the calendar
+/// at `now`; the windows before it are already started.
+pub fn seed_windows(
+    backend: &MemoryAdmissionBackend,
+    auth: &AuthConfig,
+    usage: &[CallerUsage<'_>],
+    now: OffsetDateTime,
+) -> Result<usize, EngineError> {
+    let now = now.unix_timestamp();
+    let mut seeded = 0;
+    for (id, spec) in &auth.clients {
+        let ClientKeySpec::Policy { windows, .. } = spec else {
+            continue;
+        };
+        for window in windows {
+            let rule = WindowRule::from_config(window);
+            let bucket = rule
+                .window
+                .bucket_containing(now)
+                .ok_or_else(|| unplaced_window(rule.window))?;
+            let mut used = WindowUsage::default();
+            let mut cost = Decimal::ZERO;
+            for row in usage
+                .iter()
+                .filter(|row| row.caller == id.as_str())
+                .filter(|row| rule.counts(row.model.unwrap_or_default()))
+            {
+                used.requests = used.requests.saturating_add(row.requests);
+                used.tokens = used.tokens.saturating_add(row.tokens);
+                cost = cost.checked_add(row.cost).unwrap_or(Decimal::MAX);
+            }
+            used.spent_usd = to_micro_usd(cost);
+            backend.seed_window(id, rule.window, &rule.scope, bucket, used);
+            seeded += 1;
+        }
+    }
+    Ok(seeded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI64, Ordering};
+    use std::time::Duration;
 
     fn claim<'a>(
         caller: &'a str,
@@ -548,6 +736,120 @@ mod tests {
             reasoning: Decimal::ZERO,
             total: total.parse().expect("decimal"),
         }
+    }
+
+    fn window(window: LimitWindow, metric: WindowMetric, max: u64) -> WindowRule {
+        WindowRule::new(window, metric, max, Vec::new())
+    }
+
+    fn scoped(window: LimitWindow, metric: WindowMetric, max: u64, models: &[&str]) -> WindowRule {
+        WindowRule::new(
+            window,
+            metric,
+            max,
+            models.iter().map(|model| (*model).to_owned()).collect(),
+        )
+    }
+
+    fn key_with_windows(windows: Vec<WindowRule>) -> KeyPolicy {
+        KeyPolicy {
+            windows,
+            ..KeyPolicy::default()
+        }
+    }
+
+    const FIVE_HOURS: LimitWindow = LimitWindow::Cycle { seconds: 5 * 3_600 };
+
+    type TestClock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
+
+    /// A clock the test moves by hand: the instant it reads, and the clock.
+    fn ticking(at: i64) -> (Arc<AtomicI64>, TestClock) {
+        let now = Arc::new(AtomicI64::new(at));
+        let reader = Arc::clone(&now);
+        let clock: TestClock = Arc::new(move || {
+            OffsetDateTime::from_unix_timestamp(reader.load(Ordering::SeqCst)).expect("timestamp")
+        });
+        (now, clock)
+    }
+
+    /// An admission over the test's clock.
+    fn clocked(policy: KeyPolicy, clock: &TestClock) -> PolicyAdmission {
+        let clock = Arc::clone(clock);
+        admission(policy).with_clock(move || clock())
+    }
+
+    /// An admission built by `build`, reading the test's clock.
+    fn clocked_over(build: PolicyAdmission, clock: &TestClock) -> PolicyAdmission {
+        let clock = Arc::clone(clock);
+        build.with_clock(move || clock())
+    }
+
+    /// Unix seconds of an RFC 3339 instant.
+    fn at(iso: &str) -> i64 {
+        OffsetDateTime::parse(iso, &time::format_description::well_known::Rfc3339)
+            .expect("rfc 3339 instant")
+            .unix_timestamp()
+    }
+
+    /// A USD cap as the micro-USD a cost window is stated in.
+    fn micro_usd(usd: &str) -> u64 {
+        u64::try_from(to_micro_usd(usd.parse().expect("decimal"))).expect("micro-USD")
+    }
+
+    fn failed() -> AdmissionOutcome<'static> {
+        AdmissionOutcome {
+            succeeded: false,
+            usage: None,
+            cost: None,
+        }
+    }
+
+    /// A refusal's status, message and advised wait.
+    fn refusal(result: Result<AdmissionTicket, EngineError>) -> (u16, String, Option<Duration>) {
+        let error = result.expect_err("the request must be refused");
+        let message = match &error {
+            EngineError::RateLimited { message, .. }
+            | EngineError::BudgetExhausted { message, .. } => message.clone(),
+            other => panic!("expected a window refusal, got {other:?}"),
+        };
+        (error.status_code(), message, error.retry_after())
+    }
+
+    /// With one request per bucket of `period`: one at `first` is admitted,
+    /// one at `refused` is turned away and told to wait exactly until
+    /// `boundary`, and `boundary` itself is admitted.
+    async fn assert_bucket_boundary(period: LimitWindow, first: i64, refused: i64, boundary: i64) {
+        let (now, clock) = ticking(first);
+        let admission = clocked(
+            key_with_windows(vec![window(period, WindowMetric::Requests, 1)]),
+            &clock,
+        );
+        admission
+            .reserve(&claim("key", "p", "m", 1, None))
+            .await
+            .expect("the bucket's first request is admitted");
+        now.store(refused, Ordering::SeqCst);
+        let second = admission.reserve(&claim("key", "p", "m", 1, None)).await;
+        assert!(
+            second.is_err(),
+            "{period:?}: a request at {refused} shares the bucket of one at {first}"
+        );
+        let (status, message, wait) = refusal(second);
+        assert_eq!(status, 429);
+        assert_eq!(
+            wait,
+            Some(Duration::from_secs(
+                u64::try_from(boundary - refused).expect("the boundary is later")
+            )),
+            "Retry-After must end at the boundary: {message}"
+        );
+        now.store(boundary, Ordering::SeqCst);
+        admission
+            .reserve(&claim("key", "p", "m", 1, None))
+            .await
+            .unwrap_or_else(|error| {
+                panic!("the window starts again at its boundary, got {error:?}")
+            });
     }
 
     #[tokio::test]
@@ -990,5 +1292,782 @@ mod tests {
         );
         assert!(empty.is_noop());
         assert!(!admission(budgeted("1")).is_noop());
+    }
+
+    #[test]
+    fn noop_detection_counts_a_key_that_only_carries_windows() {
+        let windowed = admission(key_with_windows(vec![window(
+            LimitWindow::Week,
+            WindowMetric::Requests,
+            1,
+        )]));
+        assert!(!windowed.is_noop());
+    }
+
+    #[tokio::test]
+    async fn refused_when_any_window_is_used_up() {
+        // Three requests a day and 1,000 tokens per 5-hour cycle; every
+        // claim here is 450 in + 50 out = 500 tokens.
+        let (now, clock) = ticking(at("2026-01-02T00:30:00Z"));
+        let admission = clocked(
+            key_with_windows(vec![
+                window(LimitWindow::Day, WindowMetric::Requests, 3),
+                window(FIVE_HOURS, WindowMetric::Tokens, 1_000),
+            ]),
+            &clock,
+        );
+        let request = || claim("key", "p", "m", 450, Some(50));
+
+        admission
+            .reserve(&request())
+            .await
+            .expect("1/3 requests, 500/1000 tokens");
+        admission
+            .reserve(&request())
+            .await
+            .expect("2/3 requests, 1000/1000 tokens");
+        let (status, message, wait) = refusal(admission.reserve(&request()).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("tokens limit 1000 per 5-hour cycle"),
+            "got {message}"
+        );
+        assert_eq!(wait, Some(Duration::from_secs(4 * 3_600 + 30 * 60)));
+
+        // The next cycle frees the tokens; the day's third request goes
+        // through and its fourth is the day window's refusal.
+        now.store(at("2026-01-02T05:00:00Z"), Ordering::SeqCst);
+        admission
+            .reserve(&request())
+            .await
+            .expect("3/3 requests in a fresh cycle");
+        let (status, message, wait) = refusal(admission.reserve(&request()).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("requests limit 3 per day"),
+            "got {message}"
+        );
+        assert!(!message.contains("tokens limit"), "got {message}");
+        assert_eq!(wait, Some(Duration::from_secs(19 * 3_600)));
+
+        now.store(at("2026-01-03T00:00:00Z"), Ordering::SeqCst);
+        admission.reserve(&request()).await.expect("a new day");
+    }
+
+    #[tokio::test]
+    async fn windows_roll_over_at_their_boundaries() {
+        // A week runs from Monday 00:00 UTC for seven days: it ends between
+        // Sunday 23:59:59 and Monday 00:00.
+        assert_bucket_boundary(
+            LimitWindow::Week,
+            at("2026-11-16T00:00:00Z"),
+            at("2026-11-22T23:59:59Z"),
+            at("2026-11-23T00:00:00Z"),
+        )
+        .await;
+        assert_bucket_boundary(
+            LimitWindow::Day,
+            at("2026-11-22T00:00:00Z"),
+            at("2026-11-22T23:59:59Z"),
+            at("2026-11-23T00:00:00Z"),
+        )
+        .await;
+        // A month is as long as the calendar says: November ends on the
+        // 30th, and February 2028 on the 29th.
+        assert_bucket_boundary(
+            LimitWindow::Month,
+            at("2026-11-01T00:00:00Z"),
+            at("2026-11-30T23:59:59Z"),
+            at("2026-12-01T00:00:00Z"),
+        )
+        .await;
+        assert_bucket_boundary(
+            LimitWindow::Month,
+            at("2028-02-01T00:00:00Z"),
+            at("2028-02-29T12:00:00Z"),
+            at("2028-03-01T00:00:00Z"),
+        )
+        .await;
+        // A cycle is counted from the unix epoch, not from midnight. On
+        // 2026-01-02 that puts a 5-hour boundary at 05:00; on 2026-01-01 a
+        // day earlier the boundaries are at 04:00 and 09:00, so 04:59:59
+        // and 05:00:00 share a bucket there.
+        assert_bucket_boundary(
+            FIVE_HOURS,
+            at("2026-01-02T00:00:00Z"),
+            at("2026-01-02T04:59:59Z"),
+            at("2026-01-02T05:00:00Z"),
+        )
+        .await;
+        assert_bucket_boundary(
+            FIVE_HOURS,
+            at("2026-01-01T04:00:00Z"),
+            at("2026-01-01T05:00:00Z"),
+            at("2026-01-01T09:00:00Z"),
+        )
+        .await;
+        assert_bucket_boundary(
+            LimitWindow::Cycle {
+                seconds: 3 * 86_400,
+            },
+            at("2026-01-01T00:00:00Z"),
+            at("2026-01-03T23:59:59Z"),
+            at("2026-01-04T00:00:00Z"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_cost_window_charges_what_was_billed_and_refunds_a_failure() {
+        // 0.5 USD a week; a (100 in, 100 out) claim estimates 0.2 USD.
+        let (now, clock) = ticking(at("2026-11-23T09:00:00Z"));
+        let admission = clocked(
+            key_with_windows(vec![window(
+                LimitWindow::Week,
+                WindowMetric::Cost,
+                micro_usd("0.5"),
+            )]),
+            &clock,
+        );
+        let request = || claim("key", "p", "m", 100, Some(100));
+
+        let billed_less = admission
+            .reserve(&request())
+            .await
+            .expect("0.2 of 0.5 reserved");
+        admission.settle(
+            &billed_less,
+            &AdmissionOutcome {
+                succeeded: true,
+                usage: Some(&usage(100, 100)),
+                cost: Some(&cost("0.1")),
+            },
+        );
+        // A failure before any cost refunds the whole estimate.
+        let refunded = admission
+            .reserve(&request())
+            .await
+            .expect("0.1 spent + 0.2 reserved");
+        admission.settle(&refunded, &failed());
+        let billed_more = admission
+            .reserve(&request())
+            .await
+            .expect("0.1 spent + 0.2 reserved after the refund");
+        let failed_hold = admission
+            .reserve(&request())
+            .await
+            .expect("0.1 spent + 0.4 reserved fills the week exactly");
+        let (status, message, wait) = refusal(admission.reserve(&request()).await);
+        assert_eq!(status, 402);
+        assert!(
+            message.contains("cost limit 0.5 USD per week"),
+            "got {message}"
+        );
+        assert_eq!(wait, Some(Duration::from_secs(6 * 86_400 + 15 * 3_600)));
+
+        // What the provider billed replaces the estimate, above it here:
+        // 0.45 USD is spent, so a 0.2 estimate no longer fits and a 0.05
+        // one does.
+        admission.settle(
+            &billed_more,
+            &AdmissionOutcome {
+                succeeded: true,
+                usage: Some(&usage(100, 100)),
+                cost: Some(&cost("0.35")),
+            },
+        );
+        admission.settle(&failed_hold, &failed());
+        refusal(admission.reserve(&request()).await);
+        admission
+            .reserve(&claim("key", "p", "m", 25, Some(25)))
+            .await
+            .expect("0.45 spent + 0.05 estimated is exactly the cap");
+
+        now.store(at("2026-11-30T00:00:00Z"), Ordering::SeqCst);
+        admission
+            .reserve(&request())
+            .await
+            .expect("a new week starts empty");
+    }
+
+    #[tokio::test]
+    async fn a_model_scoped_window_counts_only_matching_requests_and_holds_only_them() {
+        let (_now, clock) = ticking(at("2026-11-23T09:00:00Z"));
+        let claude = |tokens: u64| {
+            claim(
+                "key",
+                "p",
+                "claude-sonnet-4-6",
+                tokens / 2,
+                Some(tokens / 2),
+            )
+        };
+        let gpt = |tokens: u64| claim("key", "p", "gpt-4o", tokens / 2, Some(tokens / 2));
+        let no_model = AdmissionClaim {
+            requested_model: "",
+            model: "",
+            ..claim("key", "p", "", 1, None)
+        };
+        let admission = clocked(
+            key_with_windows(vec![
+                scoped(LimitWindow::Week, WindowMetric::Requests, 1, &["claude-*"]),
+                scoped(LimitWindow::Week, WindowMetric::Requests, 2, &["gpt-*"]),
+            ]),
+            &clock,
+        );
+
+        admission
+            .reserve(&claude(2))
+            .await
+            .expect("1/1 claude requests");
+        let (status, message, _) = refusal(admission.reserve(&claude(2)).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("requests limit 1 per week on claude-*"),
+            "got {message}"
+        );
+        // gpt requests are neither held nor counted by the claude window.
+        admission.reserve(&gpt(2)).await.expect("1/2 gpt requests");
+        admission.reserve(&gpt(2)).await.expect("2/2 gpt requests");
+        let (_, message, _) = refusal(admission.reserve(&gpt(2)).await);
+        assert!(
+            message.contains("requests limit 2 per week on gpt-*"),
+            "got {message}"
+        );
+        // A request naming no model passes the scoped windows.
+        admission
+            .reserve(&no_model)
+            .await
+            .expect("no model, no scope");
+
+        // The token side: a hold is taken only from the window of the
+        // model the request named.
+        let admission = clocked(
+            key_with_windows(vec![scoped(
+                FIVE_HOURS,
+                WindowMetric::Tokens,
+                1_000,
+                &["claude-*"],
+            )]),
+            &clock,
+        );
+        let held = admission
+            .reserve(&claude(500))
+            .await
+            .expect("500/1000 claude tokens");
+        let (_, message, _) = refusal(admission.reserve(&claude(600)).await);
+        assert!(
+            message.contains("tokens limit 1000 per 5-hour cycle on claude-*"),
+            "got {message}"
+        );
+        admission
+            .reserve(&gpt(50_000))
+            .await
+            .expect("the claude token window does not hold gpt tokens");
+        admission.settle(
+            &held,
+            &AdmissionOutcome {
+                succeeded: true,
+                usage: Some(&usage(400, 0)),
+                cost: None,
+            },
+        );
+        admission
+            .reserve(&claude(600))
+            .await
+            .expect("400 billed + 600 estimated is exactly the cap");
+    }
+
+    #[tokio::test]
+    async fn shorthand_and_a_window_both_hold() {
+        let (_now, clock) = ticking(at("2026-11-23T09:00:00Z"));
+        let request = || claim("key", "p", "m", 1, None);
+        let with = |rpd: u64, per_day: u64| {
+            clocked(
+                KeyPolicy {
+                    limits: KeyWindowLimits {
+                        rpd: Some(rpd),
+                        ..KeyWindowLimits::default()
+                    },
+                    windows: vec![window(LimitWindow::Day, WindowMetric::Requests, per_day)],
+                    ..KeyPolicy::default()
+                },
+                &clock,
+            )
+        };
+
+        let admission = with(3, 2);
+        admission
+            .reserve(&request())
+            .await
+            .expect("1/2 window, 1/3 rpd");
+        admission
+            .reserve(&request())
+            .await
+            .expect("2/2 window, 2/3 rpd");
+        let (status, message, _) = refusal(admission.reserve(&request()).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("requests limit 2 per day") && !message.contains("rpd limit"),
+            "the window refused, not rpd: {message}"
+        );
+
+        let admission = with(2, 3);
+        admission
+            .reserve(&request())
+            .await
+            .expect("1/3 window, 1/2 rpd");
+        admission
+            .reserve(&request())
+            .await
+            .expect("2/3 window, 2/2 rpd");
+        let (status, message, _) = refusal(admission.reserve(&request()).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("rpd limit 2") && !message.contains("requests limit"),
+            "rpd refused, not the window: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_configured_alike_are_one_demand_at_the_tightest_cap() {
+        let (_now, clock) = ticking(at("2026-11-23T09:00:00Z"));
+        let request = || claim("key", "p", "m", 250, Some(250));
+        // Two tokens windows over one cycle: a 500-token request takes 500
+        // of their one counter, not 500 per window, so three fit under
+        // 1,900 and the fourth is refused.
+        let admission = clocked(
+            key_with_windows(vec![
+                window(FIVE_HOURS, WindowMetric::Tokens, 1_900),
+                window(FIVE_HOURS, WindowMetric::Tokens, 1_900),
+            ]),
+            &clock,
+        );
+        for _ in 0..3 {
+            admission
+                .reserve(&request())
+                .await
+                .expect("500 of 1,900 tokens, however many windows count them");
+        }
+        let (status, message, _) = refusal(admission.reserve(&request()).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("tokens limit 1900 per 5-hour cycle"),
+            "got {message}"
+        );
+
+        // Of two different caps the tighter one refuses.
+        let admission = clocked(
+            key_with_windows(vec![
+                window(FIVE_HOURS, WindowMetric::Tokens, 1_900),
+                window(FIVE_HOURS, WindowMetric::Tokens, 900),
+            ]),
+            &clock,
+        );
+        admission
+            .reserve(&request())
+            .await
+            .expect("500 of 900 tokens");
+        let (status, message, _) = refusal(admission.reserve(&request()).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("tokens limit 900 per 5-hour cycle"),
+            "got {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_reserving_no_tokens_is_refused_once_the_window_is_over() {
+        // A route with no token estimator (the endpoint families) reserves
+        // nothing. The window refuses it all the same once the tokens the
+        // provider reported have taken it over.
+        let (_now, clock) = ticking(at("2026-11-23T09:00:00Z"));
+        let admission = clocked(
+            key_with_windows(vec![window(FIVE_HOURS, WindowMetric::Tokens, 100)]),
+            &clock,
+        );
+        let held = admission
+            .reserve(&claim("key", "p", "m", 50, Some(50)))
+            .await
+            .expect("100 of 100 tokens estimated");
+        admission
+            .reserve(&claim("key", "p", "m", 0, None))
+            .await
+            .expect("nothing is over while the hold is exactly at the cap");
+        admission.settle(
+            &held,
+            &AdmissionOutcome {
+                succeeded: true,
+                usage: Some(&usage(150, 0)),
+                cost: None,
+            },
+        );
+        let (status, message, _) =
+            refusal(admission.reserve(&claim("key", "p", "m", 0, None)).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("tokens limit 100 per 5-hour cycle"),
+            "got {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_admissions_over_one_backend_share_one_window() {
+        // Two PolicyAdmission instances (two replicas) over one backend
+        // enforce one week window between them.
+        let (_now, clock) = ticking(at("2026-11-23T09:00:00Z"));
+        let backend: Arc<dyn AdmissionBackend> = Arc::new(MemoryAdmissionBackend::new());
+        let keys = HashMap::from([(
+            "key".to_owned(),
+            key_with_windows(vec![window(LimitWindow::Week, WindowMetric::Requests, 2)]),
+        )]);
+        let over = || {
+            PolicyAdmission::over_backend(
+                keys.clone(),
+                HashMap::new(),
+                HashMap::new(),
+                Arc::clone(&backend),
+            )
+        };
+        let replica_a = clocked_over(over(), &clock);
+        let replica_b = clocked_over(over(), &clock);
+        let big = || claim("key", "p", "m", 500, Some(500));
+
+        replica_a.reserve(&big()).await.expect("a: 1/2 requests");
+        let on_b = replica_b.reserve(&big()).await.expect("b: 2/2 requests");
+        let (status, message, wait) = refusal(replica_a.reserve(&big()).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("requests limit 2 per week"),
+            "got {message}"
+        );
+        assert_eq!(wait, Some(Duration::from_secs(6 * 86_400 + 15 * 3_600)));
+
+        // A request that failed before any usage gave the window nothing
+        // back: requests are counted when they are admitted.
+        replica_b.settle(&on_b, &failed());
+        let (status, message, _) = refusal(replica_a.reserve(&big()).await);
+        assert_eq!(status, 429, "{message}");
+        let on_a = replica_a.reserve(&claim("key", "p", "m", 1, Some(1))).await;
+        refusal(on_a);
+    }
+
+    #[tokio::test]
+    async fn the_first_window_in_configured_order_names_the_refusal() {
+        let requests = window(LimitWindow::Day, WindowMetric::Requests, 1);
+        let tokens = window(LimitWindow::Day, WindowMetric::Tokens, 100);
+        for (windows, expected) in [
+            (
+                vec![requests.clone(), tokens.clone()],
+                "requests limit 1 per day",
+            ),
+            (vec![tokens, requests], "tokens limit 100 per day"),
+        ] {
+            let (_now, clock) = ticking(at("2026-11-23T09:00:00Z"));
+            let admission = clocked(key_with_windows(windows), &clock);
+            admission
+                .reserve(&claim("key", "p", "m", 50, Some(50)))
+                .await
+                .expect("one request, 100 tokens");
+            let (status, message, wait) = refusal(
+                admission
+                    .reserve(&claim("key", "p", "m", 50, Some(50)))
+                    .await,
+            );
+            assert_eq!(status, 429);
+            assert!(message.contains(expected), "got {message}");
+            assert_eq!(wait, Some(Duration::from_secs(15 * 3_600)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_by_a_later_check_leaves_no_window_count_behind() {
+        let (_now, clock) = ticking(at("2026-11-23T09:00:00Z"));
+        // One request and 1,000 tokens a day, beside a budget the first
+        // claim cannot afford: 100 in + 100 out estimates 0.2 USD.
+        let admission = clocked(
+            KeyPolicy {
+                budget: Some(KeyBudgetConfig {
+                    usd_per_day: "0.15".parse().expect("decimal"),
+                    unestimatable: UnestimatableCostPolicy::Reject,
+                    assumed_max_output_tokens: 100,
+                }),
+                windows: vec![
+                    window(LimitWindow::Day, WindowMetric::Tokens, 1_000),
+                    window(LimitWindow::Day, WindowMetric::Requests, 1),
+                ],
+                ..KeyPolicy::default()
+            },
+            &clock,
+        );
+        let (status, message, _) = refusal(
+            admission
+                .reserve(&claim("key", "p", "m", 100, Some(100)))
+                .await,
+        );
+        assert_eq!(status, 402, "{message}");
+        admission
+            .reserve(&claim("key", "p", "m", 10, Some(10)))
+            .await
+            .expect("the refused request took neither the request nor the tokens");
+
+        // The same for a saturated concurrency cap: of two requests a day,
+        // one was admitted and holds the only slot, so the second has a
+        // window left but no slot.
+        let admission = PolicyAdmission::new(
+            HashMap::from([(
+                "key".to_owned(),
+                key_with_windows(vec![window(LimitWindow::Day, WindowMetric::Requests, 2)]),
+            )]),
+            HashMap::new(),
+            HashMap::from([("p".to_owned(), (Some(1), HashMap::new()))]),
+        );
+        let held = admission
+            .reserve(&claim("key", "p", "m", 1, None))
+            .await
+            .expect("the slot");
+        let capped = admission
+            .reserve(&claim("key", "p", "m", 1, None))
+            .await
+            .expect_err("the only slot is held");
+        assert!(matches!(capped, EngineError::Overloaded { .. }));
+        admission.settle(&held, &failed());
+        admission
+            .reserve(&claim("key", "p", "m", 1, None))
+            .await
+            .expect("the capped refusal did not count as a request");
+        let (_, message, _) = refusal(admission.reserve(&claim("key", "p", "m", 1, None)).await);
+        assert!(
+            message.contains("requests limit 2 per day"),
+            "exactly two requests were counted: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cost_window_estimates_like_the_daily_budget() {
+        // Without a budget block an unpriced model is rejected, and 4096
+        // output tokens are assumed when the request sets no max_tokens.
+        let bare = key_with_windows(vec![window(
+            LimitWindow::Week,
+            WindowMetric::Cost,
+            micro_usd("4"),
+        )]);
+        let rejecting = admission(bare);
+        let (status, message, wait) = refusal(
+            rejecting
+                .reserve(&claim("key", "p", "unpriced", 1, Some(1)))
+                .await,
+        );
+        assert_eq!(status, 402);
+        assert!(message.contains("cannot be estimated"), "got {message}");
+        assert_eq!(wait, None, "no window can be blamed for a missing price");
+        // 100 input + 4096 assumed output at 0.001 is 4.196 USD: over.
+        refusal(rejecting.reserve(&claim("key", "p", "m", 100, None)).await);
+        rejecting
+            .reserve(&claim("key", "p", "m", 100, Some(100)))
+            .await
+            .expect("the request's own max_tokens is what is estimated");
+
+        // With a budget block, its assumed output and unestimatable
+        // policy apply to the window as well.
+        let mut policy = key_with_windows(vec![window(
+            LimitWindow::Week,
+            WindowMetric::Cost,
+            micro_usd("0.9"),
+        )]);
+        policy.budget = Some(KeyBudgetConfig {
+            usd_per_day: "100".parse().expect("decimal"),
+            unestimatable: UnestimatableCostPolicy::ReserveUsd {
+                usd: "0.5".parse().expect("decimal"),
+            },
+            assumed_max_output_tokens: 100,
+        });
+        let windowed = admission(policy);
+        windowed
+            .reserve(&claim("key", "p", "m", 100, None))
+            .await
+            .expect("100 + the assumed 100 output tokens is 0.2 USD");
+        windowed
+            .reserve(&claim("key", "p", "unpriced", 1, Some(1)))
+            .await
+            .expect("an unpriced model reserves the fixed 0.5 USD");
+        let (status, message, _) = refusal(
+            windowed
+                .reserve(&claim("key", "p", "unpriced", 1, Some(1)))
+                .await,
+        );
+        assert_eq!(status, 402);
+        assert!(
+            message.contains("cost limit 0.9 USD per week"),
+            "got {message}"
+        );
+    }
+
+    fn config_window(
+        period: WindowPeriod,
+        hours: Option<u32>,
+        metric: WindowMetric,
+        max: &str,
+        models: &[&str],
+    ) -> BudgetWindow {
+        BudgetWindow {
+            period,
+            days: None,
+            hours,
+            metric,
+            max: max.parse().expect("decimal"),
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+        }
+    }
+
+    /// The `[auth]` of a config with one policy key carrying `windows`.
+    fn auth_with_windows(id: &str, windows: Vec<BudgetWindow>) -> AuthConfig {
+        AuthConfig {
+            mode: llm_proxy_core::AuthMode::ClientKeys,
+            clients: HashMap::from([(
+                id.to_owned(),
+                ClientKeySpec::Policy {
+                    verifier: secrecy::SecretString::from("phc"),
+                    allow_models: Vec::new(),
+                    allow_providers: Vec::new(),
+                    limits: None,
+                    budget: None,
+                    windows,
+                },
+            )]),
+            admin: None,
+        }
+    }
+
+    fn recorded(
+        caller: &'static str,
+        model: Option<&'static str>,
+        requests: u64,
+        tokens: u64,
+        cost: &str,
+    ) -> CallerUsage<'static> {
+        CallerUsage {
+            caller,
+            model,
+            requests,
+            tokens,
+            cost: cost.parse().expect("decimal"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_window_holds_what_an_earlier_process_used() {
+        // Wednesday 2026-11-25 09:00 UTC: this week began on Monday the
+        // 23rd, today at 00:00 and the 5-hour cycle at 08:00.
+        let instant =
+            OffsetDateTime::from_unix_timestamp(at("2026-11-25T09:00:00Z")).expect("instant");
+        let (now, clock) = ticking(at("2026-11-25T09:00:00Z"));
+        let config = vec![
+            config_window(
+                WindowPeriod::Day,
+                None,
+                WindowMetric::Tokens,
+                "1100",
+                &["claude-*"],
+            ),
+            config_window(
+                WindowPeriod::Week,
+                None,
+                WindowMetric::Requests,
+                "2",
+                &["claude-*"],
+            ),
+            config_window(WindowPeriod::Hours, Some(5), WindowMetric::Cost, "1", &[]),
+        ];
+        let auth = auth_with_windows("laptop", config.clone());
+        assert_eq!(
+            earliest_window_start(&auth, instant).expect("placed"),
+            Some(at("2026-11-23T00:00:00Z")),
+            "the ledger is read from the earliest window's start"
+        );
+        assert_eq!(
+            earliest_window_start(&auth_with_windows("laptop", Vec::new()), instant)
+                .expect("placed"),
+            None
+        );
+        // What the ledger holds since then: laptop's claude and gpt
+        // requests, and another key's. A (100 in, 100 out) claim estimates
+        // 0.2 USD.
+        let usage = [
+            recorded("laptop", Some("claude-sonnet-4-6"), 2, 1_000, "0.4"),
+            recorded("laptop", Some("gpt-4o"), 5, 500, "0.2"),
+            recorded("phone", Some("claude-sonnet-4-6"), 9, 9_000, "9"),
+        ];
+        let backend = Arc::new(MemoryAdmissionBackend::new());
+        let seeded = seed_windows(backend.as_ref(), &auth, &usage, instant).expect("placed");
+        assert_eq!(seeded, 3);
+        let rules: Vec<WindowRule> = config.iter().map(WindowRule::from_config).collect();
+        let admission = clocked_over(
+            PolicyAdmission::over_backend(
+                HashMap::from([("laptop".to_owned(), key_with_windows(rules))]),
+                HashMap::from([
+                    (
+                        ("p".to_owned(), "claude-sonnet-4-6".to_owned()),
+                        pricing("0.001", "0.001"),
+                    ),
+                    (
+                        ("p".to_owned(), "gpt-4o".to_owned()),
+                        pricing("0.001", "0.001"),
+                    ),
+                ]),
+                HashMap::new(),
+                Arc::clone(&backend) as Arc<dyn AdmissionBackend>,
+            ),
+            &clock,
+        );
+        let claude = |tokens: u64| {
+            claim(
+                "laptop",
+                "p",
+                "claude-sonnet-4-6",
+                tokens / 2,
+                Some(tokens / 2),
+            )
+        };
+        let gpt = |tokens: u64| claim("laptop", "p", "gpt-4o", tokens / 2, Some(tokens / 2));
+
+        // The claude windows count the 1,000 claude tokens and the two
+        // requests the ledger holds, and none of gpt's.
+        let (status, message, _) = refusal(admission.reserve(&claude(200)).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("tokens limit 1100 per day on claude-*"),
+            "got {message}"
+        );
+        let (status, message, _) = refusal(admission.reserve(&claude(50)).await);
+        assert_eq!(status, 429);
+        assert!(
+            message.contains("requests limit 2 per week on claude-*"),
+            "got {message}"
+        );
+        // The cost window counts both models: 0.6 USD is already spent, so
+        // two 0.2 estimates fit and a third does not.
+        let first = admission.reserve(&gpt(200)).await.expect("0.6 + 0.2");
+        admission
+            .reserve(&gpt(200))
+            .await
+            .expect("0.6 + 0.4 fills it");
+        let (status, message, _) = refusal(admission.reserve(&gpt(200)).await);
+        assert_eq!(status, 402);
+        assert!(
+            message.contains("cost limit 1 USD per 5-hour cycle"),
+            "got {message}"
+        );
+        // Nothing is reserved after a rebuild: a refund gives back only
+        // the reservation the new process made.
+        admission.settle(&first, &failed());
+        admission.reserve(&gpt(200)).await.expect("the refund");
+
+        // The next week, day and cycle start empty.
+        now.store(at("2026-11-30T09:00:00Z"), Ordering::SeqCst);
+        admission
+            .reserve(&claude(200))
+            .await
+            .expect("nothing is carried over a boundary");
     }
 }

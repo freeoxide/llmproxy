@@ -36,9 +36,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use llm_proxy_core::WindowMetric;
 use llm_proxy_engine::{
-    AdmissionBackend, EngineError, KeyPolicy, LeaseId, MicroUsd, PolicyAdmission,
-    ReservationDemand, Settlement,
+    AdmissionBackend, EngineError, KeyPolicy, LeaseId, LimitWindow, MicroUsd, PolicyAdmission,
+    ReservationDemand, Settlement, WindowBucket, WindowDemand, WindowLoad,
 };
 use redis::AsyncCommands;
 use redis::aio::ConnectionManager;
@@ -127,6 +128,56 @@ struct LeaseRecord {
     reserved_usd: MicroUsd,
     holds_member_slot: bool,
     holds_model_slot: bool,
+    /// Only the holds settlement releases or charges: none for a requests
+    /// window. Defaulted, so a lease written before windows existed still
+    /// settles.
+    #[serde(default)]
+    windows: Vec<LeaseWindow>,
+}
+
+/// What one reservation holds in one budget window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LeaseWindow {
+    #[serde(with = "window_name")]
+    window: LimitWindow,
+    scope: String,
+    /// When the bucket the hold was made in began, as unix seconds.
+    bucket_start: i64,
+    metric: WindowMetric,
+    reserved: u64,
+}
+
+impl LeaseWindow {
+    /// The counter a hold takes from: tokens are held in their one
+    /// counter, cost in the reserved one.
+    const fn held_in(&self) -> &'static str {
+        match self.metric {
+            WindowMetric::Tokens => "tok",
+            WindowMetric::Cost => "resv",
+            WindowMetric::Requests => "",
+        }
+    }
+}
+
+/// The engine's [`LimitWindow`] carries no serde; a lease keeps it by the
+/// name the store keys its counters by.
+mod window_name {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        window: &LimitWindow,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&window.to_string())
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<LimitWindow, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        LimitWindow::from_name(&name)
+            .ok_or_else(|| <D::Error as serde::de::Error>::custom(format!("unknown window {name}")))
+    }
 }
 
 /// How long an unsettled lease holds its reservation before expiring.
@@ -173,27 +224,44 @@ fn store_error(error: &redis::RedisError) -> EngineError {
     EngineError::Internal(format!("admission store: {error}"))
 }
 
+/// A reservation's amount for `INCRBY` and `DECRBY`.
+fn reserved_i64(amount: u64) -> i64 {
+    i64::try_from(amount).unwrap_or(i64::MAX)
+}
+
 /// Which committed increments a refused admission must still roll back.
 /// Every refusal first undoes its own check's increment inline; this
 /// releases the counters the checks *before* it committed, so a refusal
 /// leaves no counter behind.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct CommittedWindows {
     rpm: bool,
     rpd: bool,
     tpm: bool,
     reserved_usd: bool,
+    /// Indexes into `ReservationDemand::windows`, in the order they were
+    /// committed.
+    windows: Vec<usize>,
 }
 
 impl CommittedWindows {
-    /// Everything `admit_windows` commits on success — what a concurrency
-    /// refusal after the window checks must roll back.
-    const ALL: Self = Self {
-        rpm: true,
-        rpd: true,
-        tpm: true,
-        reserved_usd: true,
-    };
+    /// Everything `admit_windows` commits for `demand` on success: what a
+    /// concurrency refusal after the window checks must roll back.
+    fn all(demand: &ReservationDemand<'_>) -> Self {
+        Self {
+            rpm: demand.rpm.is_some(),
+            rpd: demand.rpd.is_some(),
+            tpm: demand.tpm.is_some(),
+            reserved_usd: demand.budget_usd_per_day.is_some(),
+            windows: (0..demand.windows.len()).collect(),
+        }
+    }
+}
+
+/// Seconds a window's counters are kept: the bucket's length, then the
+/// same grace day counters get for late settlements.
+fn window_ttl(bucket: WindowBucket) -> i64 {
+    i64::try_from(bucket.len_secs().saturating_add(DAY_TTL.as_secs())).unwrap_or(i64::MAX)
 }
 
 /// The Redis-backed [`AdmissionBackend`]: windows, budgets, concurrency
@@ -263,6 +331,50 @@ impl RedisAdmissionBackend {
             let _: bool = conn.expire(&today, DAY_TTL.as_secs() as i64).await?;
         }
 
+        // Budget windows: each hold is released into the bucket it was made
+        // in, and what the request used is charged to the bucket current
+        // now, so nothing is dropped at a boundary.
+        let now = settlement.now.unix_timestamp();
+        for held in &record.windows {
+            let Some(bucket) = held.window.bucket_containing(now) else {
+                tracing::warn!(
+                    window = %held.window,
+                    lease = lease.as_str(),
+                    "admission settle: the bucket current now cannot be placed on the calendar; \
+                     the hold stays until its counters expire"
+                );
+                continue;
+            };
+            let name = held.window.to_string();
+            if held.reserved > 0 {
+                let key = self.window_key(
+                    &record.caller,
+                    &name,
+                    &held.scope,
+                    held.bucket_start,
+                    held.held_in(),
+                );
+                if conn.exists(&key).await? {
+                    let _: i64 = conn
+                        .decr(&key, i64::try_from(held.reserved).unwrap_or(i64::MAX))
+                        .await?;
+                }
+            }
+            let charge: Option<(&str, i64)> = match held.metric {
+                WindowMetric::Tokens => settlement
+                    .usage_tokens
+                    .map(|tokens| ("tok", i64::try_from(tokens).unwrap_or(i64::MAX))),
+                WindowMetric::Cost => settlement.charged_usd.map(|usd| ("spent", usd)),
+                WindowMetric::Requests => None,
+            };
+            if let Some((counter, amount)) = charge {
+                let key =
+                    self.window_key(&record.caller, &name, &held.scope, bucket.start, counter);
+                let _: i64 = conn.incr(&key, amount).await?;
+                let _: bool = conn.expire(&key, window_ttl(bucket)).await?;
+            }
+        }
+
         self.release_slots(&mut conn, &record).await?;
         Ok(())
     }
@@ -277,6 +389,36 @@ impl RedisAdmissionBackend {
 
     fn reserved_key(&self, caller: &str, day: &str) -> String {
         format!("{}:ad:resv:{caller}:{day}", self.store.prefix)
+    }
+
+    /// One counter of one budget window's bucket: `rq` counts requests,
+    /// `tok` holds used plus reserved tokens, `spent` and `resv` hold
+    /// micro-USD.
+    fn window_key(
+        &self,
+        caller: &str,
+        window: &str,
+        scope: &str,
+        bucket_start: i64,
+        counter: &str,
+    ) -> String {
+        format!(
+            "{}:ad:win:{caller}:{window}:{scope}:{bucket_start}:{counter}",
+            self.store.prefix
+        )
+    }
+
+    async fn expire(
+        &self,
+        conn: &mut ConnectionManager,
+        key: &str,
+        seconds: i64,
+    ) -> Result<(), EngineError> {
+        let _: bool = conn
+            .expire(key, seconds.max(1))
+            .await
+            .map_err(|error| store_error(&error))?;
+        Ok(())
     }
 
     fn spent_key(&self, caller: &str, day: &str) -> String {
@@ -311,105 +453,104 @@ impl RedisAdmissionBackend {
         Ok(())
     }
 
-    /// The window and budget checks of one admission (rpm, rpd, tpm, the
-    /// daily budget), each a reserve-check-roll-back sequence on the same
-    /// connection; a refusal leaves no counter behind.
+    /// The per-caller checks of one admission, in order: rpm, rpd, tpm, the
+    /// daily budget, then each budget window in configured order. Each is a
+    /// reserve-check-roll-back sequence on the same connection, and a
+    /// refusal in a later one rolls back what the earlier ones committed, so
+    /// no refused request leaves a counter behind.
     async fn admit_windows(
+        &self,
+        conn: &mut ConnectionManager,
+        demand: &ReservationDemand<'_>,
+    ) -> Result<(), EngineError> {
+        if !demand.tracks_caller() {
+            return Ok(());
+        }
+        let minute = unix_minute(demand.now);
+        let day = day_stamp(demand.now);
+        // What the checks so far committed. A refusing check undoes its own
+        // increment, then rolls exactly this back.
+        let mut committed = CommittedWindows::default();
+        self.admit_rate_windows(conn, demand, minute, &day, &mut committed)
+            .await?;
+        self.admit_budget(conn, demand, &day, &mut committed)
+            .await?;
+        self.admit_budget_windows(conn, demand, &mut committed)
+            .await
+    }
+
+    /// rpm, rpd and tpm.
+    async fn admit_rate_windows(
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
         minute: i64,
         day: &str,
+        committed: &mut CommittedWindows,
     ) -> Result<(), EngineError> {
-        if demand.tracks_caller() {
-            // rpm: one request count per calendar minute.
-            if let Some(rpm) = demand.rpm {
-                let key = format!("{}:ad:rq:m:{}:{}", self.store.prefix, demand.caller, minute);
-                let count: i64 = conn
-                    .incr(&key, 1)
+        // rpm: one request count per calendar minute.
+        if let Some(rpm) = demand.rpm {
+            let key = format!("{}:ad:rq:m:{}:{minute}", self.store.prefix, demand.caller);
+            let count: i64 = conn
+                .incr(&key, 1)
+                .await
+                .map_err(|error| store_error(&error))?;
+            self.expire(conn, &key, MINUTE_TTL.as_secs() as i64).await?;
+            if count > i64::from(rpm) {
+                let _: i64 = conn
+                    .decr(&key, 1)
                     .await
                     .map_err(|error| store_error(&error))?;
-                let _: bool = conn
-                    .expire(&key, MINUTE_TTL.as_secs() as i64)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                if count > i64::from(rpm) {
-                    let _: i64 = conn
-                        .decr(&key, 1)
-                        .await
-                        .map_err(|error| store_error(&error))?;
-                    return Err(rate_limited(
-                        format!("rpm limit {rpm} reached for this key"),
-                        until_next_minute(demand.now),
-                    ));
-                }
+                let error = rate_limited(
+                    format!("rpm limit {rpm} reached for this key"),
+                    until_next_minute(demand.now),
+                );
+                return Err(self.refused(conn, demand, committed, error).await);
             }
-            // rpd: one request count per UTC day.
-            if let Some(rpd) = demand.rpd {
-                let key = format!("{}:ad:rq:d:{}:{}", self.store.prefix, demand.caller, day);
-                let count: i64 = conn
-                    .incr(&key, 1)
+            committed.rpm = true;
+        }
+        // rpd: one request count per UTC day.
+        if let Some(rpd) = demand.rpd {
+            let key = format!("{}:ad:rq:d:{}:{day}", self.store.prefix, demand.caller);
+            let count: i64 = conn
+                .incr(&key, 1)
+                .await
+                .map_err(|error| store_error(&error))?;
+            self.expire(conn, &key, DAY_TTL.as_secs() as i64).await?;
+            if count > i64::try_from(rpd).unwrap_or(i64::MAX) {
+                let _: i64 = conn
+                    .decr(&key, 1)
                     .await
                     .map_err(|error| store_error(&error))?;
-                let _: bool = conn
-                    .expire(&key, DAY_TTL.as_secs() as i64)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                if count > i64::try_from(rpd).unwrap_or(i64::MAX) {
-                    let _: i64 = conn
-                        .decr(&key, 1)
-                        .await
-                        .map_err(|error| store_error(&error))?;
-                    // The rpm increment above was already committed.
-                    self.rollback_windows(
-                        conn,
-                        demand,
-                        CommittedWindows {
-                            rpm: true,
-                            ..CommittedWindows::default()
-                        },
-                    )
-                    .await;
-                    return Err(rate_limited(
-                        format!("rpd limit {rpd} reached for this key"),
-                        until_next_day(demand.now),
-                    ));
-                }
+                let error = rate_limited(
+                    format!("rpd limit {rpd} reached for this key"),
+                    until_next_day(demand.now),
+                );
+                return Err(self.refused(conn, demand, committed, error).await);
             }
-            // tpm: token demand (reserved now, replaced by usage at settle).
-            if let Some(tpm) = demand.tpm {
-                let key = self.token_key(demand.caller, minute);
-                let tokens: i64 = conn
-                    .incr(&key, demand.reserved_tokens as i64)
+            committed.rpd = true;
+        }
+        // tpm: token demand (reserved now, replaced by usage at settle).
+        if let Some(tpm) = demand.tpm {
+            let key = self.token_key(demand.caller, minute);
+            let amount = reserved_i64(demand.reserved_tokens);
+            let tokens: i64 = conn
+                .incr(&key, amount)
+                .await
+                .map_err(|error| store_error(&error))?;
+            self.expire(conn, &key, MINUTE_TTL.as_secs() as i64).await?;
+            if tokens > 0 && u64::try_from(tokens).unwrap_or(0) > tpm {
+                let _: i64 = conn
+                    .decr(&key, amount)
                     .await
                     .map_err(|error| store_error(&error))?;
-                let _: bool = conn
-                    .expire(&key, MINUTE_TTL.as_secs() as i64)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                if tokens > 0 && u64::try_from(tokens).unwrap_or(0) > tpm {
-                    let _: i64 = conn
-                        .decr(&key, demand.reserved_tokens as i64)
-                        .await
-                        .map_err(|error| store_error(&error))?;
-                    // The rpm and rpd increments above were already committed.
-                    self.rollback_windows(
-                        conn,
-                        demand,
-                        CommittedWindows {
-                            rpm: true,
-                            rpd: true,
-                            ..CommittedWindows::default()
-                        },
-                    )
-                    .await;
-                    return Err(rate_limited(
-                        format!("tpm limit {tpm} would be exceeded for this key"),
-                        until_next_minute(demand.now),
-                    ));
-                }
+                let error = rate_limited(
+                    format!("tpm limit {tpm} would be exceeded for this key"),
+                    until_next_minute(demand.now),
+                );
+                return Err(self.refused(conn, demand, committed, error).await);
             }
-            self.admit_budget(conn, demand, day).await?;
+            committed.tpm = true;
         }
         Ok(())
     }
@@ -422,18 +563,15 @@ impl RedisAdmissionBackend {
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
         day: &str,
+        committed: &mut CommittedWindows,
     ) -> Result<(), EngineError> {
-        // Budget: spent + reserved + estimate must fit the day.
         if let (Some(budget), Some(estimate)) = (demand.budget_usd_per_day, demand.estimate_usd) {
             let resv = self.reserved_key(demand.caller, day);
             let reserved: i64 = conn
                 .incr(&resv, estimate)
                 .await
                 .map_err(|error| store_error(&error))?;
-            let _: bool = conn
-                .expire(&resv, DAY_TTL.as_secs() as i64)
-                .await
-                .map_err(|error| store_error(&error))?;
+            self.expire(conn, &resv, DAY_TTL.as_secs() as i64).await?;
             let spent: Option<i64> = conn
                 .get(self.spent_key(demand.caller, day))
                 .await
@@ -444,33 +582,145 @@ impl RedisAdmissionBackend {
                     .decr(&resv, estimate)
                     .await
                     .map_err(|error| store_error(&error))?;
-                // The rpm, rpd and tpm increments from admit_windows were
-                // already committed on this connection.
-                self.rollback_windows(
-                    conn,
-                    demand,
-                    CommittedWindows {
-                        rpm: true,
-                        rpd: true,
-                        tpm: true,
-                        reserved_usd: false,
-                    },
-                )
-                .await;
-                return Err(EngineError::BudgetExhausted {
+                let error = EngineError::BudgetExhausted {
                     message: format!(
                         "daily budget of {} USD would be exceeded for this key (spent {}, \
-                 reserved in flight {}, this request {})",
+                         reserved in flight {}, this request {})",
                         llm_proxy_engine::from_micro_usd(budget).normalize(),
                         llm_proxy_engine::from_micro_usd(spent).normalize(),
                         llm_proxy_engine::from_micro_usd((reserved - estimate).max(0)).normalize(),
                         llm_proxy_engine::from_micro_usd(estimate).normalize(),
                     ),
                     retry_after: Some(until_next_day(demand.now)),
-                });
+                };
+                return Err(self.refused(conn, demand, committed, error).await);
+            }
+            committed.reserved_usd = true;
+        }
+        Ok(())
+    }
+
+    /// Each budget window, in configured order.
+    async fn admit_budget_windows(
+        &self,
+        conn: &mut ConnectionManager,
+        demand: &ReservationDemand<'_>,
+        committed: &mut CommittedWindows,
+    ) -> Result<(), EngineError> {
+        for (index, window) in demand.windows.iter().enumerate() {
+            let check = match window.bucket_at(demand.now.unix_timestamp()) {
+                Ok(bucket) => {
+                    self.check_window(
+                        conn,
+                        demand.caller,
+                        window,
+                        bucket,
+                        demand.now.unix_timestamp(),
+                    )
+                    .await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = check {
+                return Err(self.refused(conn, demand, committed, error).await);
+            }
+            committed.windows.push(index);
+        }
+        Ok(())
+    }
+
+    /// One budget window's check: reserve what the request takes and refuse,
+    /// having released it, when the bucket cannot hold it.
+    async fn check_window(
+        &self,
+        conn: &mut ConnectionManager,
+        caller: &str,
+        window: &WindowDemand,
+        bucket: WindowBucket,
+        now: i64,
+    ) -> Result<(), EngineError> {
+        let counter = |counter: &str| {
+            self.window_key(
+                caller,
+                &window.window.to_string(),
+                &window.scope,
+                bucket.start,
+                counter,
+            )
+        };
+        let max = i64::try_from(window.max).unwrap_or(i64::MAX);
+        let amount = reserved_i64(window.reserved);
+        let over = |used: u64| window.exhausted(bucket, now, WindowLoad { used, reserved: 0 });
+        match window.metric {
+            WindowMetric::Requests => {
+                let key = counter("rq");
+                let count: i64 = conn
+                    .incr(&key, 1)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                self.expire(conn, &key, window_ttl(bucket)).await?;
+                if count > max {
+                    let _: i64 = conn
+                        .decr(&key, 1)
+                        .await
+                        .map_err(|error| store_error(&error))?;
+                    return Err(over(u64::try_from((count - 1).max(0)).unwrap_or(0)));
+                }
+            }
+            WindowMetric::Tokens => {
+                let key = counter("tok");
+                let held: i64 = conn
+                    .incr(&key, amount)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                self.expire(conn, &key, window_ttl(bucket)).await?;
+                if held > max {
+                    let _: i64 = conn
+                        .decr(&key, amount)
+                        .await
+                        .map_err(|error| store_error(&error))?;
+                    return Err(over(u64::try_from((held - amount).max(0)).unwrap_or(0)));
+                }
+            }
+            WindowMetric::Cost => {
+                let reserved_key = counter("resv");
+                let reserved: i64 = conn
+                    .incr(&reserved_key, amount)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                self.expire(conn, &reserved_key, window_ttl(bucket)).await?;
+                let spent: Option<i64> = conn
+                    .get(counter("spent"))
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                let spent = spent.unwrap_or(0);
+                if spent.saturating_add(reserved) > max {
+                    let _: i64 = conn
+                        .decr(&reserved_key, amount)
+                        .await
+                        .map_err(|error| store_error(&error))?;
+                    return Err(window.exhausted(
+                        bucket,
+                        now,
+                        WindowLoad::money(spent, reserved - amount),
+                    ));
+                }
             }
         }
         Ok(())
+    }
+
+    /// Rolls back what the checks before a refusal committed, then answers
+    /// the refusal.
+    async fn refused(
+        &self,
+        conn: &mut ConnectionManager,
+        demand: &ReservationDemand<'_>,
+        committed: &CommittedWindows,
+        error: EngineError,
+    ) -> EngineError {
+        self.rollback_windows(conn, demand, committed).await;
+        error
     }
 
     /// The concurrency-cap checks of one admission; a refusal rolls the
@@ -497,7 +747,7 @@ impl RedisAdmissionBackend {
                     .decr(&key, 1)
                     .await
                     .map_err(|error| store_error(&error))?;
-                self.rollback_windows(conn, demand, CommittedWindows::ALL)
+                self.rollback_windows(conn, demand, &CommittedWindows::all(demand))
                     .await;
                 let cap = demand.member_cap.unwrap_or(0);
                 return Err(EngineError::Overloaded {
@@ -531,7 +781,7 @@ impl RedisAdmissionBackend {
                         .await
                         .map_err(|error| store_error(&error))?;
                 }
-                self.rollback_windows(conn, demand, CommittedWindows::ALL)
+                self.rollback_windows(conn, demand, &CommittedWindows::all(demand))
                     .await;
                 return Err(EngineError::Overloaded {
                     message: format!(
@@ -552,39 +802,56 @@ impl RedisAdmissionBackend {
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
-        parts: CommittedWindows,
+        parts: &CommittedWindows,
     ) {
         let caller = demand.caller;
+        let minute = unix_minute(demand.now);
+        let day = day_stamp(demand.now);
         fn undo(result: Result<i64, redis::RedisError>) {
             if let Err(error) = result {
                 tracing::warn!(%error, "admission rollback failed");
             }
         }
         if parts.rpm && demand.rpm.is_some() {
-            let key = format!(
-                "{}:ad:rq:m:{caller}:{}",
-                self.store.prefix,
-                unix_minute(demand.now)
-            );
+            let key = format!("{}:ad:rq:m:{caller}:{minute}", self.store.prefix);
             undo(conn.decr(&key, 1).await);
         }
         if parts.rpd && demand.rpd.is_some() {
-            let key = format!(
-                "{}:ad:rq:d:{caller}:{}",
-                self.store.prefix,
-                day_stamp(demand.now)
-            );
+            let key = format!("{}:ad:rq:d:{caller}:{day}", self.store.prefix);
             undo(conn.decr(&key, 1).await);
         }
         if parts.tpm && demand.tpm.is_some() && demand.reserved_tokens > 0 {
-            let key = self.token_key(caller, unix_minute(demand.now));
-            undo(conn.decr(&key, demand.reserved_tokens as i64).await);
+            let key = self.token_key(caller, minute);
+            undo(conn.decr(&key, reserved_i64(demand.reserved_tokens)).await);
         }
         if parts.reserved_usd
             && let Some(estimate) = demand.estimate_usd
         {
-            let key = self.reserved_key(caller, &day_stamp(demand.now));
+            let key = self.reserved_key(caller, &day);
             undo(conn.decr(&key, estimate).await);
+        }
+        for index in &parts.windows {
+            let Some(window) = demand.windows.get(*index) else {
+                continue;
+            };
+            let Some(bucket) = window.bucket_at(demand.now.unix_timestamp()).ok() else {
+                continue;
+            };
+            let (counter, amount) = match window.metric {
+                WindowMetric::Requests => ("rq", 1),
+                WindowMetric::Tokens => ("tok", window.reserved),
+                WindowMetric::Cost => ("resv", window.reserved),
+            };
+            if amount > 0 {
+                let key = self.window_key(
+                    caller,
+                    &window.window.to_string(),
+                    &window.scope,
+                    bucket.start,
+                    counter,
+                );
+                undo(conn.decr(&key, reserved_i64(amount)).await);
+            }
         }
     }
 }
@@ -597,7 +864,7 @@ impl AdmissionBackend for RedisAdmissionBackend {
         let minute = unix_minute(now);
         let day = day_stamp(now);
 
-        self.admit_windows(&mut conn, demand, minute, &day).await?;
+        self.admit_windows(&mut conn, demand).await?;
 
         self.admit_caps(&mut conn, demand).await?;
 
@@ -616,12 +883,27 @@ impl AdmissionBackend for RedisAdmissionBackend {
             } else {
                 0
             },
-            reserved_usd: match (demand.tracks_caller(), demand.estimate_usd) {
-                (true, estimate) => estimate.unwrap_or(0),
-                (false, _) => 0,
+            reserved_usd: match (demand.budget_usd_per_day, demand.estimate_usd) {
+                (Some(_), estimate) => estimate.unwrap_or(0),
+                (None, _) => 0,
             },
             holds_member_slot: demand.member_cap.is_some(),
             holds_model_slot: demand.model_cap.is_some(),
+            windows: demand
+                .windows
+                .iter()
+                .filter(|window| window.metric != WindowMetric::Requests)
+                .filter_map(|window| {
+                    let bucket = window.bucket_at(now.unix_timestamp()).ok()?;
+                    Some(LeaseWindow {
+                        window: window.window,
+                        scope: window.scope.to_string(),
+                        bucket_start: bucket.start,
+                        metric: window.metric,
+                        reserved: window.reserved,
+                    })
+                })
+                .collect(),
         };
         let record_key = self.lease_key(&LeaseId::new(id.to_string()));
         let payload = serde_json::to_string(&record).map_err(|error| {

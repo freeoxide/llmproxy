@@ -126,6 +126,22 @@ mode = "none"
 # usd_per_day = "10.00"
 # # unestimatable = "reject"
 # # unestimatable = { reserve_usd = { usd = "0.50" } }
+# # Further windows beside limits and budget, each its own period and cap.
+# # period is "day", "week" (from Monday), "month", "days" or "hours" (a
+# # cycle from the unix epoch, with days = N or hours = N); metric is
+# # "requests", "tokens" or "cost"; models scopes a window to globs of the
+# # requested model name. A request must fit every window that counts it.
+# # On a single node these survive a restart only with [storage] set.
+# [[auth.clients.laptop.windows]]
+# period = "hours"
+# hours = 5
+# metric = "tokens"
+# max = 200_000
+# [[auth.clients.laptop.windows]]
+# period = "week"
+# metric = "cost"
+# max = "50.00"
+# models = ["claude-*"]
 
 # Usage ledger persistence. Absent (the default) disables persistence:
 # usage events go to an in-memory no-op sink and nothing is written to disk.

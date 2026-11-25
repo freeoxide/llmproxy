@@ -207,6 +207,41 @@ pub struct CallerSummary {
     pub last_seen_ms: Option<i64>,
 }
 
+/// What one caller's requests for one model came to since an instant: what
+/// a budget window is rebuilt from after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerModelUsage {
+    /// The caller identity.
+    pub caller: String,
+    /// The model the client asked for; `None` for a request that named none.
+    pub model: Option<String>,
+    /// Requests that were admitted into the proxy.
+    pub requests: u64,
+    /// The tokens those requests reported.
+    pub tokens: u64,
+    /// What those requests were charged, summed exactly; a request with no
+    /// computed cost adds nothing.
+    pub cost: rust_decimal::Decimal,
+}
+
+/// The `error_kind` of ledger rows the proxy answered before admission
+/// reserved anything: the routing refusals ahead of it and admission's own
+/// (`EngineError::kind_name` spells them). Such a request never counted
+/// against a window, so a window rebuilt from the ledger leaves it out. A
+/// request that passed admission and failed afterwards carries another
+/// kind, and counts.
+const REFUSED_BEFORE_ADMISSION: [&str; 9] = [
+    "InvalidProviderName",
+    "UnknownProvider",
+    "UnsupportedRoute",
+    "ModelNotAllowed",
+    "IdempotencyInFlight",
+    "RateLimited",
+    "BudgetExhausted",
+    "Overloaded",
+    "Forbidden",
+];
+
 /// Filters for the request-row query.
 #[derive(Debug, Default)]
 pub struct RequestFilter {
@@ -279,6 +314,23 @@ impl UsageReader {
     pub async fn callers(&self) -> Result<Vec<CallerSummary>, UsageQueryError> {
         let path = self.path.clone();
         run_blocking(move || callers_sync(&path)).await
+    }
+
+    /// What each caller's requests for each requested model came to since
+    /// `since_ms` (UNIX-epoch milliseconds): how many were admitted, the
+    /// tokens they reported and what they were charged. Served copies and
+    /// requests answered before admission are left out, as they are from
+    /// every admission window.
+    ///
+    /// # Errors
+    ///
+    /// [`UsageQueryError`] when the ledger cannot be read.
+    pub async fn spend_since(
+        &self,
+        since_ms: i64,
+    ) -> Result<Vec<CallerModelUsage>, UsageQueryError> {
+        let path = self.path.clone();
+        run_blocking(move || spend_since_sync(&path, since_ms)).await
     }
 
     fn open(path: &Path) -> Result<Connection, UsageQueryError> {
@@ -559,6 +611,87 @@ fn requests_sync(path: &Path, filter: &RequestFilter) -> Result<RequestsPage, Us
     })
 }
 
+fn spend_since_sync(path: &Path, since_ms: i64) -> Result<Vec<CallerModelUsage>, UsageQueryError> {
+    let conn = UsageReader::open(path)?;
+    let refused = REFUSED_BEFORE_ADMISSION
+        .iter()
+        .enumerate()
+        .map(|(index, _)| format!("?{}", index + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let admitted = format!(
+        "COALESCE(received_at, completed_at) >= ?1 AND COALESCE(cache_hit, 0) = 0 \
+         AND (error_kind IS NULL OR error_kind NOT IN ({refused}))"
+    );
+    let mut params = vec![SqlValue::Integer(since_ms)];
+    params.extend(
+        REFUSED_BEFORE_ADMISSION
+            .iter()
+            .map(|kind| SqlValue::Text((*kind).to_owned())),
+    );
+    let mut usage: HashMap<(String, Option<String>), CallerModelUsage> = HashMap::new();
+    {
+        let sql = format!(
+            "SELECT caller, model_requested, COUNT(*), \
+             COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) \
+                 + COALESCE(reasoning_tokens, 0) + COALESCE(cache_read_tokens, 0) \
+                 + COALESCE(cache_creation_tokens, 0)), 0) \
+             FROM requests WHERE {admitted} GROUP BY caller, model_requested"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (caller, model, requests, tokens) = row?;
+            // A row with no caller (written by an embedder that set none)
+            // cannot be attributed to a key, so it rebuilds nothing.
+            let Some(caller) = caller else {
+                continue;
+            };
+            usage.insert(
+                (caller.clone(), model.clone()),
+                CallerModelUsage {
+                    caller,
+                    model,
+                    requests: u64::try_from(requests.max(0)).unwrap_or(0),
+                    tokens: u64::try_from(tokens.max(0)).unwrap_or(0),
+                    cost: rust_decimal::Decimal::ZERO,
+                },
+            );
+        }
+    }
+    // Costs are summed as exact decimals in Rust, never as SQL floats.
+    {
+        let sql = format!(
+            "SELECT caller, model_requested, cost_total FROM requests \
+             WHERE {admitted} AND cost_total IS NOT NULL"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (caller, model, cost) = row?;
+            if let Some(usage) = caller.and_then(|caller| usage.get_mut(&(caller, model))) {
+                usage.cost += parse_cost(cost)?;
+            }
+        }
+    }
+    let mut usage: Vec<CallerModelUsage> = usage.into_values().collect();
+    usage.sort_by(|a, b| (&a.caller, &a.model).cmp(&(&b.caller, &b.model)));
+    Ok(usage)
+}
+
 fn callers_sync(path: &Path) -> Result<Vec<CallerSummary>, UsageQueryError> {
     let conn = UsageReader::open(path)?;
     let mut stmt = conn.prepare(
@@ -585,6 +718,7 @@ fn callers_sync(path: &Path) -> Result<Vec<CallerSummary>, UsageQueryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EventBus as _;
 
     #[test]
     fn read_only_connections_refuse_writes() {
@@ -617,5 +751,235 @@ mod tests {
         assert_eq!(GroupBy::Provider.as_str(), "provider");
         assert_eq!(GroupBy::Model.as_str(), "model");
         assert_eq!(GroupBy::Caller.as_str(), "caller");
+    }
+
+    const BASE_MS: i64 = 1_790_000_000_000;
+
+    enum RowEnd<'a> {
+        Completed { tokens: i32, cost: Option<&'a str> },
+        ServedCopy,
+        Failed(&'static str),
+    }
+
+    fn at_ms(ms: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).expect("instant")
+    }
+
+    /// A ledger row written the way the engine writes one: a received row
+    /// at `received_ms`, then its terminal row four seconds later.
+    fn write_row(
+        bus: &crate::SqliteEventBus,
+        request_id: &str,
+        caller: &str,
+        model: &str,
+        received_ms: i64,
+        end: &RowEnd<'_>,
+    ) {
+        use crate::{ProxyEvent, RequestReceived, ResponseCompleted, ResponseFailed};
+        use llm_proxy_protocol::core::{Cost, ModelRef, StopReason, Usage};
+        let model = ModelRef {
+            requested: model.to_owned(),
+            upstream: None,
+        };
+        bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
+            request_id: request_id.to_owned(),
+            timestamp: at_ms(received_ms),
+            caller: caller.to_owned(),
+            provider: "p".to_owned(),
+            route_kind: "messages".to_owned(),
+            client_protocol: "anthropic".to_owned(),
+            model: model.clone(),
+            streaming: false,
+            body_hash: "h".to_owned(),
+            session_id: None,
+        }));
+        let terminal = match end {
+            RowEnd::Completed { tokens, cost } => {
+                ProxyEvent::ResponseCompleted(ResponseCompleted {
+                    request_id: request_id.to_owned(),
+                    timestamp: at_ms(received_ms + 4_000),
+                    provider: "p".to_owned(),
+                    upstream_message_id: None,
+                    model,
+                    usage: Usage {
+                        input_tokens: tokens / 2,
+                        output_tokens: tokens - tokens / 2,
+                        ..Usage::default()
+                    },
+                    cost: cost.map(|total| Cost {
+                        total: total.parse().expect("decimal"),
+                        ..Cost::default()
+                    }),
+                    stop_reason: StopReason::EndTurn,
+                    latency_ms: 4,
+                    credential_id: None,
+                    cache_hit: false,
+                })
+            }
+            RowEnd::ServedCopy => ProxyEvent::ResponseCompleted(ResponseCompleted {
+                request_id: request_id.to_owned(),
+                timestamp: at_ms(received_ms + 4_000),
+                provider: "p".to_owned(),
+                upstream_message_id: None,
+                model,
+                usage: Usage::default(),
+                cost: None,
+                stop_reason: StopReason::EndTurn,
+                latency_ms: 1,
+                credential_id: None,
+                cache_hit: true,
+            }),
+            RowEnd::Failed(kind) => ProxyEvent::ResponseFailed(ResponseFailed {
+                request_id: request_id.to_owned(),
+                timestamp: at_ms(received_ms + 4_000),
+                provider: Some("p".to_owned()),
+                model: Some(model),
+                error_kind: (*kind).to_owned(),
+                message: "x".to_owned(),
+                http_status: 500,
+                latency_ms: 4,
+            }),
+        };
+        bus.emit(&terminal);
+    }
+
+    /// A ledger with one row of every kind a window has to tell apart.
+    fn seed_ledger(bus: &crate::SqliteEventBus) {
+        use RowEnd::{Completed, Failed, ServedCopy};
+        let row = |id: &str, at: i64, end: &RowEnd<'_>| {
+            write_row(bus, id, "laptop", "claude-sonnet", BASE_MS + at, end)
+        };
+        // Priced: 0.1 + 0.2 USD, then one with no price.
+        row(
+            "a1",
+            1_000,
+            &Completed {
+                tokens: 100,
+                cost: Some("0.1"),
+            },
+        );
+        row(
+            "a2",
+            2_000,
+            &Completed {
+                tokens: 300,
+                cost: Some("0.2"),
+            },
+        );
+        row(
+            "a3",
+            3_000,
+            &Completed {
+                tokens: 20,
+                cost: None,
+            },
+        );
+        // Admitted, then refused by a guard: a request, with no usage.
+        row("g1", 13_000, &Failed("InvalidRequest"));
+        // Another model of the same caller: one admitted and failed
+        // upstream with nothing billed, and one with a sub-micro-dollar
+        // cost. gpt has no window here, so it only shows the grouping.
+        write_row(
+            bus,
+            "b1",
+            "laptop",
+            "gpt-4o",
+            BASE_MS + 4_000,
+            &Failed("Upstream"),
+        );
+        write_row(
+            bus,
+            "b2",
+            "laptop",
+            "gpt-4o",
+            BASE_MS + 5_000,
+            &Completed {
+                tokens: 40,
+                cost: Some("0.0000005"),
+            },
+        );
+        // Answered before admission reserved anything: never a request.
+        for (id, at, kind) in [
+            ("r1", 6_000, "RateLimited"),
+            ("r2", 7_000, "BudgetExhausted"),
+            ("r3", 8_000, "Overloaded"),
+            ("r4", 9_000, "Forbidden"),
+            ("r5", 10_000, "UnknownProvider"),
+            ("r6", 14_000, "IdempotencyInFlight"),
+        ] {
+            row(id, at, &Failed(kind));
+        }
+        // A served copy, and one from before the cutoff.
+        row("c1", 11_000, &ServedCopy);
+        row(
+            "o1",
+            -60_000,
+            &Completed {
+                tokens: 9_999,
+                cost: Some("9"),
+            },
+        );
+        // Another caller's.
+        write_row(
+            bus,
+            "z1",
+            "phone",
+            "claude-sonnet",
+            BASE_MS + 12_000,
+            &Completed {
+                tokens: 7,
+                cost: Some("0.3"),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn spend_since_counts_admitted_requests_their_tokens_and_exact_cost() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("usage.db");
+        let bus = crate::SqliteEventBus::open(
+            &path,
+            crate::RetentionPolicy {
+                max_age: None,
+                max_rows: None,
+                prune_every: Duration::from_secs(3600),
+            },
+        )
+        .expect("ledger");
+        seed_ledger(&bus);
+        tokio::task::spawn_blocking(move || bus.close())
+            .await
+            .expect("close task");
+
+        let usage = UsageReader::new(&path)
+            .spend_since(BASE_MS)
+            .await
+            .expect("ledger reads");
+        assert_eq!(
+            usage,
+            vec![
+                CallerModelUsage {
+                    caller: "laptop".to_owned(),
+                    model: Some("claude-sonnet".to_owned()),
+                    requests: 4,
+                    tokens: 420,
+                    cost: rust_decimal::Decimal::new(3, 1),
+                },
+                CallerModelUsage {
+                    caller: "laptop".to_owned(),
+                    model: Some("gpt-4o".to_owned()),
+                    requests: 2,
+                    tokens: 40,
+                    cost: rust_decimal::Decimal::new(5, 7),
+                },
+                CallerModelUsage {
+                    caller: "phone".to_owned(),
+                    model: Some("claude-sonnet".to_owned()),
+                    requests: 1,
+                    tokens: 7,
+                    cost: rust_decimal::Decimal::new(3, 1),
+                },
+            ]
+        );
     }
 }

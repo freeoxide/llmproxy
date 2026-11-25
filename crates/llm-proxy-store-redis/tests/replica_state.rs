@@ -11,12 +11,22 @@ mod support;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use llm_proxy_core::{KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy};
-use llm_proxy_engine::{Admission, AdmissionClaim, AdmissionOutcome, Cooldowns, KeyPolicy};
+use redis::AsyncCommands;
+
+use llm_proxy_core::{
+    KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy, WindowMetric,
+};
+use llm_proxy_engine::{
+    Admission, AdmissionClaim, AdmissionOutcome, Cooldowns, EngineError, KeyPolicy, LeaseId,
+    LimitWindow, Settlement, WindowRule,
+};
 use llm_proxy_storage::{EventBus, ProxyEvent};
-use llm_proxy_store_redis::{RedisCooldowns, RedisEventBus, RedisStore, replica_admission};
+use llm_proxy_store_redis::{
+    RedisAdmissionBackend, RedisCooldowns, RedisEventBus, RedisStore, replica_admission,
+};
 use support::TestRedis;
 use time::OffsetDateTime;
 
@@ -498,4 +508,485 @@ async fn settlement_charges_shared_spend_in_micro_usd() {
     tokio::time::timeout(Duration::from_secs(5), charge_lands)
         .await
         .expect("0.1 USD lands as 100000 micro-USD on the shared counter");
+}
+
+fn with_windows(windows: Vec<WindowRule>) -> HashMap<String, KeyPolicy> {
+    HashMap::from([(
+        "key".to_owned(),
+        KeyPolicy {
+            windows,
+            ..KeyPolicy::default()
+        },
+    )])
+}
+
+fn window(period: LimitWindow, metric: WindowMetric, max: u64) -> WindowRule {
+    WindowRule::new(period, metric, max, Vec::new())
+}
+
+/// A policy clock several admissions share, reading Sunday 2026-11-22
+/// 12:00:00 UTC until the test moves it.
+fn sunday_clock() -> (
+    Arc<AtomicI64>,
+    Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+) {
+    let at = at("2026-11-22T12:00:00Z");
+    let now = Arc::new(AtomicI64::new(at));
+    let reader = Arc::clone(&now);
+    let clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync> = Arc::new(move || {
+        OffsetDateTime::from_unix_timestamp(reader.load(Ordering::SeqCst)).expect("timestamp")
+    });
+    (now, clock)
+}
+
+/// Unix seconds of an RFC 3339 instant.
+fn at(iso: &str) -> i64 {
+    OffsetDateTime::parse(iso, &time::format_description::well_known::Rfc3339)
+        .expect("rfc 3339 instant")
+        .unix_timestamp()
+}
+
+/// A refusal's message and advised wait.
+fn refusal_of(
+    result: Result<llm_proxy_engine::AdmissionTicket, EngineError>,
+) -> (String, Option<Duration>) {
+    let error = result.expect_err("the request must be refused");
+    match &error {
+        EngineError::RateLimited {
+            message,
+            retry_after,
+        }
+        | EngineError::BudgetExhausted {
+            message,
+            retry_after,
+        } => (message.clone(), *retry_after),
+        other => panic!("expected a window refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn windows_are_shared_across_instances_and_roll_over() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let (now, clock) = sunday_clock();
+    let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Requests, 2)]);
+    let over = |store: RedisStore| {
+        replica_admission(keys.clone(), pricing(), HashMap::new(), store).with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        })
+    };
+    let replica_a = over(store.clone());
+    let replica_b = over(store);
+
+    replica_a
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("1/2 this week on replica a");
+    replica_b
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("2/2 this week on replica b");
+    let (message, wait) = refusal_of(replica_a.reserve(&claim("key", "p", "m")).await);
+    assert!(
+        message.contains("requests limit 2 per week"),
+        "got {message}"
+    );
+    assert_eq!(wait, Some(Duration::from_secs(12 * 3_600)));
+
+    // Monday 00:00 UTC: a new week, for both replicas.
+    now.store(at("2026-11-23T00:00:00Z"), Ordering::SeqCst);
+    replica_a
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the new week's first request");
+    replica_b
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the new week's second request");
+    refusal_of(replica_b.reserve(&claim("key", "p", "m")).await);
+}
+
+#[tokio::test]
+async fn a_window_hold_settled_on_one_replica_is_released_for_the_other() {
+    // 1,000 tokens per 5-hour cycle: one claim of 500 in + 500 out fills
+    // it, and only its settlement gives the tokens back.
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let (_now, clock) = sunday_clock();
+    let keys = with_windows(vec![window(
+        LimitWindow::Cycle { seconds: 5 * 3_600 },
+        WindowMetric::Tokens,
+        1_000,
+    )]);
+    let over = |store: RedisStore| {
+        replica_admission(keys.clone(), pricing(), HashMap::new(), store).with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        })
+    };
+    let replica_a = over(store.clone());
+    let replica_b = over(store);
+
+    let held = replica_a
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("a holds the cycle's 1,000 tokens");
+    let (message, _) = refusal_of(replica_b.reserve(&claim("key", "p", "m")).await);
+    assert!(
+        message.contains("tokens limit 1000 per 5-hour cycle"),
+        "got {message}"
+    );
+    replica_a.settle(
+        &held,
+        &AdmissionOutcome {
+            succeeded: false,
+            usage: None,
+            cost: None,
+        },
+    );
+    let released = async {
+        loop {
+            if replica_b.reserve(&claim("key", "p", "m")).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), released)
+        .await
+        .expect("a's refund releases the tokens for b");
+}
+
+#[tokio::test]
+async fn a_request_reserving_no_tokens_is_refused_once_the_tokens_window_is_over() {
+    // A route with no token estimator reserves nothing. Over the shared
+    // counters too, the window refuses it once the reported tokens have
+    // taken it over.
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let (_now, clock) = sunday_clock();
+    let keys = with_windows(vec![window(
+        LimitWindow::Cycle { seconds: 5 * 3_600 },
+        WindowMetric::Tokens,
+        100,
+    )]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let held = admission
+        .reserve(&claim_with_tokens("key", 50, Some(50)))
+        .await
+        .expect("100 of 100 tokens estimated");
+    admission
+        .reserve(&claim_with_tokens("key", 0, None))
+        .await
+        .expect("nothing is over while the hold is exactly at the cap");
+    let billed = llm_proxy_protocol::core::Usage {
+        input_tokens: 150,
+        output_tokens: 0,
+        ..llm_proxy_protocol::core::Usage::default()
+    };
+    admission.settle(
+        &held,
+        &AdmissionOutcome {
+            succeeded: true,
+            usage: Some(&billed),
+            cost: None,
+        },
+    );
+    // The cycle holding Sunday noon: the test clock's instant, back to the
+    // last multiple of five hours.
+    let noon = at("2026-11-22T12:00:00Z");
+    let cycle = noon - noon.rem_euclid(5 * 3_600);
+    let charge_lands = async {
+        loop {
+            if server
+                .get(&format!("test:ad:win:key:cycle-18000::{cycle}:tok"))
+                .as_deref()
+                == Some("150")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), charge_lands)
+        .await
+        .expect("the reported 150 tokens land on the shared counter");
+    let (message, _) = refusal_of(admission.reserve(&claim_with_tokens("key", 0, None)).await);
+    assert!(
+        message.contains("tokens limit 100 per 5-hour cycle"),
+        "got {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_window_refusal_rolls_back_the_windows_before_it() {
+    // "A refusal leaves no counter behind": a request the tokens window
+    // refuses has already been counted by the requests window and by rpd,
+    // and neither may keep that count.
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let (_now, clock) = sunday_clock();
+    let keys = HashMap::from([(
+        "key".to_owned(),
+        KeyPolicy {
+            limits: KeyWindowLimits {
+                rpd: Some(5),
+                ..KeyWindowLimits::default()
+            },
+            windows: vec![
+                window(LimitWindow::Day, WindowMetric::Requests, 2),
+                window(
+                    LimitWindow::Cycle { seconds: 5 * 3_600 },
+                    WindowMetric::Tokens,
+                    100,
+                ),
+            ],
+            ..KeyPolicy::default()
+        },
+    )]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let oversized = || claim_with_tokens("key", 500, Some(500));
+
+    for _ in 0..3 {
+        let (message, _) = refusal_of(admission.reserve(&oversized()).await);
+        assert!(
+            message.contains("tokens limit 100"),
+            "the third refusal would name the requests window had the first two counted: {message}"
+        );
+    }
+    let day = OffsetDateTime::from_unix_timestamp(at("2026-11-22T12:00:00Z"))
+        .expect("clock")
+        .date();
+    let requests = server.get(&format!(
+        "test:ad:win:key:day::{}:rq",
+        at("2026-11-22T00:00:00Z")
+    ));
+    assert!(
+        requests.as_deref().is_none_or(|count| count == "0"),
+        "no refused request may stay counted, got {requests:?}"
+    );
+    assert_eq!(
+        server
+            .get(&format!(
+                "test:ad:rq:d:key:{:04}{:02}{:02}",
+                day.year(),
+                u8::from(day.month()),
+                day.day()
+            ))
+            .as_deref(),
+        Some("0"),
+        "the rpd count is undone as well"
+    );
+
+    // A cost window refusing last undoes a requests window before it: one
+    // request (1 USD estimated) against 0.5 USD a week.
+    let keys = with_windows(vec![
+        window(LimitWindow::Day, WindowMetric::Requests, 5),
+        window(LimitWindow::Week, WindowMetric::Cost, 500_000),
+    ]);
+    let admission = replica_admission(
+        keys,
+        pricing(),
+        HashMap::new(),
+        RedisStore::connect(&server.url(), "test")
+            .await
+            .expect("connect"),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let (message, wait) = refusal_of(admission.reserve(&oversized()).await);
+    assert!(
+        message.contains("cost limit 0.5 USD per week"),
+        "got {message}"
+    );
+    assert_eq!(wait, Some(Duration::from_secs(12 * 3_600)));
+    assert!(
+        server
+            .get(&format!(
+                "test:ad:win:key:day::{}:rq",
+                at("2026-11-22T00:00:00Z")
+            ))
+            .as_deref()
+            .is_none_or(|count| count == "0"),
+        "the requests window gave its count back"
+    );
+}
+
+#[tokio::test]
+async fn a_lease_written_before_windows_existed_still_settles() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    // A lease as a binary from before windows wrote it: no `windows` key.
+    let now = OffsetDateTime::now_utc();
+    let minute = now.unix_timestamp().div_euclid(60);
+    let day = format!(
+        "{:04}{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    );
+    let lease = serde_json::json!({
+        "caller": "key",
+        "member": "p",
+        "model": "m",
+        "minute": minute,
+        "day": day,
+        "reserved_tokens": 400,
+        "reserved_usd": 1_500_000,
+        "holds_member_slot": false,
+        "holds_model_slot": false
+    });
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: () = raw
+        .set_ex(
+            "test:lease:old-lease",
+            serde_json::to_string(&lease).expect("json"),
+            3600,
+        )
+        .await
+        .expect("write the old lease");
+    let _: () = raw
+        .set_ex(format!("test:ad:tok:key:{minute}"), "1000", 120)
+        .await
+        .expect("seed the minute's tokens");
+    let _: () = raw
+        .set_ex(format!("test:ad:resv:key:{day}"), "2000000", 172_800)
+        .await
+        .expect("seed the day's reservation");
+
+    RedisAdmissionBackend::new(store)
+        .settle_async(
+            &LeaseId::new("old-lease"),
+            &Settlement {
+                now,
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("a lease from an older binary settles");
+
+    assert_eq!(
+        server.get(&format!("test:ad:tok:key:{minute}")).as_deref(),
+        Some("600"),
+        "its token reservation is released"
+    );
+    assert_eq!(
+        server.get(&format!("test:ad:resv:key:{day}")).as_deref(),
+        Some("500000"),
+        "its budget reservation is released"
+    );
+    assert_eq!(
+        server.get("test:lease:old-lease"),
+        None,
+        "a settled lease is gone"
+    );
+}
+
+#[tokio::test]
+async fn a_cost_window_charges_the_shared_counter_in_micro_usd() {
+    // What was billed lands on the window's spent counter in the bucket
+    // current at settlement, and the hold leaves the bucket it was made in.
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let (now, clock) = sunday_clock();
+    let keys = with_windows(vec![window(
+        LimitWindow::Week,
+        WindowMetric::Cost,
+        2_500_000,
+    )]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let held = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("1 USD estimated of 2.5");
+    let last_week = at("2026-11-16T00:00:00Z");
+    assert_eq!(
+        server
+            .get(&format!("test:ad:win:key:week::{last_week}:resv"))
+            .as_deref(),
+        Some("1000000"),
+        "the hold sits on last week's bucket"
+    );
+
+    // Settled the next morning, in the new week.
+    now.store(at("2026-11-23T09:00:00Z"), Ordering::SeqCst);
+    let usage = llm_proxy_protocol::core::Usage {
+        input_tokens: 50,
+        output_tokens: 50,
+        ..llm_proxy_protocol::core::Usage::default()
+    };
+    let cost = llm_proxy_protocol::core::Cost {
+        input: "0".parse().expect("decimal"),
+        output: "0".parse().expect("decimal"),
+        cache_creation: "0".parse().expect("decimal"),
+        cache_read: "0".parse().expect("decimal"),
+        reasoning: "0".parse().expect("decimal"),
+        total: "0.1".parse().expect("decimal"),
+    };
+    admission.settle(
+        &held,
+        &AdmissionOutcome {
+            succeeded: true,
+            usage: Some(&usage),
+            cost: Some(&cost),
+        },
+    );
+    let this_week = at("2026-11-23T00:00:00Z");
+    let charge_lands = async {
+        loop {
+            if server
+                .get(&format!("test:ad:win:key:week::{this_week}:spent"))
+                .as_deref()
+                == Some("100000")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), charge_lands)
+        .await
+        .expect("0.1 USD lands as 100000 micro-USD on the week's counter");
+    assert_eq!(
+        server
+            .get(&format!("test:ad:win:key:week::{last_week}:resv"))
+            .as_deref(),
+        Some("0"),
+        "the hold is released where it was taken"
+    );
+    assert_eq!(
+        server.get(&format!("test:ad:win:key:week::{last_week}:spent")),
+        None,
+        "nothing is charged to a bucket that has ended"
+    );
 }

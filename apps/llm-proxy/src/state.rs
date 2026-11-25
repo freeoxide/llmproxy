@@ -171,8 +171,8 @@ pub async fn load_toml_state_from_config(
     #[cfg(feature = "admin-ui")]
     let state = match managed {
         Some(source) => {
-            let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new())
-                as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>;
+            let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
+            rebuild_budget_windows(backend.as_ref(), &app_config).await;
             // The same merged `[auth]` the state itself validated above;
             // re-parsed so the pair owns its authenticator half from the
             // start (the parse is PHC-string work, no hashing).
@@ -183,7 +183,8 @@ pub async fn load_toml_state_from_config(
                 std::sync::Arc::new(llm_proxy_engine::PolicyAdmission::over_config_backend(
                     &app_config.auth,
                     &registry,
-                    std::sync::Arc::clone(&backend),
+                    std::sync::Arc::clone(&backend)
+                        as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>,
                 )),
             ));
             // The startup merge added the store's ids to the running
@@ -201,7 +202,11 @@ pub async fn load_toml_state_from_config(
             .await?;
             let installer: AdmissionInstaller = match replica_installer {
                 Some(replica) => replica,
-                None => single_node_admission_installer(state.clone(), backend),
+                None => single_node_admission_installer(
+                    state.clone(),
+                    std::sync::Arc::clone(&backend)
+                        as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>,
+                ),
             };
             spawn_managed_key_refresh(
                 source.store,
@@ -212,18 +217,115 @@ pub async fn load_toml_state_from_config(
             );
             state
         }
-        None => {
-            crate::replica::apply_replica(&app_config, &registry, base, None)
-                .await?
-                .0
-        }
+        None => single_node_state(base, &app_config, &registry).await?,
     };
     #[cfg(not(feature = "admin-ui"))]
-    let state = crate::replica::apply_replica(&app_config, &registry, base, None)
-        .await?
-        .0;
+    let state = single_node_state(base, &app_config, &registry).await?;
 
     Ok(state)
+}
+
+/// The state of a daemon without a managed key store: the single-node
+/// admission step over any rebuilt budget windows, then `[replica]`, which
+/// replaces that step wholesale when it is configured.
+async fn single_node_state(
+    base: AppState,
+    config: &AppConfig,
+    registry: &ProviderRegistry,
+) -> Result<AppState> {
+    let base = match rebuilt_admission(config, registry).await {
+        Some(admission) => base.with_admission(admission),
+        None => base,
+    };
+    Ok(crate::replica::apply_replica(config, registry, base, None)
+        .await?
+        .0)
+}
+
+/// Whether any configured key carries a budget window.
+fn carries_windows(auth: &llm_proxy_core::AuthConfig) -> bool {
+    auth.clients.values().any(|spec| {
+        matches!(
+            spec,
+            llm_proxy_core::ClientKeySpec::Policy { windows, .. } if !windows.is_empty()
+        )
+    })
+}
+
+/// Starts the in-process backend's budget windows at what the usage ledger
+/// recorded for them, so a week or month window outlives a restart. Only
+/// the in-process backend needs it (a replica store keeps its own counters)
+/// and only `[storage]` has a ledger to read; without one the windows start
+/// empty. So does a window whose ledger cannot be read: that is logged, and
+/// is not a reason to refuse to start.
+async fn rebuild_budget_windows(
+    backend: &llm_proxy_engine::MemoryAdmissionBackend,
+    config: &AppConfig,
+) {
+    let Some(storage) = config.storage.as_ref() else {
+        return;
+    };
+    if !carries_windows(&config.auth) {
+        return;
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let rebuilt = async {
+        let since_ms = match llm_proxy_engine::earliest_window_start(&config.auth, now) {
+            Ok(Some(since)) => since.checked_mul(1000),
+            Ok(None) => Some(0),
+            Err(error) => return Err(error.to_string()),
+        }
+        .ok_or_else(|| "a budget window starts before the ledger can be read".to_owned())?;
+        let rows = llm_proxy_storage::UsageReader::new(&storage.path)
+            .spend_since(since_ms)
+            .await
+            .map_err(|error| error.to_string())?;
+        let usage: Vec<llm_proxy_engine::CallerUsage<'_>> = rows
+            .iter()
+            .map(|row| llm_proxy_engine::CallerUsage {
+                caller: &row.caller,
+                model: row.model.as_deref(),
+                requests: row.requests,
+                tokens: row.tokens,
+                cost: row.cost,
+            })
+            .collect();
+        llm_proxy_engine::seed_windows(backend, &config.auth, &usage, now)
+            .map_err(|error| error.to_string())
+    }
+    .await;
+    match rebuilt {
+        Ok(0) => {}
+        Ok(windows) => {
+            tracing::info!(windows, "budget windows rebuilt from the usage ledger")
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "budget windows could not be rebuilt from the usage ledger; they start empty"
+        ),
+    }
+}
+
+/// The single-node admission step over a backend whose budget windows were
+/// rebuilt from the usage ledger. `None` when there is nothing to rebuild,
+/// which leaves the engine to build its own admission step.
+async fn rebuilt_admission(
+    config: &AppConfig,
+    registry: &ProviderRegistry,
+) -> Option<std::sync::Arc<dyn llm_proxy_engine::Admission>> {
+    if config.storage.is_none() || !carries_windows(&config.auth) {
+        return None;
+    }
+    let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
+    rebuild_budget_windows(backend.as_ref(), config).await;
+    Some(std::sync::Arc::new(
+        llm_proxy_engine::PolicyAdmission::over_config_backend(
+            &config.auth,
+            registry,
+            std::sync::Arc::clone(&backend)
+                as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>,
+        ),
+    ))
 }
 
 /// The startup merge (plan 09 step 2): the store's live keys join the
@@ -1206,6 +1308,243 @@ enabled = true
         )
         .await
         .expect("a bare /v1 target naming a configured provider builds the state");
+    }
+
+    fn windowed_config(
+        dir: &std::path::Path,
+        ledger: Option<&std::path::Path>,
+    ) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir.join("providers")).expect("providers dir");
+        std::fs::write(
+            dir.join("providers/seeded.toml"),
+            r#"[provider]
+name = "seeded"
+api_key = "k"
+auth_style = "bearer"
+
+[provider.adapters.messages]
+protocol = "anthropic_messages"
+# Nothing listens on the discard port: a request that gets past admission
+# fails there without leaving the machine.
+endpoint = "http://127.0.0.1:9/v1/messages"
+
+[provider.routes]
+messages = "messages"
+"#,
+        )
+        .expect("provider file");
+        let storage = ledger.map_or(String::new(), |db| {
+            format!("[storage]\npath = \"{}\"\n", db.display())
+        });
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "windows"
+
+[auth]
+mode = "client-keys"
+
+[auth.clients.laptop]
+verifier = "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$bi0KNLfLnc1qQxSai7uQDVMEMeSRpD/+rFoYCc/kku8"
+
+[[auth.clients.laptop.windows]]
+period = "week"
+metric = "requests"
+max = 2
+
+{storage}"#
+            ),
+        )
+        .expect("config file");
+        path
+    }
+
+    fn laptop_request() -> llm_proxy_engine::EngineRequest {
+        use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+        use llm_proxy_engine::{ClientDialect, EngineRequest, InboundRequest};
+        use llm_proxy_protocol::core::{
+            CoreContent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
+        };
+        EngineRequest::new(
+            "seeded",
+            llm_proxy_core::ProviderRouteKind::Messages,
+            ClientDialect::Anthropic,
+            CoreRequest {
+                model: ModelRef {
+                    requested: "m".to_owned(),
+                    upstream: None,
+                },
+                messages: vec![CoreMessage {
+                    role: CoreRole::User,
+                    content: vec![CoreContent::Text {
+                        text: "hi".to_owned(),
+                        cache: None,
+                    }],
+                }],
+                system: Vec::new(),
+                tools: Vec::new(),
+                tool_choice: None,
+                sampling: SamplingOptions::default(),
+                stream: false,
+                metadata: Default::default(),
+                provider_hints: Default::default(),
+            },
+            InboundRequest {
+                auth: None,
+                headers: std::collections::HashMap::new(),
+                wire: ClientWireRequest::new(
+                    ClientWireFormat::AnthropicMessages,
+                    serde_json::json!({}),
+                ),
+            },
+        )
+        .with_request_id("req-windows")
+        .with_body_hash("hash")
+        .with_caller("laptop".to_owned())
+    }
+
+    /// A ledger holding two of `laptop`'s requests this week, written by an
+    /// earlier run of the daemon: its directory and the database file.
+    async fn week_ledger() -> (tempfile::TempDir, std::path::PathBuf) {
+        use llm_proxy_protocol::core::ModelRef;
+        use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived, ResponseFailed};
+        let ledger_dir = tempfile::tempdir().expect("tempdir");
+        let ledger = ledger_dir.path().join("usage.db");
+        let bus = llm_proxy_storage::SqliteEventBus::open(
+            &ledger,
+            llm_proxy_storage::RetentionPolicy {
+                max_age: None,
+                max_rows: None,
+                prune_every: std::time::Duration::from_secs(3600),
+            },
+        )
+        .expect("ledger");
+        for request_id in ["seed-1", "seed-2"] {
+            let now = time::OffsetDateTime::now_utc();
+            let model = ModelRef {
+                requested: "m".to_owned(),
+                upstream: None,
+            };
+            bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
+                request_id: request_id.to_owned(),
+                timestamp: now,
+                caller: "laptop".to_owned(),
+                provider: "seeded".to_owned(),
+                route_kind: "messages".to_owned(),
+                client_protocol: "anthropic".to_owned(),
+                model: model.clone(),
+                streaming: false,
+                body_hash: "h".to_owned(),
+                session_id: None,
+            }));
+            bus.emit(&ProxyEvent::ResponseFailed(ResponseFailed {
+                request_id: request_id.to_owned(),
+                timestamp: now,
+                provider: Some("seeded".to_owned()),
+                model: Some(model),
+                error_kind: "Upstream".to_owned(),
+                message: "x".to_owned(),
+                http_status: 502,
+                latency_ms: 1,
+            }));
+        }
+        // The writer flushes on its own task, so the close waits off the
+        // test's thread.
+        tokio::task::spawn_blocking(move || bus.close())
+            .await
+            .expect("close task");
+        (ledger_dir, ledger)
+    }
+
+    async fn state_over(config: &std::path::Path) -> llm_proxy_server::AppState {
+        load_toml_state(
+            config,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect("state builds")
+    }
+
+    /// A week window outlives a restart when `[storage]` is set: the
+    /// ledger's rows for this week are what the window starts with. Without
+    /// a ledger there is nothing to rebuild from, and the window starts
+    /// empty.
+    #[tokio::test]
+    async fn a_budget_window_is_rebuilt_from_the_ledger_at_startup() {
+        use llm_proxy_engine::EngineError;
+        let (ledger_dir, ledger) = week_ledger().await;
+        let with_ledger = tempfile::tempdir().expect("tempdir");
+        let path = windowed_config(with_ledger.path(), Some(&ledger));
+        let error = state_over(&path)
+            .await
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("the ledger's two requests fill the week window");
+        assert!(
+            matches!(
+                &error,
+                EngineError::RateLimited { message, .. }
+                    if message.contains("requests limit 2 per week")
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(error.status_code(), 429);
+        drop(ledger_dir);
+
+        let without_ledger = tempfile::tempdir().expect("tempdir");
+        let path = windowed_config(without_ledger.path(), None);
+        let error = state_over(&path)
+            .await
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("nothing listens on the discard port");
+        assert!(
+            !matches!(error, EngineError::RateLimited { .. }),
+            "without a ledger the window starts empty: {error:?}"
+        );
+    }
+
+    /// The same on a daemon with a managed key store, whose admission step
+    /// lives in the swap pair: a file key's window is rebuilt there too.
+    #[cfg(feature = "admin-ui")]
+    #[tokio::test]
+    async fn a_managed_key_daemon_rebuilds_file_keys_windows_too() {
+        use llm_proxy_engine::EngineError;
+        let (_ledger_dir, ledger) = week_ledger().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = windowed_config(dir.path(), Some(&ledger));
+        let mut config = std::fs::read_to_string(&path).expect("config");
+        config.push_str(&format!(
+            "\n[auth.admin]\ntoken = \"admin-tok\"\nkey_store = \"{}\"\n",
+            dir.path().join("managed-keys.db").display()
+        ));
+        std::fs::write(&path, config).expect("config");
+        let error = state_over(&path)
+            .await
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("the ledger's two requests fill the week window");
+        assert!(
+            matches!(
+                &error,
+                EngineError::RateLimited { message, .. }
+                    if message.contains("requests limit 2 per week")
+            ),
+            "got {error:?}"
+        );
     }
 
     /// A configured `[auth.admin] key_store` in a build without the

@@ -3801,6 +3801,7 @@ mod tests {
                     rpd,
                 }),
                 budget: None,
+                windows: Vec::new(),
             }
         };
         let mut clients = HashMap::new();
