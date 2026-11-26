@@ -229,7 +229,10 @@ pub struct CallerModelUsage {
 /// (`EngineError::kind_name` spells them). Such a request never counted
 /// against a window, so a window rebuilt from the ledger leaves it out. A
 /// request that passed admission and failed afterwards carries another
-/// kind, and counts.
+/// kind, and counts. `InvalidRequest` is among those on purpose: a preflight
+/// or idempotency refusal writes it too, but the ledger cannot tell that
+/// from a request a guard refused after admission, and counting both
+/// refuses too early where leaving both out would let a key past its window.
 const REFUSED_BEFORE_ADMISSION: [&str; 9] = [
     "InvalidProviderName",
     "UnknownProvider",

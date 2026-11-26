@@ -796,6 +796,7 @@ pub enum ClientKeySpec {
 
 /// The table half of [`ClientKeySpec`], as it reads from a config file.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PolicyTable {
     verifier: SecretString,
     #[serde(default)]
@@ -893,10 +894,6 @@ pub struct KeyWindowLimits {
 }
 
 /// The period a [`BudgetWindow`] counts in.
-///
-/// A period that never resets (`total`) is not built: its counters live in
-/// memory and are rebuilt from the usage ledger, which keeps rows only as
-/// long as `[storage]` retention allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowPeriod {
@@ -4064,13 +4061,32 @@ usd_per_day = "1"
     #[test]
     fn a_bad_field_inside_a_key_table_is_named_in_the_error() {
         // An untagged enum answered every one of these with "did not match
-        // any variant of untagged enum ClientKeySpec".
+        // any variant of untagged enum ClientKeySpec", and a block or field
+        // this struct does not model used to load as if it were not there,
+        // leaving the key with less policy than the file gives it.
         for (table, expected) in [
             ("", "missing field `verifier`"),
             ("verifier = \"x\"\nlimits = 60\n", "invalid type: integer"),
             (
                 "verifier = \"x\"\n[auth.clients.laptop.budget]\nusd_per_day = \"ten\"\n",
                 "expected a Decimal type",
+            ),
+            (
+                "verifier = \"x\"\nverifier2 = \"y\"\n",
+                "unknown field `verifier2`",
+            ),
+            (
+                "verifier = \"x\"\n[auth.clients.laptop.budgget]\nusd_per_day = \"5\"\n",
+                "unknown field `budgget`",
+            ),
+            (
+                "verifier = \"x\"\n[auth.clients.laptop.limit]\nrpm = 60\n",
+                "unknown field `limit`",
+            ),
+            (
+                "verifier = \"x\"\n[[auth.clients.laptop.window]]\nperiod = \"week\"\n\
+                 metric = \"cost\"\nmax = \"10\"\n",
+                "unknown field `window`",
             ),
         ] {
             let error = load_auth_with_table(table)

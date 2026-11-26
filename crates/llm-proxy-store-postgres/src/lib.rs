@@ -21,13 +21,14 @@
 //! against capacity that fits only one. Money moves as integer micro-USD
 //! columns, never a float, matching the engine's money rule.
 //!
-//! # Verification status
+//! # Integration tests
 //!
 //! The integration tests in `tests/` need a live Postgres and are
 //! `#[ignore]`d: set `LLM_PROXY_TEST_POSTGRES` to a connection string
-//! (for example `postgres://localhost/llm_proxy_test`) to run them. This
-//! environment has no Postgres server, so they were compiled but not
-//! executed here.
+//! (for example `postgres://localhost/llm_proxy_test`) to run them. Run
+//! them one at a time (`-- --ignored --test-threads=1`): they share the
+//! database, and a purge in one test deletes rows another test dated in
+//! the past.
 
 #![deny(missing_docs)]
 
@@ -862,6 +863,9 @@ impl PostgresAdmissionBackend {
 /// What an expired lease held, released exactly as a settlement would
 /// have: its minute tokens, its day's reserved budget, its in-flight
 /// slots and its budget-window holds. Its window holds are deleted with it.
+/// Rows are locked in the order `admit` and `settle` take them, window
+/// rows before in-flight slots; the other order deadlocks against a
+/// settlement of the same caller running on the same member.
 async fn release_expired_leases(
     tx: &tokio_postgres::Transaction<'_>,
     ids: &[uuid::Uuid],
@@ -885,23 +889,6 @@ async fn release_expired_leases(
     )
     .await?;
     tx.execute(
-        "UPDATE admission_inflight_members m \
-         SET count = GREATEST(m.count - 1, 0) \
-         FROM admission_leases l \
-         WHERE l.id = ANY($1) AND l.holds_member_slot AND m.member = l.member",
-        &[&ids],
-    )
-    .await?;
-    tx.execute(
-        "UPDATE admission_inflight_models g \
-         SET count = GREATEST(g.count - 1, 0) \
-         FROM admission_leases l \
-         WHERE l.id = ANY($1) AND l.holds_model_slot \
-         AND g.member = l.member AND g.model = l.model",
-        &[&ids],
-    )
-    .await?;
-    tx.execute(
         "UPDATE admission_windows w \
          SET tokens = GREATEST(w.tokens - h.reserved, 0) \
          FROM admission_lease_windows h \
@@ -920,6 +907,23 @@ async fn release_expired_leases(
          WHERE h.lease_id = ANY($1) AND h.metric = 'cost' \
          AND w.caller = l.caller AND w.window_name = h.window_name \
          AND w.scope = h.scope AND w.bucket_start = h.bucket_start",
+        &[&ids],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE admission_inflight_members m \
+         SET count = GREATEST(m.count - 1, 0) \
+         FROM admission_leases l \
+         WHERE l.id = ANY($1) AND l.holds_member_slot AND m.member = l.member",
+        &[&ids],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE admission_inflight_models g \
+         SET count = GREATEST(g.count - 1, 0) \
+         FROM admission_leases l \
+         WHERE l.id = ANY($1) AND l.holds_model_slot \
+         AND g.member = l.member AND g.model = l.model",
         &[&ids],
     )
     .await?;

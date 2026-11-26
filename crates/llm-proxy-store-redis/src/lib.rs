@@ -24,7 +24,8 @@
 //! both fit a budget that only fits one, because the check runs after the
 //! increments of both are visible. Leases that are never settled (a
 //! crashed replica) expire on a TTL, so the budget they held is released
-//! without operator action.
+//! without operator action; a budget window takes a dead lease's hold back
+//! at its next check.
 //!
 //! Money moves as integer micro-USD (`INCRBY`), never a float, matching
 //! the engine's money rule.
@@ -117,6 +118,9 @@ impl RedisStore {
 /// The persisted form of one reservation: everything settlement needs to
 /// release exactly what was reserved, stored under the lease id with a
 /// TTL so a crashed replica's reservation cannot hold a budget forever.
+/// A budget window's hold is also listed under the lease beside its
+/// counter, because the list outlives the record and is what tells a later
+/// check how much to give back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LeaseRecord {
     caller: String,
@@ -147,15 +151,13 @@ struct LeaseWindow {
     reserved: u64,
 }
 
-impl LeaseWindow {
-    /// The counter a hold takes from: tokens are held in their one
-    /// counter, cost in the reserved one.
-    const fn held_in(&self) -> &'static str {
-        match self.metric {
-            WindowMetric::Tokens => "tok",
-            WindowMetric::Cost => "resv",
-            WindowMetric::Requests => "",
-        }
+/// The counter a hold takes from: tokens are held in their one counter,
+/// cost in the reserved one, and a requests count is never held.
+const fn held_in(metric: WindowMetric) -> &'static str {
+    match metric {
+        WindowMetric::Tokens => "tok",
+        WindowMetric::Cost => "resv",
+        WindowMetric::Requests => "",
     }
 }
 
@@ -264,6 +266,19 @@ fn window_ttl(bucket: WindowBucket) -> i64 {
     i64::try_from(bucket.len_secs().saturating_add(DAY_TTL.as_secs())).unwrap_or(i64::MAX)
 }
 
+/// Seconds the list of holds in one window counter is kept: longer than
+/// the counter, since a charge can refresh the counter after the last hold
+/// was listed in it.
+fn holds_ttl(bucket: WindowBucket) -> i64 {
+    window_ttl(bucket).saturating_add(i64::try_from(LEASE_TTL.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Where the leases holding in `counter` are listed, each with what it
+/// reserved.
+fn holds_key(counter: &str) -> String {
+    format!("{counter}:held")
+}
+
 /// The Redis-backed [`AdmissionBackend`]: windows, budgets, concurrency
 /// caps and leases held in the shared store.
 #[derive(Debug, Clone)]
@@ -347,18 +362,21 @@ impl RedisAdmissionBackend {
             };
             let name = held.window.to_string();
             if held.reserved > 0 {
-                let key = self.window_key(
+                let counter = self.window_key(
                     &record.caller,
                     &name,
                     &held.scope,
                     held.bucket_start,
-                    held.held_in(),
+                    held_in(held.metric),
                 );
-                if conn.exists(&key).await? {
-                    let _: i64 = conn
-                        .decr(&key, i64::try_from(held.reserved).unwrap_or(i64::MAX))
-                        .await?;
-                }
+                self.release_hold(
+                    &mut conn,
+                    &holds_key(&counter),
+                    &counter,
+                    lease.as_str(),
+                    held.reserved,
+                )
+                .await?;
             }
             let charge: Option<(&str, i64)> = match held.metric {
                 WindowMetric::Tokens => settlement
@@ -406,6 +424,100 @@ impl RedisAdmissionBackend {
             "{}:ad:win:{caller}:{window}:{scope}:{bucket_start}:{counter}",
             self.store.prefix
         )
+    }
+
+    /// Lists `lease` as holding `reserved` in `counter`, for `ttl` seconds:
+    /// what a later check reads to give the hold back once the lease is
+    /// gone.
+    async fn list_hold(
+        &self,
+        conn: &mut ConnectionManager,
+        counter: &str,
+        lease: &str,
+        reserved: u64,
+        ttl: i64,
+    ) -> Result<(), EngineError> {
+        if reserved == 0 {
+            return Ok(());
+        }
+        let listed = holds_key(counter);
+        let _: () = conn
+            .hset(&listed, lease, reserved)
+            .await
+            .map_err(|error| store_error(&error))?;
+        self.expire(conn, &listed, ttl).await
+    }
+
+    /// Gives a hold of `reserved` back to `counter`, once: the lease's
+    /// entry is removed first, and only the call whose `HDEL` removed it
+    /// decrements. A settlement and a check that found the lease's record
+    /// gone may race over one hold, and neither may release it twice.
+    async fn release_hold(
+        &self,
+        conn: &mut ConnectionManager,
+        listed: &str,
+        counter: &str,
+        lease: &str,
+        reserved: u64,
+    ) -> Result<(), RedisStoreError> {
+        let removed: i64 = conn.hdel(listed, lease).await?;
+        if removed != 1 || reserved == 0 {
+            return Ok(());
+        }
+        if conn.exists(counter).await? {
+            let _: i64 = conn.decr(counter, reserved_i64(reserved)).await?;
+        }
+        Ok(())
+    }
+
+    /// Releases what dead leases still hold in one counter of a budget
+    /// window's bucket: a lease whose record is gone was settled elsewhere
+    /// or expired an hour after it was made. A lease whose record exists is
+    /// in flight and keeps its hold.
+    async fn release_dead_holds(
+        &self,
+        conn: &mut ConnectionManager,
+        caller: &str,
+        window: &WindowDemand,
+        bucket: WindowBucket,
+    ) -> Result<(), EngineError> {
+        let name = window.window.to_string();
+        let counter = held_in(window.metric);
+        let listed =
+            holds_key(&self.window_key(caller, &name, &window.scope, bucket.start, counter));
+        let holds: HashMap<String, u64> = conn
+            .hgetall(&listed)
+            .await
+            .map_err(|error| store_error(&error))?;
+        if holds.is_empty() {
+            return Ok(());
+        }
+        let records: Vec<String> = holds
+            .keys()
+            .map(|lease| self.lease_key(&LeaseId::new(lease.as_str())))
+            .collect();
+        // One round trip while every lease is alive: the usual case.
+        let alive: i64 = conn
+            .exists(&records)
+            .await
+            .map_err(|error| store_error(&error))?;
+        if usize::try_from(alive).unwrap_or(0) == holds.len() {
+            return Ok(());
+        }
+        let counter_key = self.window_key(caller, &name, &window.scope, bucket.start, counter);
+        for (lease, reserved) in holds {
+            let record = self.lease_key(&LeaseId::new(lease.as_str()));
+            let alive: bool = conn
+                .exists(&record)
+                .await
+                .map_err(|error| store_error(&error))?;
+            if !alive {
+                self.release_hold(conn, &listed, &counter_key, &lease, reserved)
+                    .await
+                    .map_err(|error| EngineError::Internal(error.to_string()))?;
+            }
+        }
+        Ok(())
     }
 
     async fn expire(
@@ -462,20 +574,19 @@ impl RedisAdmissionBackend {
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
+        lease: &str,
     ) -> Result<(), EngineError> {
         if !demand.tracks_caller() {
             return Ok(());
         }
-        let minute = unix_minute(demand.now);
-        let day = day_stamp(demand.now);
         // What the checks so far committed. A refusing check undoes its own
         // increment, then rolls exactly this back.
         let mut committed = CommittedWindows::default();
-        self.admit_rate_windows(conn, demand, minute, &day, &mut committed)
+        self.admit_rate_windows(conn, demand, &mut committed, lease)
             .await?;
-        self.admit_budget(conn, demand, &day, &mut committed)
+        self.admit_budget(conn, demand, &mut committed, lease)
             .await?;
-        self.admit_budget_windows(conn, demand, &mut committed)
+        self.admit_budget_windows(conn, demand, &mut committed, lease)
             .await
     }
 
@@ -484,10 +595,11 @@ impl RedisAdmissionBackend {
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
-        minute: i64,
-        day: &str,
         committed: &mut CommittedWindows,
+        lease: &str,
     ) -> Result<(), EngineError> {
+        let minute = unix_minute(demand.now);
+        let day = day_stamp(demand.now);
         // rpm: one request count per calendar minute.
         if let Some(rpm) = demand.rpm {
             let key = format!("{}:ad:rq:m:{}:{minute}", self.store.prefix, demand.caller);
@@ -505,7 +617,7 @@ impl RedisAdmissionBackend {
                     format!("rpm limit {rpm} reached for this key"),
                     until_next_minute(demand.now),
                 );
-                return Err(self.refused(conn, demand, committed, error).await);
+                return Err(self.refused(conn, demand, committed, lease, error).await);
             }
             committed.rpm = true;
         }
@@ -526,7 +638,7 @@ impl RedisAdmissionBackend {
                     format!("rpd limit {rpd} reached for this key"),
                     until_next_day(demand.now),
                 );
-                return Err(self.refused(conn, demand, committed, error).await);
+                return Err(self.refused(conn, demand, committed, lease, error).await);
             }
             committed.rpd = true;
         }
@@ -548,7 +660,7 @@ impl RedisAdmissionBackend {
                     format!("tpm limit {tpm} would be exceeded for this key"),
                     until_next_minute(demand.now),
                 );
-                return Err(self.refused(conn, demand, committed, error).await);
+                return Err(self.refused(conn, demand, committed, lease, error).await);
             }
             committed.tpm = true;
         }
@@ -562,18 +674,19 @@ impl RedisAdmissionBackend {
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
-        day: &str,
         committed: &mut CommittedWindows,
+        lease: &str,
     ) -> Result<(), EngineError> {
+        let day = day_stamp(demand.now);
         if let (Some(budget), Some(estimate)) = (demand.budget_usd_per_day, demand.estimate_usd) {
-            let resv = self.reserved_key(demand.caller, day);
+            let resv = self.reserved_key(demand.caller, &day);
             let reserved: i64 = conn
                 .incr(&resv, estimate)
                 .await
                 .map_err(|error| store_error(&error))?;
             self.expire(conn, &resv, DAY_TTL.as_secs() as i64).await?;
             let spent: Option<i64> = conn
-                .get(self.spent_key(demand.caller, day))
+                .get(self.spent_key(demand.caller, &day))
                 .await
                 .map_err(|error| store_error(&error))?;
             let spent = spent.unwrap_or(0);
@@ -593,7 +706,7 @@ impl RedisAdmissionBackend {
                     ),
                     retry_after: Some(until_next_day(demand.now)),
                 };
-                return Err(self.refused(conn, demand, committed, error).await);
+                return Err(self.refused(conn, demand, committed, lease, error).await);
             }
             committed.reserved_usd = true;
         }
@@ -606,27 +719,59 @@ impl RedisAdmissionBackend {
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
         committed: &mut CommittedWindows,
+        lease: &str,
     ) -> Result<(), EngineError> {
         for (index, window) in demand.windows.iter().enumerate() {
             let check = match window.bucket_at(demand.now.unix_timestamp()) {
-                Ok(bucket) => {
-                    self.check_window(
-                        conn,
-                        demand.caller,
-                        window,
-                        bucket,
-                        demand.now.unix_timestamp(),
-                    )
-                    .await
-                }
+                Ok(bucket) => self.check_window(conn, demand, lease, window, bucket).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = check {
-                return Err(self.refused(conn, demand, committed, error).await);
+                return Err(self.refused(conn, demand, committed, lease, error).await);
             }
             committed.windows.push(index);
         }
         Ok(())
+    }
+
+    /// Takes a hold in the counter a budget window holds in: what dead
+    /// leases left there goes back first, then the request's own reservation
+    /// is taken and listed under its lease. The counter's key, and its
+    /// value after the increment.
+    async fn take_hold(
+        &self,
+        conn: &mut ConnectionManager,
+        caller: &str,
+        lease: &str,
+        window: &WindowDemand,
+        bucket: WindowBucket,
+    ) -> Result<(String, i64), EngineError> {
+        self.release_dead_holds(conn, caller, window, bucket)
+            .await?;
+        let key = self.window_key(
+            caller,
+            &window.window.to_string(),
+            &window.scope,
+            bucket.start,
+            held_in(window.metric),
+        );
+        let amount = reserved_i64(window.reserved);
+        let held: i64 = conn
+            .incr(&key, amount)
+            .await
+            .map_err(|error| store_error(&error))?;
+        if let Err(error) = self
+            .list_hold(conn, &key, lease, window.reserved, holds_ttl(bucket))
+            .await
+        {
+            // Unlisted, this hold would never be given back.
+            if let Err(undo) = conn.decr::<&str, i64, i64>(&key, amount).await {
+                tracing::warn!(%undo, "an admission hold was neither listed nor undone");
+            }
+            return Err(error);
+        }
+        self.expire(conn, &key, window_ttl(bucket)).await?;
+        Ok((key, held))
     }
 
     /// One budget window's check: reserve what the request takes and refuse,
@@ -634,11 +779,13 @@ impl RedisAdmissionBackend {
     async fn check_window(
         &self,
         conn: &mut ConnectionManager,
-        caller: &str,
+        demand: &ReservationDemand<'_>,
+        lease: &str,
         window: &WindowDemand,
         bucket: WindowBucket,
-        now: i64,
     ) -> Result<(), EngineError> {
+        let caller = demand.caller;
+        let now = demand.now.unix_timestamp();
         let counter = |counter: &str| {
             self.window_key(
                 caller,
@@ -668,37 +815,32 @@ impl RedisAdmissionBackend {
                 }
             }
             WindowMetric::Tokens => {
-                let key = counter("tok");
-                let held: i64 = conn
-                    .incr(&key, amount)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                self.expire(conn, &key, window_ttl(bucket)).await?;
+                let (key, held) = self.take_hold(conn, caller, lease, window, bucket).await?;
                 if held > max {
-                    let _: i64 = conn
-                        .decr(&key, amount)
+                    self.release_hold(conn, &holds_key(&key), &key, lease, window.reserved)
                         .await
-                        .map_err(|error| store_error(&error))?;
+                        .map_err(|error| EngineError::Internal(error.to_string()))?;
                     return Err(over(u64::try_from((held - amount).max(0)).unwrap_or(0)));
                 }
             }
             WindowMetric::Cost => {
-                let reserved_key = counter("resv");
-                let reserved: i64 = conn
-                    .incr(&reserved_key, amount)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                self.expire(conn, &reserved_key, window_ttl(bucket)).await?;
+                let (reserved_key, reserved) =
+                    self.take_hold(conn, caller, lease, window, bucket).await?;
                 let spent: Option<i64> = conn
                     .get(counter("spent"))
                     .await
                     .map_err(|error| store_error(&error))?;
                 let spent = spent.unwrap_or(0);
                 if spent.saturating_add(reserved) > max {
-                    let _: i64 = conn
-                        .decr(&reserved_key, amount)
-                        .await
-                        .map_err(|error| store_error(&error))?;
+                    self.release_hold(
+                        conn,
+                        &holds_key(&reserved_key),
+                        &reserved_key,
+                        lease,
+                        window.reserved,
+                    )
+                    .await
+                    .map_err(|error| EngineError::Internal(error.to_string()))?;
                     return Err(window.exhausted(
                         bucket,
                         now,
@@ -717,9 +859,10 @@ impl RedisAdmissionBackend {
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
         committed: &CommittedWindows,
+        lease: &str,
         error: EngineError,
     ) -> EngineError {
-        self.rollback_windows(conn, demand, committed).await;
+        self.rollback_windows(conn, demand, committed, lease).await;
         error
     }
 
@@ -729,6 +872,7 @@ impl RedisAdmissionBackend {
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
+        lease: &str,
     ) -> Result<(), EngineError> {
         // Concurrency caps on the member and its model. A refusal rolls
         // the window increments back — the request never happened.
@@ -747,7 +891,7 @@ impl RedisAdmissionBackend {
                     .decr(&key, 1)
                     .await
                     .map_err(|error| store_error(&error))?;
-                self.rollback_windows(conn, demand, &CommittedWindows::all(demand))
+                self.rollback_windows(conn, demand, &CommittedWindows::all(demand), lease)
                     .await;
                 let cap = demand.member_cap.unwrap_or(0);
                 return Err(EngineError::Overloaded {
@@ -781,7 +925,7 @@ impl RedisAdmissionBackend {
                         .await
                         .map_err(|error| store_error(&error))?;
                 }
-                self.rollback_windows(conn, demand, &CommittedWindows::all(demand))
+                self.rollback_windows(conn, demand, &CommittedWindows::all(demand), lease)
                     .await;
                 return Err(EngineError::Overloaded {
                     message: format!(
@@ -803,6 +947,7 @@ impl RedisAdmissionBackend {
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
         parts: &CommittedWindows,
+        lease: &str,
     ) {
         let caller = demand.caller;
         let minute = unix_minute(demand.now);
@@ -837,20 +982,29 @@ impl RedisAdmissionBackend {
             let Some(bucket) = window.bucket_at(demand.now.unix_timestamp()).ok() else {
                 continue;
             };
-            let (counter, amount) = match window.metric {
-                WindowMetric::Requests => ("rq", 1),
-                WindowMetric::Tokens => ("tok", window.reserved),
-                WindowMetric::Cost => ("resv", window.reserved),
+            let counter = if window.metric == WindowMetric::Requests {
+                "rq"
+            } else {
+                held_in(window.metric)
             };
-            if amount > 0 {
-                let key = self.window_key(
-                    caller,
-                    &window.window.to_string(),
-                    &window.scope,
-                    bucket.start,
-                    counter,
-                );
-                undo(conn.decr(&key, reserved_i64(amount)).await);
+            let key = self.window_key(
+                caller,
+                &window.window.to_string(),
+                &window.scope,
+                bucket.start,
+                counter,
+            );
+            match window.metric {
+                WindowMetric::Requests => undo(conn.decr(&key, 1).await),
+                WindowMetric::Tokens | WindowMetric::Cost if window.reserved > 0 => {
+                    if let Err(error) = self
+                        .release_hold(conn, &holds_key(&key), &key, lease, window.reserved)
+                        .await
+                    {
+                        tracing::warn!(%error, "admission rollback failed");
+                    }
+                }
+                WindowMetric::Tokens | WindowMetric::Cost => {}
             }
         }
     }
@@ -864,14 +1018,8 @@ impl AdmissionBackend for RedisAdmissionBackend {
         let minute = unix_minute(now);
         let day = day_stamp(now);
 
-        self.admit_windows(&mut conn, demand).await?;
-
-        self.admit_caps(&mut conn, demand).await?;
-
-        // Every check passed: persist the lease. The TTL is the crash
-        // bound — a replica that dies mid-request releases its budget
-        // within the hour without operator action.
         let id = Uuid::new_v4();
+        let lease = LeaseId::new(id.to_string());
         let record = LeaseRecord {
             caller: demand.caller.to_owned(),
             member: demand.member.to_owned(),
@@ -905,15 +1053,39 @@ impl AdmissionBackend for RedisAdmissionBackend {
                 })
                 .collect(),
         };
-        let record_key = self.lease_key(&LeaseId::new(id.to_string()));
+        let record_key = self.lease_key(&lease);
         let payload = serde_json::to_string(&record).map_err(|error| {
             EngineError::Internal(format!("serializing admission lease: {error}"))
         })?;
+        // The record goes in before any counter moves: a hold is listed
+        // under its lease as it is taken, and a listed hold with no record
+        // is a dead lease's, which the next check gives back. Written last,
+        // that check could release a hold mid-admission. The TTL is the
+        // crash bound: a replica that dies mid-request releases its budget
+        // within the hour.
         let _: () = conn
-            .set_ex(record_key, payload, LEASE_TTL.as_secs().max(1))
+            .set_ex(&record_key, payload, LEASE_TTL.as_secs().max(1))
             .await
             .map_err(|error| store_error(&error))?;
-        Ok(LeaseId::new(id.to_string()))
+        let checks = async {
+            self.admit_windows(&mut conn, demand, lease.as_str())
+                .await?;
+            self.admit_caps(&mut conn, demand, lease.as_str()).await
+        }
+        .await;
+        if let Err(error) = checks {
+            // Gone now, whatever a failed rollback left listed is released
+            // at the next check instead of after the TTL.
+            if let Err(failure) = conn.del::<&String, ()>(&record_key).await {
+                tracing::warn!(
+                    %failure,
+                    lease = lease.as_str(),
+                    "a refused admission's lease record could not be deleted; it expires within the hour"
+                );
+            }
+            return Err(error);
+        }
+        Ok(lease)
     }
 
     fn settle(&self, lease: &LeaseId, settlement: &Settlement) {

@@ -55,7 +55,7 @@
 //! enforce one budget between them. This type holds only the rules; every
 //! check-and-commit stays atomic inside the backend.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -569,12 +569,12 @@ impl Admission for PolicyAdmission {
 
 /// What one caller's requests for one model came to over a span: what a
 /// budget window is rebuilt from after a restart.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CallerUsage<'a> {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallerUsage {
     /// The caller the requests are attributed to.
-    pub caller: &'a str,
+    pub caller: String,
     /// The model the client asked for; `None` for a request that named none.
-    pub model: Option<&'a str>,
+    pub model: Option<String>,
     /// Requests that were admitted into the proxy.
     pub requests: u64,
     /// The tokens those requests reported.
@@ -583,20 +583,18 @@ pub struct CallerUsage<'a> {
     pub cost: Decimal,
 }
 
-/// When the earliest budget window configured under `auth` began, as unix
-/// seconds: the instant a usage ledger has to be read from to rebuild them
-/// all at `now`. `None` when no key carries a window.
+/// The instants a usage ledger is read from to rebuild every budget window
+/// configured under `auth` at `now`, as unix seconds: where the bucket
+/// holding `now` of each window began, each once. Empty when no key carries
+/// a window.
 ///
 /// # Errors
 ///
 /// [`EngineError::Internal`] when a window cannot be placed on the calendar
 /// at `now`.
-pub fn earliest_window_start(
-    auth: &AuthConfig,
-    now: OffsetDateTime,
-) -> Result<Option<i64>, EngineError> {
+pub fn window_starts(auth: &AuthConfig, now: OffsetDateTime) -> Result<BTreeSet<i64>, EngineError> {
     let now = now.unix_timestamp();
-    let mut earliest: Option<i64> = None;
+    let mut starts = BTreeSet::new();
     for spec in auth.clients.values() {
         let ClientKeySpec::Policy { windows, .. } = spec else {
             continue;
@@ -606,19 +604,21 @@ pub fn earliest_window_start(
             let bucket = period
                 .bucket_containing(now)
                 .ok_or_else(|| unplaced_window(period))?;
-            earliest = Some(earliest.map_or(bucket.start, |start| start.min(bucket.start)));
+            starts.insert(bucket.start);
         }
     }
-    Ok(earliest)
+    Ok(starts)
 }
 
 /// Starts every budget window configured under `auth` in `backend` at what
-/// `usage` records: each window's bucket holding `now` opens with the
-/// requests, tokens and cost of the rows that count for it, and nothing
-/// reserved. A single node keeps its counters in memory, so without this a
-/// restart would start every week and month window empty; a replica store
-/// keeps its own and needs none of it. Call once at startup, before the
-/// backend serves: a bucket is replaced, not added to.
+/// `usage_since` records: keyed by the instants [`window_starts`] names, each
+/// holding what the ledger has from that instant on. A window's bucket
+/// holding `now` opens with the requests, tokens and cost of the rows that
+/// count for it, and nothing reserved; rows from before the bucket began are
+/// another bucket's. A single node keeps its counters in memory, so without
+/// this a restart would start every week and month window empty; a replica
+/// store keeps its own and needs none of it. Call once at startup, before
+/// the backend serves: a bucket is replaced, not added to.
 ///
 /// Only what the usage records is rebuilt. A request still in flight when
 /// the previous process stopped leaves nothing behind, and its window
@@ -626,14 +626,22 @@ pub fn earliest_window_start(
 ///
 /// # Errors
 ///
-/// [`EngineError::Internal`] when a window cannot be placed on the calendar
-/// at `now`; the windows before it are already started.
+/// [`EngineError::Internal`] when `usage_since` has no entry for a window's
+/// start (no window is started), or when a window cannot be placed on the
+/// calendar at `now` (the windows before it are already started).
 pub fn seed_windows(
     backend: &MemoryAdmissionBackend,
     auth: &AuthConfig,
-    usage: &[CallerUsage<'_>],
+    usage_since: &BTreeMap<i64, Vec<CallerUsage>>,
     now: OffsetDateTime,
 ) -> Result<usize, EngineError> {
+    for start in window_starts(auth, now)? {
+        if !usage_since.contains_key(&start) {
+            return Err(EngineError::Internal(format!(
+                "the usage since {start} was not read, so no budget window can be started"
+            )));
+        }
+    }
     let now = now.unix_timestamp();
     let mut seeded = 0;
     for (id, spec) in &auth.clients {
@@ -648,10 +656,12 @@ pub fn seed_windows(
                 .ok_or_else(|| unplaced_window(rule.window))?;
             let mut used = WindowUsage::default();
             let mut cost = Decimal::ZERO;
-            for row in usage
-                .iter()
+            for row in usage_since
+                .get(&bucket.start)
+                .into_iter()
+                .flatten()
                 .filter(|row| row.caller == id.as_str())
-                .filter(|row| rule.counts(row.model.unwrap_or_default()))
+                .filter(|row| rule.counts(row.model.as_deref().unwrap_or_default()))
             {
                 used.requests = used.requests.saturating_add(row.requests);
                 used.tokens = used.tokens.saturating_add(row.tokens);
@@ -1920,21 +1930,23 @@ mod tests {
         }
     }
 
+    /// A policy key carrying `windows` and nothing else.
+    fn policy_key(windows: Vec<BudgetWindow>) -> ClientKeySpec {
+        ClientKeySpec::Policy {
+            verifier: secrecy::SecretString::from("phc"),
+            allow_models: Vec::new(),
+            allow_providers: Vec::new(),
+            limits: None,
+            budget: None,
+            windows,
+        }
+    }
+
     /// The `[auth]` of a config with one policy key carrying `windows`.
     fn auth_with_windows(id: &str, windows: Vec<BudgetWindow>) -> AuthConfig {
         AuthConfig {
             mode: llm_proxy_core::AuthMode::ClientKeys,
-            clients: HashMap::from([(
-                id.to_owned(),
-                ClientKeySpec::Policy {
-                    verifier: secrecy::SecretString::from("phc"),
-                    allow_models: Vec::new(),
-                    allow_providers: Vec::new(),
-                    limits: None,
-                    budget: None,
-                    windows,
-                },
-            )]),
+            clients: HashMap::from([(id.to_owned(), policy_key(windows))]),
             admin: None,
         }
     }
@@ -1945,24 +1957,41 @@ mod tests {
         requests: u64,
         tokens: u64,
         cost: &str,
-    ) -> CallerUsage<'static> {
+    ) -> CallerUsage {
         CallerUsage {
-            caller,
-            model,
+            caller: caller.to_owned(),
+            model: model.map(str::to_owned),
             requests,
             tokens,
             cost: cost.parse().expect("decimal"),
         }
     }
 
-    #[tokio::test]
-    async fn a_rebuilt_window_holds_what_an_earlier_process_used() {
-        // Wednesday 2026-11-25 09:00 UTC: this week began on Monday the
-        // 23rd, today at 00:00 and the 5-hour cycle at 08:00.
-        let instant =
-            OffsetDateTime::from_unix_timestamp(at("2026-11-25T09:00:00Z")).expect("instant");
-        let (now, clock) = ticking(at("2026-11-25T09:00:00Z"));
-        let config = vec![
+    /// What a ledger holds from each of `starts` on, given rows received at
+    /// known instants: one row per caller and model, as the ledger query
+    /// groups them.
+    fn usage_since(
+        starts: &BTreeSet<i64>,
+        rows: &[(i64, CallerUsage)],
+    ) -> BTreeMap<i64, Vec<CallerUsage>> {
+        starts
+            .iter()
+            .map(|start| {
+                (
+                    *start,
+                    rows.iter()
+                        .filter(|(at, _)| at >= start)
+                        .map(|(_, row)| row.clone())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Two keys' windows over one ledger: laptop's day, week and 5-hour
+    /// cycle, and phone's month, which reaches back before all of them.
+    fn mixed_windows() -> (AuthConfig, Vec<BudgetWindow>, Vec<BudgetWindow>) {
+        let laptop = vec![
             config_window(
                 WindowPeriod::Day,
                 None,
@@ -1977,34 +2006,59 @@ mod tests {
                 "2",
                 &["claude-*"],
             ),
-            config_window(WindowPeriod::Hours, Some(5), WindowMetric::Cost, "1", &[]),
+            config_window(WindowPeriod::Hours, Some(5), WindowMetric::Cost, "0.7", &[]),
         ];
-        let auth = auth_with_windows("laptop", config.clone());
-        assert_eq!(
-            earliest_window_start(&auth, instant).expect("placed"),
-            Some(at("2026-11-23T00:00:00Z")),
-            "the ledger is read from the earliest window's start"
-        );
-        assert_eq!(
-            earliest_window_start(&auth_with_windows("laptop", Vec::new()), instant)
-                .expect("placed"),
-            None
-        );
-        // What the ledger holds since then: laptop's claude and gpt
-        // requests, and another key's. A (100 in, 100 out) claim estimates
-        // 0.2 USD.
-        let usage = [
-            recorded("laptop", Some("claude-sonnet-4-6"), 2, 1_000, "0.4"),
-            recorded("laptop", Some("gpt-4o"), 5, 500, "0.2"),
-            recorded("phone", Some("claude-sonnet-4-6"), 9, 9_000, "9"),
-        ];
-        let backend = Arc::new(MemoryAdmissionBackend::new());
-        let seeded = seed_windows(backend.as_ref(), &auth, &usage, instant).expect("placed");
-        assert_eq!(seeded, 3);
-        let rules: Vec<WindowRule> = config.iter().map(WindowRule::from_config).collect();
-        let admission = clocked_over(
+        let phone = vec![config_window(
+            WindowPeriod::Month,
+            None,
+            WindowMetric::Requests,
+            "9",
+            &[],
+        )];
+        let mut auth = auth_with_windows("laptop", laptop.clone());
+        auth.clients
+            .insert("phone".to_owned(), policy_key(phone.clone()));
+        (auth, laptop, phone)
+    }
+
+    /// What an earlier process left: laptop's two claude requests on Monday
+    /// the 23rd, phone's nine the same day, and one gpt request on Wednesday
+    /// the 25th at 08:30, each row received at the given instant.
+    fn earlier_usage() -> [(i64, CallerUsage); 3] {
+        [
+            (
+                at("2026-11-23T10:00:00Z"),
+                recorded("laptop", Some("claude-sonnet-4-6"), 2, 1_000, "0.4"),
+            ),
+            (
+                at("2026-11-23T11:00:00Z"),
+                recorded("phone", Some("claude-sonnet-4-6"), 9, 9_000, "9"),
+            ),
+            (
+                at("2026-11-25T08:30:00Z"),
+                recorded("laptop", Some("gpt-4o"), 1, 500, "0.2"),
+            ),
+        ]
+    }
+
+    /// The admission over a backend whose windows were started from what
+    /// `earlier_usage` holds, with each model priced at 0.001 USD a token, so
+    /// a (100 in, 100 out) claim estimates 0.2 USD.
+    fn rebuilt_admission(
+        backend: Arc<MemoryAdmissionBackend>,
+        laptop: &[BudgetWindow],
+        phone: &[BudgetWindow],
+        clock: &TestClock,
+    ) -> PolicyAdmission {
+        let rules = |windows: &[BudgetWindow]| {
+            key_with_windows(windows.iter().map(WindowRule::from_config).collect())
+        };
+        clocked_over(
             PolicyAdmission::over_backend(
-                HashMap::from([("laptop".to_owned(), key_with_windows(rules))]),
+                HashMap::from([
+                    ("laptop".to_owned(), rules(laptop)),
+                    ("phone".to_owned(), rules(phone)),
+                ]),
                 HashMap::from([
                     (
                         ("p".to_owned(), "claude-sonnet-4-6".to_owned()),
@@ -2016,10 +2070,69 @@ mod tests {
                     ),
                 ]),
                 HashMap::new(),
-                Arc::clone(&backend) as Arc<dyn AdmissionBackend>,
+                backend as Arc<dyn AdmissionBackend>,
             ),
-            &clock,
+            clock,
+        )
+    }
+
+    #[test]
+    fn the_ledger_is_read_from_where_each_windows_own_bucket_began() {
+        // Wednesday 2026-11-25 09:00 UTC: this week began on Monday the
+        // 23rd, today at 00:00 and the 5-hour cycle, counted from the epoch,
+        // at 07:00.
+        let instant =
+            OffsetDateTime::from_unix_timestamp(at("2026-11-25T09:00:00Z")).expect("instant");
+        let (auth, laptop, phone) = mixed_windows();
+        assert_eq!(
+            window_starts(&auth, instant).expect("placed"),
+            BTreeSet::from([
+                at("2026-11-01T00:00:00Z"),
+                at("2026-11-23T00:00:00Z"),
+                at("2026-11-25T00:00:00Z"),
+                at("2026-11-25T07:00:00Z"),
+            ]),
+            "the month's, the week's, the day's and the cycle's starts, each once"
         );
+        assert_eq!(
+            window_starts(&auth_with_windows("laptop", laptop), instant).expect("placed"),
+            BTreeSet::from([
+                at("2026-11-23T00:00:00Z"),
+                at("2026-11-25T00:00:00Z"),
+                at("2026-11-25T07:00:00Z"),
+            ]),
+            "another key's month adds a start; it does not move laptop's"
+        );
+        assert_eq!(
+            window_starts(&auth_with_windows("phone", phone), instant).expect("placed"),
+            BTreeSet::from([at("2026-11-01T00:00:00Z")])
+        );
+        assert!(
+            window_starts(&auth_with_windows("laptop", Vec::new()), instant)
+                .expect("placed")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_window_holds_what_an_earlier_process_used() {
+        let instant =
+            OffsetDateTime::from_unix_timestamp(at("2026-11-25T09:00:00Z")).expect("instant");
+        let (now, clock) = ticking(at("2026-11-25T09:00:00Z"));
+        let (auth, laptop, phone) = mixed_windows();
+        let starts = window_starts(&auth, instant).expect("placed");
+        let backend = Arc::new(MemoryAdmissionBackend::new());
+        assert_eq!(
+            seed_windows(
+                backend.as_ref(),
+                &auth,
+                &usage_since(&starts, &earlier_usage()),
+                instant,
+            )
+            .expect("placed"),
+            4
+        );
+        let admission = rebuilt_admission(Arc::clone(&backend), &laptop, &phone, &clock);
         let claude = |tokens: u64| {
             claim(
                 "laptop",
@@ -2030,44 +2143,88 @@ mod tests {
             )
         };
         let gpt = |tokens: u64| claim("laptop", "p", "gpt-4o", tokens / 2, Some(tokens / 2));
+        let any = || claim("phone", "p", "claude-sonnet-4-6", 1, None);
 
-        // The claude windows count the 1,000 claude tokens and the two
-        // requests the ledger holds, and none of gpt's.
-        let (status, message, _) = refusal(admission.reserve(&claude(200)).await);
+        // The week holds Monday's two claude requests; the day, which began
+        // this morning, holds none of their tokens.
+        let (status, message, _) = refusal(admission.reserve(&claude(1_200)).await);
         assert_eq!(status, 429);
         assert!(
-            message.contains("tokens limit 1100 per day on claude-*"),
+            message.contains("tokens limit 1100 per day on claude-*")
+                && message.contains("(held 0, this request 1200)"),
             "got {message}"
         );
-        let (status, message, _) = refusal(admission.reserve(&claude(50)).await);
+        let (status, message, _) = refusal(admission.reserve(&claude(1_000)).await);
         assert_eq!(status, 429);
         assert!(
             message.contains("requests limit 2 per week on claude-*"),
             "got {message}"
         );
-        // The cost window counts both models: 0.6 USD is already spent, so
-        // two 0.2 estimates fit and a third does not.
-        let first = admission.reserve(&gpt(200)).await.expect("0.6 + 0.2");
-        admission
+        // The cycle began at 07:00 and holds this morning's 0.2 USD, not
+        // Monday's 0.4: two 0.2 estimates fit beside it and a third does not.
+        let first = admission.reserve(&gpt(200)).await.expect("0.2 + 0.2");
+        let second = admission
             .reserve(&gpt(200))
             .await
-            .expect("0.6 + 0.4 fills it");
+            .expect("0.2 + 0.4 fills it");
         let (status, message, _) = refusal(admission.reserve(&gpt(200)).await);
         assert_eq!(status, 402);
         assert!(
-            message.contains("cost limit 1 USD per 5-hour cycle"),
+            message.contains(
+                "cost limit 0.7 USD per 5-hour cycle would be exceeded for this key \
+                 (spent 0.2 USD, reserved in flight 0.4 USD"
+            ),
             "got {message}"
         );
         // Nothing is reserved after a rebuild: a refund gives back only
         // the reservation the new process made.
         admission.settle(&first, &failed());
-        admission.reserve(&gpt(200)).await.expect("the refund");
+        admission.settle(&second, &failed());
+        admission.reserve(&gpt(200)).await.expect("the refunds");
+        // The month reaches back to Monday for the other key.
+        let (_, message, _) = refusal(admission.reserve(&any()).await);
+        assert!(
+            message.contains("requests limit 9 per month"),
+            "got {message}"
+        );
 
-        // The next week, day and cycle start empty.
-        now.store(at("2026-11-30T09:00:00Z"), Ordering::SeqCst);
+        // The next week, day, cycle and month start empty: Tuesday
+        // 2026-12-01, 09:00 UTC.
+        now.store(at("2026-12-01T09:00:00Z"), Ordering::SeqCst);
         admission
             .reserve(&claude(200))
             .await
             .expect("nothing is carried over a boundary");
+        admission.reserve(&gpt(200)).await.expect("a new cycle");
+        admission.reserve(&any()).await.expect("a new month");
+    }
+
+    #[tokio::test]
+    async fn no_window_is_started_from_rows_that_were_not_read() {
+        // Started empty, the windows would let their key spend again: a
+        // ledger that could not be read for one start starts none of them.
+        let instant =
+            OffsetDateTime::from_unix_timestamp(at("2026-11-25T09:00:00Z")).expect("instant");
+        let (_now, clock) = ticking(at("2026-11-25T09:00:00Z"));
+        let (auth, laptop, phone) = mixed_windows();
+        let cycle = at("2026-11-25T07:00:00Z");
+        let mut partial = usage_since(
+            &window_starts(&auth, instant).expect("placed"),
+            &earlier_usage(),
+        );
+        assert!(partial.remove(&cycle).is_some());
+        let backend = Arc::new(MemoryAdmissionBackend::new());
+        let error = seed_windows(backend.as_ref(), &auth, &partial, instant)
+            .expect_err("one window's rows are missing");
+        assert!(
+            error.to_string().contains(&cycle.to_string()),
+            "the refusal names the start: {error}"
+        );
+        let admission = rebuilt_admission(backend, &laptop, &phone, &clock);
+        // Had the week started from its rows, this request were refused.
+        admission
+            .reserve(&claim("laptop", "p", "claude-sonnet-4-6", 100, Some(100)))
+            .await
+            .expect("no window was started");
     }
 }

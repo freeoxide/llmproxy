@@ -366,10 +366,13 @@ pub struct ReservationDemand<'a> {
     pub rpd: Option<u64>,
     /// The key's daily spend budget, in micro-USD, when it carries one.
     pub budget_usd_per_day: Option<MicroUsd>,
-    /// The reservation's USD estimate in micro-USD. `Some` only when the
-    /// key carries a budget (that is what makes it demand-able); the
+    /// The reservation's USD estimate in micro-USD: `Some` when the key
+    /// carries a daily budget or a cost window counts the request. Only the
+    /// daily budget takes it from here, and only when
+    /// [`budget_usd_per_day`](Self::budget_usd_per_day) is `Some`: the
     /// backend must refuse when `spent + reserved + estimate` would exceed
-    /// the budget.
+    /// that budget. A cost window takes it from the window's own
+    /// [`reserved`](WindowDemand::reserved).
     pub estimate_usd: Option<MicroUsd>,
     /// Tokens to reserve against the tpm window (input estimate plus
     /// `max_tokens`).
@@ -408,11 +411,13 @@ pub struct Settlement {
     /// Whether the request completed.
     pub succeeded: bool,
     /// The provider-reported total token count, when the attempt produced
-    /// usage; charged into the minute window the reservation was made in.
+    /// usage; charged into the minute window the reservation was made in
+    /// and into the bucket of each tokens window current at settlement.
     pub usage_tokens: Option<u64>,
     /// What the provider billed, in micro-USD, when a cost was computable;
-    /// charged to the day's spend. `None` means unpriced or failed-before-
-    /// cost: the reservation release alone is the refund.
+    /// charged to the day's spend and into the bucket of each cost window
+    /// current at settlement. `None` means unpriced or failed-before-cost:
+    /// the reservation release alone is the refund.
     pub charged_usd: Option<MicroUsd>,
 }
 
@@ -688,10 +693,10 @@ impl MemoryAdmissionBackend {
         })
     }
 
-    /// Starts one budget window's bucket at `usage`, what an earlier
-    /// process recorded for it: the bucket that holds `bucket`, with
-    /// nothing reserved in it. For a backend that has not served yet; it
-    /// replaces whatever the bucket held.
+    /// Starts the bucket `bucket` of one budget window at `usage`, what an
+    /// earlier process recorded for it, with nothing reserved in it. For a
+    /// backend that has not served yet; it replaces whatever the bucket
+    /// held.
     pub fn seed_window(
         &self,
         caller: &str,

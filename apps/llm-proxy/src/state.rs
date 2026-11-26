@@ -172,7 +172,8 @@ pub async fn load_toml_state_from_config(
     let state = match managed {
         Some(source) => {
             let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
-            rebuild_budget_windows(backend.as_ref(), &app_config).await;
+            let started = time::OffsetDateTime::now_utc();
+            rebuild_budget_windows(backend.as_ref(), &app_config, started).await;
             // The same merged `[auth]` the state itself validated above;
             // re-parsed so the pair owns its authenticator half from the
             // start (the parse is PHC-string work, no hashing).
@@ -253,14 +254,16 @@ fn carries_windows(auth: &llm_proxy_core::AuthConfig) -> bool {
 }
 
 /// Starts the in-process backend's budget windows at what the usage ledger
-/// recorded for them, so a week or month window outlives a restart. Only
-/// the in-process backend needs it (a replica store keeps its own counters)
-/// and only `[storage]` has a ledger to read; without one the windows start
-/// empty. So does a window whose ledger cannot be read: that is logged, and
-/// is not a reason to refuse to start.
+/// recorded since each window's own bucket began, so a week or month window
+/// outlives a restart and a shorter one beside it is not filled with the
+/// longer one's rows. Only the in-process backend needs it (a replica store
+/// keeps its own counters) and only `[storage]` has a ledger to read;
+/// without one the windows start empty. So do all of them when the ledger
+/// cannot be read: that is logged, and is not a reason to refuse to start.
 async fn rebuild_budget_windows(
     backend: &llm_proxy_engine::MemoryAdmissionBackend,
     config: &AppConfig,
+    now: time::OffsetDateTime,
 ) {
     let Some(storage) = config.storage.as_ref() else {
         return;
@@ -268,29 +271,32 @@ async fn rebuild_budget_windows(
     if !carries_windows(&config.auth) {
         return;
     }
-    let now = time::OffsetDateTime::now_utc();
     let rebuilt = async {
-        let since_ms = match llm_proxy_engine::earliest_window_start(&config.auth, now) {
-            Ok(Some(since)) => since.checked_mul(1000),
-            Ok(None) => Some(0),
-            Err(error) => return Err(error.to_string()),
-        }
-        .ok_or_else(|| "a budget window starts before the ledger can be read".to_owned())?;
-        let rows = llm_proxy_storage::UsageReader::new(&storage.path)
-            .spend_since(since_ms)
-            .await
+        let starts = llm_proxy_engine::window_starts(&config.auth, now)
             .map_err(|error| error.to_string())?;
-        let usage: Vec<llm_proxy_engine::CallerUsage<'_>> = rows
-            .iter()
-            .map(|row| llm_proxy_engine::CallerUsage {
-                caller: &row.caller,
-                model: row.model.as_deref(),
-                requests: row.requests,
-                tokens: row.tokens,
-                cost: row.cost,
-            })
-            .collect();
-        llm_proxy_engine::seed_windows(backend, &config.auth, &usage, now)
+        let reader = llm_proxy_storage::UsageReader::new(&storage.path);
+        let mut usage_since = std::collections::BTreeMap::new();
+        for since in starts {
+            let since_ms = since
+                .checked_mul(1000)
+                .ok_or_else(|| "a budget window starts before the ledger can be read".to_owned())?;
+            let rows = reader
+                .spend_since(since_ms)
+                .await
+                .map_err(|error| error.to_string())?;
+            let usage: Vec<llm_proxy_engine::CallerUsage> = rows
+                .iter()
+                .map(|row| llm_proxy_engine::CallerUsage {
+                    caller: row.caller.clone(),
+                    model: row.model.clone(),
+                    requests: row.requests,
+                    tokens: row.tokens,
+                    cost: row.cost,
+                })
+                .collect();
+            usage_since.insert(since, usage);
+        }
+        llm_proxy_engine::seed_windows(backend, &config.auth, &usage_since, now)
             .map_err(|error| error.to_string())
     }
     .await;
@@ -317,7 +323,7 @@ async fn rebuilt_admission(
         return None;
     }
     let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
-    rebuild_budget_windows(backend.as_ref(), config).await;
+    rebuild_budget_windows(backend.as_ref(), config, time::OffsetDateTime::now_utc()).await;
     Some(std::sync::Arc::new(
         llm_proxy_engine::PolicyAdmission::over_config_backend(
             &config.auth,
@@ -1310,9 +1316,18 @@ enabled = true
         .expect("a bare /v1 target naming a configured provider builds the state");
     }
 
+    /// A client-keys config for provider `seeded` whose `[auth]` holds key
+    /// `laptop`, with `auth_tables` written after its verifier: its windows,
+    /// and whatever other keys the test adds.
+    /// Two requests a week for `laptop`.
+    const WEEK_WINDOW: &str =
+        "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\nmax = 2\n";
+    const TEST_PHC: &str = "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$bi0KNLfLnc1qQxSai7uQDVMEMeSRpD/+rFoYCc/kku8";
+
     fn windowed_config(
         dir: &std::path::Path,
         ledger: Option<&std::path::Path>,
+        auth_tables: &str,
     ) -> std::path::PathBuf {
         std::fs::create_dir_all(dir.join("providers")).expect("providers dir");
         std::fs::write(
@@ -1351,14 +1366,12 @@ server_name = "windows"
 mode = "client-keys"
 
 [auth.clients.laptop]
-verifier = "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$bi0KNLfLnc1qQxSai7uQDVMEMeSRpD/+rFoYCc/kku8"
-
-[[auth.clients.laptop.windows]]
-period = "week"
-metric = "requests"
-max = 2
-
-{storage}"#
+verifier = "{phc}"
+{auth_tables}
+{storage}"#,
+                phc = TEST_PHC,
+                auth_tables = auth_tables,
+                storage = storage,
             ),
         )
         .expect("config file");
@@ -1412,6 +1425,25 @@ max = 2
     /// A ledger holding two of `laptop`'s requests this week, written by an
     /// earlier run of the daemon: its directory and the database file.
     async fn week_ledger() -> (tempfile::TempDir, std::path::PathBuf) {
+        ledger_at(time::OffsetDateTime::now_utc(), 2).await
+    }
+
+    /// A ledger holding `requests` of `laptop`'s that failed upstream, all
+    /// written by an earlier run of the daemon at `at`.
+    async fn ledger_at(
+        at: time::OffsetDateTime,
+        requests: usize,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        ledger_kinds(at, &vec!["Upstream"; requests]).await
+    }
+
+    /// A ledger holding one failed request of `laptop`'s per error kind, all
+    /// written by an earlier run of the daemon at `at`: its directory and
+    /// the database file.
+    async fn ledger_kinds(
+        at: time::OffsetDateTime,
+        kinds: &[&str],
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
         use llm_proxy_protocol::core::ModelRef;
         use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived, ResponseFailed};
         let ledger_dir = tempfile::tempdir().expect("tempdir");
@@ -1425,15 +1457,15 @@ max = 2
             },
         )
         .expect("ledger");
-        for request_id in ["seed-1", "seed-2"] {
-            let now = time::OffsetDateTime::now_utc();
+        for (index, kind) in kinds.iter().enumerate() {
+            let request_id = format!("seed-{index}");
             let model = ModelRef {
                 requested: "m".to_owned(),
                 upstream: None,
             };
             bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
-                request_id: request_id.to_owned(),
-                timestamp: now,
+                request_id: request_id.clone(),
+                timestamp: at,
                 caller: "laptop".to_owned(),
                 provider: "seeded".to_owned(),
                 route_kind: "messages".to_owned(),
@@ -1444,11 +1476,11 @@ max = 2
                 session_id: None,
             }));
             bus.emit(&ProxyEvent::ResponseFailed(ResponseFailed {
-                request_id: request_id.to_owned(),
-                timestamp: now,
+                request_id,
+                timestamp: at,
                 provider: Some("seeded".to_owned()),
                 model: Some(model),
-                error_kind: "Upstream".to_owned(),
+                error_kind: (*kind).to_owned(),
                 message: "x".to_owned(),
                 http_status: 502,
                 latency_ms: 1,
@@ -1481,7 +1513,7 @@ max = 2
         use llm_proxy_engine::EngineError;
         let (ledger_dir, ledger) = week_ledger().await;
         let with_ledger = tempfile::tempdir().expect("tempdir");
-        let path = windowed_config(with_ledger.path(), Some(&ledger));
+        let path = windowed_config(with_ledger.path(), Some(&ledger), WEEK_WINDOW);
         let error = state_over(&path)
             .await
             .engine()
@@ -1501,7 +1533,7 @@ max = 2
         drop(ledger_dir);
 
         let without_ledger = tempfile::tempdir().expect("tempdir");
-        let path = windowed_config(without_ledger.path(), None);
+        let path = windowed_config(without_ledger.path(), None, WEEK_WINDOW);
         let error = state_over(&path)
             .await
             .engine()
@@ -1515,6 +1547,174 @@ max = 2
         );
     }
 
+    /// How many plain requests `laptop` is admitted after a restart at `now`
+    /// over the ledger an earlier run left, and the refusal that follows:
+    /// the config loaded from disk, its windows rebuilt, and the policy
+    /// clock pinned to `now`.
+    async fn laptop_after_restart(
+        ledger: &std::path::Path,
+        auth_tables: &str,
+        now: time::OffsetDateTime,
+    ) -> (u64, llm_proxy_engine::EngineError) {
+        use llm_proxy_engine::Admission;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = windowed_config(dir.path(), Some(ledger), auth_tables);
+        let config = llm_proxy_core::load_app_config(&path).expect("config loads");
+        let registry = load_registry_with_checks(
+            &config,
+            &path,
+            &llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+        )
+        .expect("providers");
+        let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
+        rebuild_budget_windows(backend.as_ref(), &config, now).await;
+        let admission = llm_proxy_engine::PolicyAdmission::over_config_backend(
+            &config.auth,
+            &registry,
+            backend as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>,
+        )
+        .with_clock(move || now);
+        let request = llm_proxy_engine::AdmissionClaim {
+            caller: "laptop",
+            provider: "seeded",
+            member: "seeded",
+            model: "m",
+            requested_model: "m",
+            body_hash: "h",
+            estimated_input_tokens: 0,
+            max_output_tokens: None,
+        };
+        let mut admitted = 0;
+        loop {
+            match admission.reserve(&request).await {
+                Ok(_ticket) => admitted += 1,
+                Err(error) => return (admitted, error),
+            }
+            assert!(admitted < 20, "nothing refuses the request");
+        }
+    }
+
+    /// A restart seeds each window from its own bucket. A day window beside
+    /// a week window, or beside another key's month, must not open with rows
+    /// from before today, or the key is refused requests it has not made.
+    #[tokio::test]
+    async fn a_short_window_beside_a_long_one_starts_with_only_its_own_rows() {
+        use time::format_description::well_known::Rfc3339;
+        let at = |iso: &str| time::OffsetDateTime::parse(iso, &Rfc3339).expect("instant");
+        // Restarted on Wednesday over a ledger holding two requests made on
+        // Monday the 23rd.
+        let restart = at("2026-11-25T09:00:00Z");
+        let (_ledger_dir, ledger) = ledger_at(at("2026-11-23T10:00:00Z"), 2).await;
+        let windows = |week: u32, extra: &str| {
+            format!(
+                "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\n\
+                 max = {week}\n\n[[auth.clients.laptop.windows]]\nperiod = \"day\"\n\
+                 metric = \"requests\"\nmax = 3\n{extra}"
+            )
+        };
+        let month_key = format!(
+            "\n[auth.clients.phone]\nverifier = \"{TEST_PHC}\"\n\n\
+             [[auth.clients.phone.windows]]\nperiod = \"month\"\nmetric = \"requests\"\n\
+             max = 100\n"
+        );
+        // The week holds Monday's two requests, so two more fill a week of
+        // four; the day window alone would have taken three.
+        let (admitted, refused) = laptop_after_restart(&ledger, &windows(4, ""), restart).await;
+        assert_eq!(admitted, 2, "got {refused}");
+        assert!(
+            refused.to_string().contains("requests limit 4 per week"),
+            "got {refused}"
+        );
+        // The day began on Wednesday and holds none of Monday's requests:
+        // three fit under three, whether or not another key's month window
+        // reaches further back.
+        for extra in ["", month_key.as_str()] {
+            let (admitted, refused) =
+                laptop_after_restart(&ledger, &windows(10, extra), restart).await;
+            assert_eq!(admitted, 3, "got {refused}");
+            assert!(
+                refused.to_string().contains("requests limit 3 per day"),
+                "got {refused}"
+            );
+        }
+    }
+
+    /// A restart counts what passed admission and nothing else. The kinds
+    /// are the engine's own, so one renamed there cannot drop out of the
+    /// ledger query's list unnoticed.
+    #[tokio::test]
+    async fn a_rebuilt_window_counts_what_passed_admission_and_nothing_else() {
+        use llm_proxy_engine::{AuthOwner, EngineError};
+        use time::format_description::well_known::Rfc3339;
+        let at = |iso: &str| time::OffsetDateTime::parse(iso, &Rfc3339).expect("instant");
+        let refused_before = [
+            EngineError::InvalidProviderName("../x".to_owned()),
+            EngineError::UnknownProvider("nope".to_owned()),
+            EngineError::UnsupportedRoute("nope".to_owned()),
+            EngineError::ModelNotAllowed("m".to_owned()),
+            EngineError::IdempotencyInFlight,
+            EngineError::RateLimited {
+                message: String::new(),
+                retry_after: None,
+            },
+            EngineError::BudgetExhausted {
+                message: String::new(),
+                retry_after: None,
+            },
+            EngineError::Overloaded {
+                message: String::new(),
+                retry_after: None,
+            },
+            EngineError::Forbidden("m".to_owned()),
+        ];
+        // `InvalidRequest` is here rather than above on purpose: a guard can
+        // refuse a request after admission, and the ledger cannot tell.
+        let admitted = [
+            EngineError::InvalidRequest("refused by a guard".to_owned()),
+            EngineError::ProviderDecode("garbage".to_owned()),
+            EngineError::Upstream {
+                status: 500,
+                body: String::new(),
+                auth_owner: AuthOwner::Operator,
+                retry_after: None,
+                quota_reset: None,
+            },
+            EngineError::UpstreamTimeout("late".to_owned()),
+            EngineError::RetryExhausted {
+                attempts: 3,
+                last: Box::new(EngineError::UpstreamTimeout("late".to_owned())),
+                retry_after: None,
+            },
+            EngineError::AffinityRefused {
+                pinned: "p".to_owned(),
+                session: "s".to_owned(),
+            },
+            EngineError::Internal("broke".to_owned()),
+        ];
+        let kinds: Vec<&str> = refused_before
+            .iter()
+            .chain(&admitted)
+            .map(|error| error.kind_name())
+            .collect();
+        let (_ledger_dir, ledger) = ledger_kinds(at("2026-11-23T10:00:00Z"), &kinds).await;
+        // The week has room for one request more than the seven that passed
+        // admission: none of the nine refused before it.
+        let window = format!(
+            "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\n\
+             max = {}\n",
+            admitted.len() + 1
+        );
+        let (count, refused) =
+            laptop_after_restart(&ledger, &window, at("2026-11-25T09:00:00Z")).await;
+        assert_eq!(count, 1, "got {refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("requests limit {} per week", admitted.len() + 1)),
+            "got {refused}"
+        );
+    }
+
     /// The same on a daemon with a managed key store, whose admission step
     /// lives in the swap pair: a file key's window is rebuilt there too.
     #[cfg(feature = "admin-ui")]
@@ -1523,7 +1723,7 @@ max = 2
         use llm_proxy_engine::EngineError;
         let (_ledger_dir, ledger) = week_ledger().await;
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = windowed_config(dir.path(), Some(&ledger));
+        let path = windowed_config(dir.path(), Some(&ledger), WEEK_WINDOW);
         let mut config = std::fs::read_to_string(&path).expect("config");
         config.push_str(&format!(
             "\n[auth.admin]\ntoken = \"admin-tok\"\nkey_store = \"{}\"\n",

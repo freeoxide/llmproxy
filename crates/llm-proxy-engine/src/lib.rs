@@ -57,7 +57,7 @@ use llm_proxy_storage::EventBus;
 use llm_proxy_transport::ProxyClient;
 
 pub use admission::{
-    CallerUsage, KeyPolicy, PolicyAdmission, WindowRule, earliest_window_start, seed_windows,
+    CallerUsage, KeyPolicy, PolicyAdmission, WindowRule, seed_windows, window_starts,
 };
 pub use admission_backend::{
     AdmissionBackend, LeaseId, LimitWindow, MemoryAdmissionBackend, MicroUsd, ReservationDemand,

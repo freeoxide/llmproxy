@@ -1,5 +1,5 @@
 //! A minimal in-process Redis server for tests: the command subset the
-//! store actually issues, executed with real Redis command semantics
+//! store actually issues (strings, hashes, sets and streams), executed with real Redis command semantics
 //! (single-threaded per command, integer counters, lazy key expiry) over a
 //! real TCP socket on loopback, speaking RESP2.
 //!
@@ -28,6 +28,7 @@ pub struct TestRedis {
 
 struct Db {
     strings: Mutex<HashMap<String, (String, Option<u64>)>>,
+    hashes: Mutex<HashMap<String, (Vec<(String, String)>, Option<u64>)>>,
     sets: Mutex<HashMap<String, Vec<String>>>,
     streams: Mutex<HashMap<String, Vec<String>>>,
     stream_seq: Mutex<u64>,
@@ -60,6 +61,7 @@ impl TestRedis {
         let addr = listener.local_addr()?;
         let db = Arc::new(Db {
             strings: Mutex::new(HashMap::new()),
+            hashes: Mutex::new(HashMap::new()),
             sets: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             stream_seq: Mutex::new(0),
@@ -201,6 +203,78 @@ fn live(map: &HashMap<String, (String, Option<u64>)>, key: &str) -> Option<Strin
         .and_then(|(value, expiry)| (expiry.is_none_or(|at| now_ms() < at)).then(|| value.clone()))
 }
 
+fn hash_live(map: &HashMap<String, (Vec<(String, String)>, Option<u64>)>, key: &str) -> bool {
+    map.get(key)
+        .is_some_and(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+}
+
+fn handle_hash_set(db: &Arc<Db>, rest: &[String]) -> String {
+    let (Some(key), Some(field), Some(value)) = (rest.first(), rest.get(1), rest.get(2)) else {
+        return error("HSET needs a key, a field and a value");
+    };
+    let mut map = db
+        .hashes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !hash_live(&map, key) {
+        map.remove(key);
+    }
+    let entry = map.entry(key.clone()).or_default();
+    match entry.0.iter_mut().find(|(name, _)| name == field) {
+        Some((_, stored)) => {
+            *stored = value.clone();
+            integer(0)
+        }
+        None => {
+            entry.0.push((field.clone(), value.clone()));
+            integer(1)
+        }
+    }
+}
+
+fn handle_hash_del(db: &Arc<Db>, rest: &[String]) -> String {
+    let Some(key) = rest.first() else {
+        return error("HDEL needs a key");
+    };
+    let fields = rest.get(1..).unwrap_or(&[]);
+    let mut map = db
+        .hashes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = map
+        .get_mut(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+    else {
+        return integer(0);
+    };
+    let before = entry.0.len();
+    entry.0.retain(|(name, _)| !fields.contains(name));
+    let removed = before - entry.0.len();
+    // As in Redis, a hash with no fields left does not exist.
+    if entry.0.is_empty() {
+        map.remove(key);
+    }
+    integer(i64::try_from(removed).unwrap_or(i64::MAX))
+}
+
+fn handle_hash_get_all(db: &Arc<Db>, rest: &[String]) -> String {
+    let key = rest.first().map(String::as_str).unwrap_or_default();
+    let map = db
+        .hashes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let fields = map
+        .get(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+        .map_or(&[][..], |(fields, _)| fields.as_slice());
+    let mut payload = format!("*{}\r\n", fields.len() * 2);
+    for (field, value) in fields {
+        payload.push_str(&bulk(Some(field)));
+        payload.push_str(&bulk(Some(value)));
+    }
+    payload
+}
+
 fn handle_get(db: &Arc<Db>, rest: &[String]) -> String {
     let key = rest.first().map(String::as_str).unwrap_or_default();
     let map = db
@@ -269,39 +343,77 @@ fn handle(args: &[String], db: &Arc<Db>) -> String {
         "HELLO" => error("unknown command 'HELLO'"),
         "GET" => handle_get(db, rest),
         "SET" => handle_set(db, rest),
+        "HSET" => handle_hash_set(db, rest),
+        "HDEL" => handle_hash_del(db, rest),
+        "HGETALL" => handle_hash_get_all(db, rest),
         "DEL" => {
             let mut removed = 0_i64;
+            {
+                let mut map = db
+                    .strings
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for key in rest {
+                    if map.remove(key).is_some() {
+                        removed += 1;
+                    }
+                }
+            }
             let mut map = db
-                .strings
+                .hashes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for key in rest {
-                if map.remove(key).is_some() {
+                if hash_live(&map, key) {
+                    map.remove(key);
                     removed += 1;
                 }
             }
             integer(removed)
         }
         "EXISTS" => {
-            let key = rest.first().map(String::as_str).unwrap_or_default();
-            let map = db
+            let strings = db
                 .strings
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            integer(i64::from(live(&map, key).is_some()))
+            let hashes = db
+                .hashes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let existing = rest
+                .iter()
+                .filter(|key| live(&strings, key).is_some() || hash_live(&hashes, key))
+                .count();
+            integer(i64::try_from(existing).unwrap_or(i64::MAX))
         }
         "EXPIRE" => {
             let (Some(key), Some(secs)) = (rest.first(), rest.get(1)) else {
                 return error("EXPIRE needs a key and seconds");
             };
             let secs: u64 = secs.parse().unwrap_or(0);
+            let until = Some(now_ms() + secs * 1000);
             let mut map = db
                 .strings
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match map.get_mut(key) {
+            if let Some((_, at)) = map
+                .get_mut(key)
+                .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+            {
+                *at = until;
+                return integer(1);
+            }
+            drop(map);
+            let mut map = db
+                .hashes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match map
+                .get_mut(key)
+                .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+            {
                 Some((_, at)) => {
-                    *at = Some(now_ms() + secs * 1000);
+                    *at = until;
                     integer(1)
                 }
                 None => integer(0),

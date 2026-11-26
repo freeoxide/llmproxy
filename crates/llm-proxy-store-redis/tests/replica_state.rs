@@ -829,6 +829,47 @@ async fn a_window_refusal_rolls_back_the_windows_before_it() {
     );
 }
 
+/// A hold rolled back by a later refusal leaves nothing listed: the cost
+/// window refuses after the tokens window took the week's 1,000 tokens. Had
+/// that hold stayed listed with its lease gone, the next check would release
+/// it a second time and hand the week more tokens than it holds.
+#[tokio::test]
+async fn a_rolled_back_hold_is_not_released_a_second_time() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let keys = with_windows(vec![
+        window(LimitWindow::Week, WindowMetric::Tokens, 1_000),
+        window(LimitWindow::Week, WindowMetric::Cost, 500_000),
+    ]);
+    let admission = replica_admission(
+        keys,
+        pricing(),
+        HashMap::new(),
+        RedisStore::connect(&server.url(), "test")
+            .await
+            .expect("connect"),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+
+    let (message, _) = refusal_of(admission.reserve(&claim("key", "p", "m")).await);
+    assert!(
+        message.contains("cost limit 0.5 USD per week"),
+        "got {message}"
+    );
+    let (message, _) = refusal_of(
+        admission
+            .reserve(&claim_with_tokens("key", 950, Some(950)))
+            .await,
+    );
+    assert!(
+        message.contains("tokens limit 1000 per week"),
+        "a hold released twice would have let this through: {message}"
+    );
+}
+
 #[tokio::test]
 async fn a_lease_written_before_windows_existed_still_settles() {
     let server = TestRedis::start().expect("bind the in-process test Redis");
@@ -989,4 +1030,100 @@ async fn a_cost_window_charges_the_shared_counter_in_micro_usd() {
         None,
         "nothing is charged to a bucket that has ended"
     );
+}
+
+/// A lease that is never settled (a crashed replica) stops holding what it
+/// reserved in its budget windows once its record has expired, an hour
+/// after it was made: the next request on either window is admitted, and a
+/// late settlement of that lease takes nothing from the lease that holds
+/// the window now.
+#[tokio::test]
+async fn an_expired_lease_releases_its_window_holds() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let keys = with_windows(vec![
+        window(LimitWindow::Week, WindowMetric::Tokens, 1_000),
+        window(LimitWindow::Month, WindowMetric::Cost, 1_000_000),
+    ]);
+    let connect = || async {
+        RedisStore::connect(&server.url(), "test")
+            .await
+            .expect("connect")
+    };
+    let (_now, clock) = sunday_clock();
+    let admission =
+        replica_admission(keys, pricing(), HashMap::new(), connect().await).with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        });
+    let backend = RedisAdmissionBackend::new(connect().await);
+    let request = claim("key", "p", "m");
+    let lease_of =
+        |ticket: &llm_proxy_engine::AdmissionTicket| ticket.lease.clone().expect("a lease");
+    let tokens = format!("test:ad:win:key:week::{}:tok", at("2026-11-16T00:00:00Z"));
+    let reserved = format!("test:ad:win:key:month::{}:resv", at("2026-11-01T00:00:00Z"));
+
+    // One claim takes the week's 1,000 tokens and the month's 1 USD.
+    let stranded = admission
+        .reserve(&request)
+        .await
+        .expect("the week's tokens and the month's dollar");
+    let (message, _) = refusal_of(admission.reserve(&request).await);
+    assert!(
+        message.contains("tokens limit 1000 per week"),
+        "got {message}"
+    );
+    // A tokenless claim still estimates its output, so only the cost window can refuse it.
+    let (message, _) = refusal_of(admission.reserve(&claim_with_tokens("key", 0, None)).await);
+    assert!(
+        message.contains("cost limit 1 USD per month"),
+        "got {message}"
+    );
+
+    // An hour passes with the replica that held the lease gone: what its
+    // TTL leaves is no record and the counters as they were.
+    let record = format!("test:lease:{}", lease_of(&stranded).as_str());
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: i64 = raw.del(&record).await.expect("expire the lease record");
+    assert_eq!(server.get(&record), None);
+
+    // The next request finds both windows free, and holds them itself.
+    let retaken = admission
+        .reserve(&request)
+        .await
+        .expect("the expired lease holds nothing against a new request");
+    assert_eq!(
+        server.get(&tokens).as_deref(),
+        Some("1000"),
+        "the dead lease's hold left the counter once"
+    );
+    assert_eq!(server.get(&reserved).as_deref(), Some("1000000"));
+    let refunded = Settlement {
+        now: OffsetDateTime::now_utc(),
+        succeeded: false,
+        usage_tokens: None,
+        charged_usd: None,
+    };
+    backend
+        .settle_async(&lease_of(&stranded), &refunded)
+        .await
+        .expect("a late settlement of the expired lease");
+    assert_eq!(
+        server.get(&tokens).as_deref(),
+        Some("1000"),
+        "it takes nothing from the lease holding the window now"
+    );
+    backend
+        .settle_async(&lease_of(&retaken), &refunded)
+        .await
+        .expect("settle the new lease");
+    assert_eq!(server.get(&tokens).as_deref(), Some("0"));
+    assert_eq!(server.get(&reserved).as_deref(), Some("0"));
+    admission
+        .reserve(&request)
+        .await
+        .expect("both windows are free again");
 }
