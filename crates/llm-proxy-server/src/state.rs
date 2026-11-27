@@ -59,6 +59,11 @@ pub struct AppState {
     /// Replica-shared cooldowns (plan 09 step 1): one replica's cooldown is
     /// every replica's.
     pub(crate) cooldowns_override: Option<Arc<dyn llm_proxy_engine::Cooldowns>>,
+    /// Sticky-session pins (plan 04 step 10), held by the state so every
+    /// engine it builds reads and writes the same ones: a hot reload keeps
+    /// the pins the serving engine made. A replica deployment replaces the
+    /// local table through [`Self::with_affinity`].
+    affinity: Arc<dyn llm_proxy_engine::Affinity>,
     /// Client key ids a managed key store issued at startup (plan 09 step
     /// 2), recorded so a hot-reload diff can attribute the ids the running
     /// config carries but the file never had. Key ids only — never the
@@ -209,6 +214,7 @@ impl AppState {
             config_source,
             admission_override: None,
             cooldowns_override: None,
+            affinity: Arc::new(llm_proxy_engine::AffinityTable::default()),
             runtime_issued_keys: Arc::from(Vec::new()),
             engine: Arc::new(EngineSlot::default()),
         }
@@ -303,6 +309,15 @@ impl AppState {
     #[must_use]
     pub fn with_cooldowns(mut self, cooldowns: Arc<dyn llm_proxy_engine::Cooldowns>) -> Self {
         self.cooldowns_override = Some(cooldowns);
+        self
+    }
+
+    /// Replace the local pin table with a replica-shared one, so a pin made
+    /// by one replica, or before a restart, holds on every engine this
+    /// state builds.
+    #[must_use]
+    pub fn with_affinity(mut self, affinity: Arc<dyn llm_proxy_engine::Affinity>) -> Self {
+        self.affinity = affinity;
         self
     }
 
@@ -456,6 +471,9 @@ impl AppState {
         if let Some(cooldowns) = self.cooldowns_override.clone() {
             builder = builder.cooldowns(cooldowns);
         }
+        // Always the state's own pins: a rebuilt engine must keep the
+        // sessions the last one pinned.
+        builder = builder.affinity(Arc::clone(&self.affinity));
         // The opt-in response cache (plan 06): off by default, so with
         // no [server.cache] the engine keeps its store-nothing default.
         // The two cache opt-ins are mutually exclusive: a builder holds one
@@ -1004,6 +1022,229 @@ mod tests {
             "invalid auth config must fail closed, not open"
         );
         assert_eq!(state.client_auth.current_client_auth().client_count(), 0);
+    }
+
+    /// A member serving Anthropic messages at `endpoint`.
+    fn messages_member(name: &str, endpoint: String) -> llm_proxy_core::ProviderConfig {
+        use llm_proxy_core::{AuthStyle, ProviderAdapterConfig, ProviderRoutesConfig};
+        llm_proxy_core::ProviderConfig {
+            name: name.to_owned(),
+            api_key: secrecy::SecretString::from("key"),
+            auth_style: AuthStyle::XApiKey,
+            passthrough_auth: false,
+            api_keys: None,
+            retry: None,
+            egress: None,
+            adapters: HashMap::from([(
+                "messages".to_owned(),
+                ProviderAdapterConfig {
+                    protocol: "anthropic_messages".to_owned(),
+                    endpoint,
+                    headers: Arc::new(HashMap::new()),
+                    forward_inbound_headers: None,
+                    lossy: false,
+                },
+            )]),
+            routes: ProviderRoutesConfig {
+                messages: Some("messages".to_owned()),
+                ..Default::default()
+            },
+            model_aliases: HashMap::new(),
+            discovery: None,
+            catalog: None,
+            pricing: Default::default(),
+            concurrency: None,
+            pricing_sync: None,
+            prompt_cache: None,
+        }
+    }
+
+    /// A loopback upstream whose answers name it and report 2000 tokens read
+    /// from the prompt cache: its endpoint.
+    async fn cache_warm_upstream() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake upstream");
+        let addr = listener.local_addr().expect("fake upstream addr");
+        let app = axum::Router::new().route(
+            "/{*path}",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_live","type":"message","role":"assistant","content":[{"type":"text","text":"from-live"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":4,"cache_read_input_tokens":2000}}"#,
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::trace!(%error, "fake upstream stopped");
+            }
+        });
+        format!("http://{addr}/v1/messages")
+    }
+
+    /// A non-streaming request to `route` under `request_id`, carrying
+    /// `session` when set.
+    fn session_request(
+        route: &str,
+        session: Option<&str>,
+        request_id: &str,
+    ) -> llm_proxy_engine::EngineRequest {
+        use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+        use llm_proxy_core::ProviderRouteKind;
+        use llm_proxy_engine::{ClientDialect, EngineRequest, InboundRequest};
+        use llm_proxy_protocol::core::{
+            CoreContent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
+        };
+        let core = CoreRequest {
+            model: ModelRef {
+                requested: "claude-sonnet-4-6".to_owned(),
+                upstream: None,
+            },
+            messages: vec![CoreMessage {
+                role: CoreRole::User,
+                content: vec![CoreContent::Text {
+                    text: "hello".to_owned(),
+                    cache: None,
+                }],
+            }],
+            system: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            sampling: SamplingOptions::default(),
+            stream: false,
+            metadata: Default::default(),
+            provider_hints: Default::default(),
+        };
+        let mut request = EngineRequest::new(
+            route,
+            ProviderRouteKind::Messages,
+            ClientDialect::Anthropic,
+            core,
+            InboundRequest {
+                auth: None,
+                headers: Default::default(),
+                wire: ClientWireRequest::new(
+                    ClientWireFormat::AnthropicMessages,
+                    serde_json::json!({}),
+                ),
+            },
+        )
+        .with_request_id(request_id)
+        .with_body_hash("hash");
+        if let Some(session) = session {
+            request
+                .inbound
+                .headers
+                .insert("x-claude-code-session-id".to_owned(), session.to_owned());
+        }
+        request
+    }
+
+    #[tokio::test]
+    async fn an_engine_rebuilt_by_the_state_keeps_the_sessions_pinned() {
+        use llm_proxy_core::{AffinityConfig, PoolConfig, RetryConfig};
+        use llm_proxy_storage::{AttemptOutcome, EventBus, ProxyEvent, RecordingBus};
+
+        let live = messages_member("live", cache_warm_upstream().await);
+        // Port 9 refuses connections: the pool's first member never answers.
+        let dead = messages_member("dead", "http://127.0.0.1:9/v1/messages".to_owned());
+        let pool = PoolConfig {
+            name: "pooled".to_owned(),
+            members: vec!["dead".to_owned(), "live".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
+            retry: RetryConfig {
+                max_attempts: 1,
+                backoff: Duration::from_millis(5),
+                cooldown: Duration::from_secs(30),
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            affinity: AffinityConfig {
+                sticky: true,
+                pin_after_cache_tokens: Some(1024),
+                ..Default::default()
+            },
+            health: Default::default(),
+        };
+        let registry = ProviderRegistry::from_parts(vec![dead, live], vec![pool])
+            .expect("registry with pools");
+        let bus = Arc::new(RecordingBus::new());
+        let state = AppState::new(
+            make_app_config(),
+            registry,
+            ProviderAdapterRegistry::builtin(),
+            ProxyClient::new(),
+            make_build_info(),
+        )
+        .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
+        let registry = state.providers();
+
+        // dead fails, and live's answer is worth a pin.
+        let first = state
+            .build_engine_from_parts(&registry, HashMap::new())
+            .expect("the engine builds");
+        first
+            .execute(session_request(
+                "pooled",
+                Some("sess-reload"),
+                "pinned-first",
+            ))
+            .await
+            .expect("served by live");
+
+        // A rebuilt engine's cooldowns start empty, so dead is its first
+        // candidate again: only the pin keeps the session on live.
+        let second = state
+            .build_engine_from_parts(&registry, HashMap::new())
+            .expect("the rebuilt engine builds");
+        second
+            .execute(session_request(
+                "pooled",
+                Some("sess-reload"),
+                "pinned-again",
+            ))
+            .await
+            .expect("served by live");
+        second
+            .execute(session_request("pooled", None, "anonymous"))
+            .await
+            .expect("served by live");
+
+        let walked = |request_id: &str| -> Vec<(String, AttemptOutcome)> {
+            bus.snapshot()
+                .into_iter()
+                .filter_map(|event| match event {
+                    ProxyEvent::AttemptCompleted(row) if row.request_id == request_id => {
+                        Some((row.provider, row.outcome))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            walked("pinned-first"),
+            [
+                ("dead".to_owned(), AttemptOutcome::Failed),
+                ("live".to_owned(), AttemptOutcome::Succeeded),
+            ],
+            "the first engine fails over to live, whose answer pins the session"
+        );
+        assert_eq!(
+            walked("pinned-again"),
+            [("live".to_owned(), AttemptOutcome::Succeeded)],
+            "the rebuilt engine goes straight to the pinned member"
+        );
+        assert_eq!(
+            walked("anonymous"),
+            [
+                ("dead".to_owned(), AttemptOutcome::Failed),
+                ("live".to_owned(), AttemptOutcome::Succeeded),
+            ],
+            "without a session the rebuilt engine takes the configured order"
+        );
     }
 
     #[derive(Clone)]

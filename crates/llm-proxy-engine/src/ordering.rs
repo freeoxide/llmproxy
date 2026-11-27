@@ -44,10 +44,13 @@ pub(crate) async fn candidate_order(
         });
     }
     let pool = inner.providers.pool(&plan.route);
-    let pinned = pool
-        .filter(|pool| pool.affinity.sticky)
-        .and(session_id)
-        .and_then(|session| inner.affinity.pinned_provider(session));
+    let pinned = if let Some(pool) = pool.filter(|pool| pool.affinity.sticky)
+        && let Some(session) = session_id
+    {
+        inner.affinity.pinned(session, &pool.affinity, now).await
+    } else {
+        None
+    };
     order(&inner.ordering, pool, &swept, pinned.as_deref())
 }
 

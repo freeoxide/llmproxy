@@ -15,7 +15,7 @@ use llm_proxy_adapters::client_wire::ClientWireRequest;
 use llm_proxy_adapters::request::ProxyRequest;
 use llm_proxy_adapters::sse::SseFramer;
 use llm_proxy_adapters::{ProtocolName, ProviderStreamDecoder};
-use llm_proxy_core::{AffinityConflictPolicy, ModelPricing, ProviderRouteKind};
+use llm_proxy_core::{AffinityConfig, AffinityConflictPolicy, ModelPricing, ProviderRouteKind};
 use llm_proxy_protocol::core::{
     CoreEvent, CoreRequest, CoreStreamErrorKind, Cost, ModelRef, StopReason, Usage, UsageProvenance,
 };
@@ -139,6 +139,50 @@ fn compute_cost(usage: &Usage, pricing: &ModelPricing) -> Cost {
         reasoning,
         total,
     }
+}
+
+/// The prompt cache tokens a response reported, read or written: what makes
+/// a session worth pinning to the member that served it. Plain input tokens
+/// never count, and a count below zero is none.
+fn cache_tokens(usage: Option<&Usage>) -> u64 {
+    let Some(usage) = usage else {
+        return 0;
+    };
+    [
+        usage.cache_read_input_tokens.unwrap_or(0),
+        usage.cache_creation_input_tokens.unwrap_or(0),
+    ]
+    .into_iter()
+    .map(|count| u64::try_from(count).unwrap_or(0))
+    .sum()
+}
+
+/// Records the session's pin when the route is a sticky pool (plan 04 step
+/// 10): the member that served it, with the cache tokens its response
+/// reported. A direct route or a non-sticky pool leaves the session's pin
+/// alone.
+async fn pin_served(
+    inner: &EngineInner,
+    policy: &AffinityConfig,
+    session: Option<&str>,
+    member: &str,
+    usage: Option<&Usage>,
+) {
+    if !policy.sticky {
+        return;
+    }
+    let Some(session) = session else {
+        return;
+    };
+    inner
+        .affinity
+        .record(
+            session,
+            member,
+            cache_tokens(usage),
+            OffsetDateTime::now_utc(),
+        )
+        .await;
 }
 
 pub(crate) fn emit_request_received(inner: &EngineInner, req: &EngineRequest, streaming: bool) {
@@ -782,14 +826,22 @@ async fn record_attempt_failure(
 /// 6): a session pinned to one member may not land on another with state it
 /// cannot honour — not after a failed first attempt, and not because the
 /// pinned member was cooling down when the ladder ordered its candidates.
-fn refuse_switch(inner: &EngineInner, ladder: &Ladder, member: &str) -> Result<(), EngineError> {
+async fn refuse_switch(
+    inner: &EngineInner,
+    ladder: &Ladder,
+    member: &str,
+) -> Result<(), EngineError> {
     if ladder.plan.affinity.on_conflict != AffinityConflictPolicy::Refuse {
         return Ok(());
     }
     let Some(session) = &ladder.session_id else {
         return Ok(());
     };
-    let Some(pinned) = inner.affinity.pinned_provider(session) else {
+    let Some(pinned) = inner
+        .affinity
+        .pinned(session, &ladder.plan.affinity, OffsetDateTime::now_utc())
+        .await
+    else {
         return Ok(());
     };
     if pinned != member {
@@ -1224,7 +1276,7 @@ async fn run_ladder_once(
             return Err(EngineError::Internal("candidate index out of range".to_owned()).into());
         };
         let member = candidate.target.provider_name.clone();
-        refuse_switch(inner, &ladder, &member)?;
+        refuse_switch(inner, &ladder, &member).await?;
         // The cap follows the ladder (plan 05 step 7): move the in-flight
         // slot to the member about to serve — failover and the first
         // candidate both land here — and skip the member when its cap is
@@ -1397,13 +1449,14 @@ async fn run_ladder_once(
             };
             inner.cache.store(cache_key, &entry).await;
 
-            // Pinning is the pool's opt-in (`affinity.sticky`); a direct
-            // route or a non-sticky pool leaves the session's pin alone.
-            if ladder.plan.affinity.sticky
-                && let Some(session) = &ladder.session_id
-            {
-                inner.affinity.pin(session, &member);
-            }
+            pin_served(
+                inner,
+                &ladder.plan.affinity,
+                ladder.session_id.as_deref(),
+                &member,
+                Some(&core_resp.usage),
+            )
+            .await;
             inner.credentials.feedback(
                 &member,
                 attempt.credential_id.as_deref(),
@@ -1781,6 +1834,11 @@ struct StreamContext {
     /// identical concurrent requests from the same caller may join it
     /// (plan 06 step 2).
     share: Option<Arc<StreamShare>>,
+    /// The route's affinity policy and the request's session id: the stream
+    /// records its pin with the head's usage at commit and with its final
+    /// usage at the end.
+    affinity: AffinityConfig,
+    session_id: Option<String>,
 }
 
 impl StreamContext {
@@ -1816,6 +1874,8 @@ impl StreamContext {
             ticket,
             credential_id,
             share: None,
+            affinity: AffinityConfig::default(),
+            session_id: None,
         }
     }
 
@@ -2170,12 +2230,16 @@ async fn commit_and_stream(
         stream.finish_stream(StreamEnd::Failed(error));
         return;
     }
-    // Same opt-in as the non-streaming path: only sticky pools pin.
-    if ladder.plan.affinity.sticky
-        && let Some(session) = &ladder.session_id
-    {
-        inner.affinity.pin(session, &member);
-    }
+    // Same opt-in as the non-streaming path: only sticky pools pin. The
+    // stream's end records its final usage over the head's.
+    pin_served(
+        inner,
+        &ladder.plan.affinity,
+        ladder.session_id.as_deref(),
+        &member,
+        committed.ctx.pending_usage.as_ref(),
+    )
+    .await;
     emit_attempt(
         inner,
         &AttemptRecord {
@@ -2254,7 +2318,7 @@ async fn stream_attempt(
         return false;
     };
     let member = candidate.target.provider_name.clone();
-    if let Err(error) = refuse_switch(inner, &stream.ladder, &member) {
+    if let Err(error) = refuse_switch(inner, &stream.ladder, &member).await {
         stop_with(inner, stream, error, false).await;
         return false;
     }
@@ -2646,6 +2710,8 @@ async fn buffer_pre_commit(
     // The share joiners replay from (plan 06 step 2): the leader's events
     // are tapped as they are forwarded.
     ctx.share = stream_ladder.lead.as_ref().map(StreamLead::share);
+    ctx.affinity = ladder.plan.affinity.clone();
+    ctx.session_id = ladder.session_id.clone();
     let hold_deadline =
         (!hold.is_zero()).then(|| tokio::time::Instant::from_std(Instant::now() + hold));
     let mut pending: Vec<CoreEvent> = Vec::new();
@@ -3052,6 +3118,18 @@ async fn stream_committed(
                 "provider decoder finish error"
             );
         }
+    }
+    // The final usage replaces the head's on the pin, on a clean end and on
+    // a failed one that reported usage.
+    if failure.is_none() || ctx.pending_usage.is_some() {
+        pin_served(
+            inner,
+            &ctx.affinity,
+            ctx.session_id.as_deref(),
+            &ctx.provider_name,
+            ctx.pending_usage.as_ref(),
+        )
+        .await;
     }
     match failure {
         Some(error) => {

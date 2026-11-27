@@ -17,15 +17,17 @@ use std::time::Duration;
 use redis::AsyncCommands;
 
 use llm_proxy_core::{
-    KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy, WindowMetric,
+    AffinityConfig, KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy,
+    WindowMetric,
 };
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, Cooldowns, EngineError, KeyPolicy, LeaseId,
-    LimitWindow, Settlement, WindowRule,
+    Admission, AdmissionClaim, AdmissionOutcome, Affinity, Cooldowns, EngineError, KeyPolicy,
+    LeaseId, LimitWindow, Settlement, WindowRule,
 };
 use llm_proxy_storage::{EventBus, ProxyEvent};
 use llm_proxy_store_redis::{
-    RedisAdmissionBackend, RedisCooldowns, RedisEventBus, RedisStore, replica_admission,
+    RedisAdmissionBackend, RedisAffinity, RedisCooldowns, RedisEventBus, RedisStore,
+    replica_admission,
 };
 use support::TestRedis;
 use time::OffsetDateTime;
@@ -385,6 +387,85 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
     );
     b.clear_provider("member").await;
     assert!(a.provider_available("member", now).await);
+}
+
+#[tokio::test]
+async fn a_pin_recorded_by_one_replica_holds_on_another_and_is_kept_for_a_day() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let url = server.url();
+    // Two connections to one server: what another replica, or this one
+    // after a restart, reads.
+    let connect = || RedisStore::connect(&url, "test");
+    let before = RedisAffinity::new(connect().await.expect("connect"));
+    let after = RedisAffinity::new(connect().await.expect("connect"));
+    let worth = AffinityConfig {
+        sticky: true,
+        pin_after_cache_tokens: Some(1024),
+        ..Default::default()
+    };
+    let now = OffsetDateTime::now_utc();
+    let now_ms = || {
+        u64::try_from(
+            OffsetDateTime::now_utc()
+                .unix_timestamp_nanos()
+                .div_euclid(1_000_000),
+        )
+        .expect("the clock fits")
+    };
+    const DAY_MS: u64 = 24 * 3600 * 1000;
+    let key = "test:aff:sess-shared";
+
+    assert_eq!(after.pinned("sess-shared", &worth, now).await, None);
+    let written_at = now_ms();
+    before.record("sess-shared", "member", 2000, now).await;
+    assert_eq!(
+        after.pinned("sess-shared", &worth, now).await.as_deref(),
+        Some("member"),
+        "the other replica holds the session to the member"
+    );
+    let expiry = server.expiry_ms(key).expect("the pin carries an expiry");
+    assert!(
+        (written_at + DAY_MS - 5_000..=now_ms() + DAY_MS).contains(&expiry),
+        "a pin expires a day after it was recorded, not at {expiry}"
+    );
+
+    // A later record renews the expiry, and replaces what was recorded.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    before
+        .record("sess-shared", "member", 10, OffsetDateTime::now_utc())
+        .await;
+    let renewed = server.expiry_ms(key).expect("the pin is kept");
+    assert!(
+        renewed >= expiry + 1_000,
+        "the record moved the expiry on: {renewed} after {expiry}"
+    );
+    assert_eq!(
+        before.pinned("sess-shared", &worth, now).await,
+        None,
+        "ten cache tokens replaced two thousand: no longer worth a pin"
+    );
+
+    // The pool's cold window is read by whichever replica asks.
+    let cold = AffinityConfig {
+        sticky: true,
+        cold_after: Some(Duration::from_secs(300)),
+        ..Default::default()
+    };
+    let still_warm = OffsetDateTime::now_utc();
+    assert_eq!(
+        after
+            .pinned("sess-shared", &cold, still_warm)
+            .await
+            .as_deref(),
+        Some("member")
+    );
+    assert_eq!(
+        after
+            .pinned("sess-shared", &cold, still_warm + Duration::from_secs(301),)
+            .await,
+        None,
+        "past the cold window the session is not pinned"
+    );
 }
 
 #[tokio::test]

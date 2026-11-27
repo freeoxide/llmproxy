@@ -144,6 +144,19 @@ impl TestRedis {
                 (expiry.is_none_or(|at| now_ms() < at)).then(|| value.clone())
             })
     }
+
+    /// The unix-ms instant a live string key expires at, as `PEXPIRETIME`
+    /// reports it; `None` when the key is gone or never expires.
+    #[must_use]
+    pub fn expiry_ms(&self, key: &str) -> Option<u64> {
+        self.db
+            .strings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+            .and_then(|(_, expiry)| *expiry)
+    }
 }
 
 fn serve_connection(stream: TcpStream, db: &Arc<Db>) {

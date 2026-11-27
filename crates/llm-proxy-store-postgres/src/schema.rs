@@ -79,6 +79,13 @@ CREATE TABLE IF NOT EXISTS cooldowns (
     PRIMARY KEY (scope, name)
 );
 
+CREATE TABLE IF NOT EXISTS affinity_pins (
+    session      TEXT        NOT NULL PRIMARY KEY,
+    member       TEXT        NOT NULL,
+    last_served  TIMESTAMPTZ NOT NULL,
+    cache_tokens BIGINT      NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS usage_events (
     id          BIGSERIAL   PRIMARY KEY,
     appended_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -89,4 +96,5 @@ CREATE INDEX IF NOT EXISTS admission_minutes_minute_idx ON admission_minutes (mi
 CREATE INDEX IF NOT EXISTS admission_days_day_idx ON admission_days (day);
 CREATE INDEX IF NOT EXISTS admission_leases_created_at_idx ON admission_leases (created_at);
 CREATE INDEX IF NOT EXISTS admission_windows_bucket_end_idx ON admission_windows (bucket_end);
+CREATE INDEX IF NOT EXISTS affinity_pins_last_served_idx ON affinity_pins (last_served);
 "#;

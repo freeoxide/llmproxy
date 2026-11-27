@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use llm_proxy_core::{AffinityConfig, AppConfig, ProviderRegistry, ProviderRouteKind, RetryConfig};
 use llm_proxy_protocol::core::{CoreEvent, CoreRequest, CoreResponse};
 use secrecy::SecretString;
+use time::OffsetDateTime;
 
 use crate::catalog::ModelCatalogService;
 
@@ -32,7 +33,7 @@ fn single_attempt() -> RetryConfig {
     }
 }
 use crate::error::EngineError;
-use crate::health::AffinityTable;
+use crate::health::Affinity;
 
 /// Resolves a route to a plan of candidate targets (pipeline slot 3). The
 /// default implementation is the TOML/config-loaded [`ProviderRegistry`]
@@ -122,7 +123,7 @@ impl Debug for ResolvedTarget {
 pub struct RegistryRouter {
     registry: Arc<ProviderRegistry>,
     catalogs: Arc<ModelCatalogService>,
-    affinity: Option<Arc<AffinityTable>>,
+    affinity: Option<Arc<dyn Affinity>>,
 }
 
 impl RegistryRouter {
@@ -164,10 +165,10 @@ impl RegistryRouter {
         }
     }
 
-    /// Give the router the shared affinity table, so a session pinned to a
-    /// pool member is tried first while that member is healthy.
+    /// Give the router the shared pin store, so a session a sticky pool
+    /// holds to a member is tried on that member first.
     #[must_use]
-    pub fn with_affinity(mut self, affinity: Arc<AffinityTable>) -> Self {
+    pub fn with_affinity(mut self, affinity: Arc<dyn Affinity>) -> Self {
         self.affinity = Some(affinity);
         self
     }
@@ -194,8 +195,10 @@ impl Router for RegistryRouter {
                 affinity: pool.affinity.clone(),
             };
             if pool.affinity.sticky
-                && let (Some(table), Some(session)) = (&self.affinity, query.session_id)
-                && let Some(pinned) = table.pinned_provider(session)
+                && let (Some(affinity), Some(session)) = (&self.affinity, query.session_id)
+                && let Some(pinned) = affinity
+                    .pinned(session, &pool.affinity, OffsetDateTime::now_utc())
+                    .await
             {
                 plan.candidates
                     .sort_by_key(|candidate| u8::from(candidate.target.provider_name != pinned));

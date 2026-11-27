@@ -13,9 +13,12 @@ What the proxy stores, where, and for how long. Prompts and responses are
 | Response bytes | No | — | — |
 | Body digests | SHA-256 of the raw request body, on ledger rows | with the row | with the row |
 | Caller identity | Key id or `"anonymous"`, on ledger rows | with the row | with the row |
+| Session id | The `x-claude-code-session-id` header or the request's `metadata.user_id`, on the ledger row of each request that carries either | with the row | with the row |
+| Session pins | Session id, pool member, the time of the member's last answer and the cache token count it reported; only for a pool with `affinity.sticky = true` | In process memory, at most 4096, oldest dropped first; nothing on disk | Until dropped; kept across a hot reload, gone at a restart |
 
 The ledger never carries prompt or response content: rows hold digests,
-token counts, costs, model names and error kinds. A test
+token counts, costs, model names, error kinds and the session id the client
+sent, when it sent one. A test
 (`cache_and_dedup::with_every_opt_in_off_nothing_is_stored_and_every_request_runs`)
 asserts that no recorded row contains prompt or response text.
 
@@ -117,21 +120,25 @@ features)
   per-caller request counts, token reservations, micro-USD spend and
   reservations, in-flight slot counts, lease records (caller, member,
   model, reserved amounts, and the budget windows a lease holds),
-  cooldown reset times, and usage events as JSON (the same ledger rows,
-  no prompt or response bytes). A budget window adds its own counters,
+  cooldown reset times, session pins (session id, member name, the time
+  the member last served the session and the cache token count that answer
+  reported), and usage events as JSON (the same ledger rows, no prompt or
+  response bytes). A budget window adds its own counters,
   keyed by caller, window, bucket and, for a model-scoped window, the
   model globs from the key's configuration. In Redis the counters that hold
   reservations also list the leases holding in them, with their reserved
   amounts. No prompt or response content crosses this seam; the body digest
   is the only body derivative.
 - **Where:** the configured Redis (keyed under the shared prefix; keys
-  expire on their window TTLs, leases after 1h) or Postgres (the
-  replica schema; window rows are purged on a timer).
+  expire on their window TTLs, leases after 1h, pins 24h after their last
+  record) or Postgres (the replica schema; window rows and pins are purged
+  on a timer).
 - **Retention:** budget-window rows live as long as their window plus 48 h
   for late settlements (a week's for 7 days and 48 h, a month's for its
   length and 48 h; in Redis the list of leases holding in one, an hour
-  longer); minute rows live two minutes past their minute and day rows
-  48 h; usage events live until the operator drains or drops them.
+  longer); minute rows live two minutes past their minute, day rows
+  48 h and session pins 24 h past the member's last answer; usage events
+  live until the operator drains or drops them.
 - **Leases never settled** (a crashed replica): Postgres releases what a
   lease held when the purge drops it, an hour after it was made. In Redis
   the lease record expires after 1h; a budget window then takes the

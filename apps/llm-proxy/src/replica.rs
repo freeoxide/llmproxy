@@ -1,9 +1,9 @@
 //! Replica-store wiring (plan 09 step 1, audit conflict 13): when
-//! `[replica]` is configured, the daemon's admission step, cooldown view
-//! and usage feed move to the shared store, so every replica pointing at
-//! it enforces one policy. The optional crates are behind cargo features;
-//! a configured `[replica]` in a build without the matching feature is a
-//! startup error, never a silent single-node fallback.
+//! `[replica]` is configured, the daemon's admission step, cooldown view,
+//! session pins and usage feed move to the shared store, so every replica
+//! pointing at it enforces one policy. The optional crates are behind cargo
+//! features; a configured `[replica]` in a build without the matching
+//! feature is a startup error, never a silent single-node fallback.
 
 use anyhow::Result;
 use llm_proxy_core::{AppConfig, ProviderRegistry, ReplicaBackend};
@@ -63,8 +63,8 @@ pub async fn apply_replica(
 }
 
 /// The Redis arm of [`apply_replica`]: shared admission (over the store's
-/// own counters), cooldowns and usage feed, plus the rules-rebuild
-/// installer the managed-key refresh swaps in.
+/// own counters), cooldowns, session pins and usage feed, plus the
+/// rules-rebuild installer the managed-key refresh swaps in.
 #[cfg(feature = "store-redis")]
 async fn redis_replica(
     url: &str,
@@ -84,16 +84,18 @@ async fn redis_replica(
         store.clone(),
     );
     let cooldowns = Arc::new(llm_proxy_store_redis::RedisCooldowns::new(store.clone()));
+    let affinity = Arc::new(llm_proxy_store_redis::RedisAffinity::new(store.clone()));
     let bus = Arc::new(llm_proxy_store_redis::RedisEventBus::new(
         store.clone(),
         "usage",
     ));
     tracing::info!(
         prefix = %prefix,
-        "replica mode: admission, cooldowns and usage shared through Redis"
+        "replica mode: admission, cooldowns, session pins and usage shared through Redis"
     );
     let state = install_replica_admission(state, pair, admission)
         .with_cooldowns(cooldowns)
+        .with_affinity(affinity)
         .with_event_bus(bus);
     let installer = replica_admission_installer(state.clone(), move |auth, providers| {
         llm_proxy_store_redis::replica_admission_over_config(auth, providers, store.clone())
@@ -124,12 +126,18 @@ async fn postgres_replica(
     let cooldowns = Arc::new(llm_proxy_store_postgres::PostgresCooldowns::new(
         store.clone(),
     ));
+    let affinity = Arc::new(llm_proxy_store_postgres::PostgresAffinity::new(
+        store.clone(),
+    ));
     let bus = Arc::new(llm_proxy_store_postgres::PostgresEventBus::new(
         store.clone(),
     ));
-    tracing::info!("replica mode: admission, cooldowns and usage shared through Postgres");
+    tracing::info!(
+        "replica mode: admission, cooldowns, session pins and usage shared through Postgres"
+    );
     let state = install_replica_admission(state, pair, admission)
         .with_cooldowns(cooldowns)
+        .with_affinity(affinity)
         .with_event_bus(bus);
     let installer = replica_admission_installer(state.clone(), move |auth, providers| {
         llm_proxy_store_postgres::replica_admission_over_config(auth, providers, store.clone())
@@ -175,8 +183,8 @@ fn replica_admission_installer<
     })
 }
 
-/// The Postgres store keeps stale window rows until purged; a timer bounds
-/// them (Redis keys expire on their own TTLs).
+/// The Postgres store keeps stale window rows and session pins until
+/// purged; a timer bounds them (Redis keys expire on their own TTLs).
 #[cfg(feature = "store-postgres")]
 fn spawn_purge_timer(store: llm_proxy_store_postgres::PostgresStore) {
     tokio::spawn(async move {

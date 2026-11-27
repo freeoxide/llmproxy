@@ -1,12 +1,13 @@
 //! Replica-shared proxy state in Redis (plan 09 step 1, audit conflict
-//! 13): the admission counters, upstream cooldowns and usage events of
-//! every instance that points at the same Redis, so two replicas enforce
-//! one budget between them.
+//! 13): the admission counters, upstream cooldowns, sticky-session pins and
+//! usage events of every instance that points at the same Redis, so two
+//! replicas enforce one budget between them.
 //!
 //! Everything here implements an engine trait —
 //! [`AdmissionBackend`](llm_proxy_engine::AdmissionBackend) through
 //! [`RedisAdmissionBackend`], [`Cooldowns`](llm_proxy_engine::Cooldowns)
-//! through [`RedisCooldowns`], and
+//! through [`RedisCooldowns`], [`Affinity`](llm_proxy_engine::Affinity)
+//! through [`RedisAffinity`], and
 //! [`EventBus`](llm_proxy_storage::EventBus) through [`RedisEventBus`] —
 //! so the rules (allowlists, estimates, statuses) stay in the engine and
 //! no second admission policy exists. Use [`replica_admission`] to build
@@ -48,6 +49,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+mod affinity;
 mod cooldowns;
 mod event_bus;
 
@@ -58,6 +60,7 @@ mod event_bus;
 #[cfg(feature = "test-server")]
 pub mod test_server;
 
+pub use affinity::RedisAffinity;
 pub use cooldowns::RedisCooldowns;
 pub use event_bus::RedisEventBus;
 

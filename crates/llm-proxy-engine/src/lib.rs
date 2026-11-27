@@ -73,7 +73,7 @@ pub use error::{
 };
 pub use error_policy::{STATUS_POLICY, StatusCodePolicy, policy_for};
 pub use headers::select_forwarded_headers;
-pub use health::{AffinityTable, CooldownStore, Cooldowns};
+pub use health::{Affinity, AffinityPin, AffinityTable, CooldownStore, Cooldowns};
 pub use traits::{
     Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, AllowAllAdmission, Cache,
     CacheEntry, CacheKey, ConfigCredentialSource, ConfigSource, CredentialFeedback, CredentialPick,
@@ -159,8 +159,10 @@ pub(crate) struct EngineInner {
     /// [`Cooldowns`] trait since plan 09, so a replica deployment can hold
     /// one cooldown view across instances.
     pub(crate) health: Arc<dyn Cooldowns>,
-    /// Sticky-session pins (plan 04 step 10).
-    pub(crate) affinity: Arc<AffinityTable>,
+    /// Sticky-session pins (plan 04 step 10), behind the [`Affinity`] trait
+    /// so an engine rebuilt at a reload, or a replica deployment, keeps the
+    /// pins the last engine made.
+    pub(crate) affinity: Arc<dyn Affinity>,
     /// The turn and running weights of pools routed `rotate` or `weighted`
     /// (plan 04 step 4).
     pub(crate) ordering: ordering::OrderingState,
@@ -350,6 +352,7 @@ pub struct EngineBuilder {
     metrics: Option<Arc<Metrics>>,
     counter: Option<Counter>,
     cooldowns: Option<Arc<dyn Cooldowns>>,
+    affinity: Option<Arc<dyn Affinity>>,
 }
 
 impl EngineBuilder {
@@ -398,6 +401,7 @@ impl EngineBuilder {
             metrics: None,
             counter: None,
             cooldowns: None,
+            affinity: None,
         }
     }
 
@@ -514,6 +518,15 @@ impl EngineBuilder {
         self
     }
 
+    /// Provide the pin store (plan 04 step 10): the local
+    /// [`AffinityTable`] by default, or one shared store, so pins made by
+    /// the engine a reload replaces, or by another replica, still hold.
+    #[must_use]
+    pub fn affinity(mut self, affinity: Arc<dyn Affinity>) -> Self {
+        self.affinity = Some(affinity);
+        self
+    }
+
     /// Assemble the engine.
     ///
     /// # Errors
@@ -534,7 +547,9 @@ impl EngineBuilder {
         let health = self
             .cooldowns
             .unwrap_or_else(|| Arc::new(CooldownStore::new()));
-        let affinity = Arc::new(AffinityTable::default());
+        let affinity = self
+            .affinity
+            .unwrap_or_else(|| Arc::new(AffinityTable::default()));
         let idempotency = self
             .config
             .load()

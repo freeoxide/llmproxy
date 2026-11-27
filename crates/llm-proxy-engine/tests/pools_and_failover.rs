@@ -24,8 +24,8 @@ use llm_proxy_core::{
     ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
 use llm_proxy_engine::{
-    ClientDialect, CooldownStore, Cooldowns, Engine, EngineBuilder, EngineError, EngineRequest,
-    MemoryCache,
+    Affinity, AffinityTable, ClientDialect, CooldownStore, Cooldowns, Engine, EngineBuilder,
+    EngineError, EngineRequest, MemoryCache,
 };
 use llm_proxy_protocol::core::{
     CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
@@ -1188,6 +1188,7 @@ async fn sticky_affinity_pins_a_session_to_the_member_that_served_it() {
             AffinityConfig {
                 sticky: true,
                 on_conflict: AffinityConflictPolicy::Strip,
+                ..Default::default()
             },
         )],
     );
@@ -1283,6 +1284,7 @@ async fn refuse_policy_fails_the_switch_instead_of_serving_elsewhere() {
             AffinityConfig {
                 sticky: true,
                 on_conflict: AffinityConflictPolicy::Refuse,
+                ..Default::default()
             },
         )],
     );
@@ -1334,6 +1336,7 @@ async fn refuse_policy_holds_when_the_pinned_member_is_already_cooling() {
             AffinityConfig {
                 sticky: true,
                 on_conflict: AffinityConflictPolicy::Refuse,
+                ..Default::default()
             },
         )],
     );
@@ -1512,12 +1515,42 @@ fn strict_pool() -> PoolConfig {
         AffinityConfig {
             sticky: true,
             on_conflict: AffinityConflictPolicy::Refuse,
+            ..Default::default()
         },
     )
 }
 
 fn with_session(route: &str, session: &str) -> EngineRequest {
     let mut request = engine_request(route, false);
+    request
+        .inbound
+        .headers
+        .insert("x-claude-code-session-id".to_owned(), session.to_owned());
+    request
+}
+
+/// A request to `route` that carries `session` and says `prompt`, in its
+/// body too, which [`upstream_by_prompt`] reads.
+fn session_saying(route: &str, prompt: &str, session: &str, stream: bool) -> EngineRequest {
+    let mut request = EngineRequest::new(
+        route,
+        ProviderRouteKind::Messages,
+        ClientDialect::Anthropic,
+        core_request(stream, prompt),
+        llm_proxy_engine::InboundRequest {
+            auth: None,
+            headers: Default::default(),
+            wire: ClientWireRequest::new(
+                ClientWireFormat::AnthropicMessages,
+                serde_json::json!({
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
+                }),
+            ),
+        },
+    )
+    .with_request_id("req-plan04")
+    .with_body_hash("hash");
     request
         .inbound
         .headers
@@ -1579,6 +1612,7 @@ async fn a_non_sticky_pool_does_not_pin_the_session() {
                 AffinityConfig {
                     sticky: false,
                     on_conflict: AffinityConflictPolicy::Strip,
+                    ..Default::default()
                 },
             ),
             strict_pool(),
@@ -2772,6 +2806,7 @@ async fn a_pinned_session_stays_on_its_member_under_rotate() {
         pool.affinity = AffinityConfig {
             sticky: true,
             on_conflict,
+            ..Default::default()
         };
         let (engine, _) = build_engine_on(
             members,
@@ -2836,6 +2871,7 @@ async fn a_pinned_session_on_a_weighted_pool_fails_over_to_the_rounds_pick() {
     pool.affinity = AffinityConfig {
         sticky: true,
         on_conflict: AffinityConflictPolicy::Strip,
+        ..Default::default()
     };
     let (engine, bus) = build_engine(
         vec![
@@ -2897,6 +2933,7 @@ async fn a_pin_does_not_reach_a_rotate_pool_that_is_not_sticky() {
     maker.affinity = AffinityConfig {
         sticky: true,
         on_conflict: AffinityConflictPolicy::Strip,
+        ..Default::default()
     };
     let loose = routed(
         "loose",
@@ -2929,6 +2966,269 @@ async fn a_pin_does_not_reach_a_rotate_pool_that_is_not_sticky() {
         served,
         ["from-a", "from-b", "from-a", "from-b"],
         "a pin made by another pool does not hold the session here"
+    );
+}
+
+/// An answer from `tag` whose report of the prompt cache follows what the
+/// request says: 2000 tokens read to `cached`, 1500 written to `written`,
+/// no cache count at all to `plain` (which reports 9000 plain input
+/// tokens), and 10 read to anything else.
+fn answered_by_prompt(tag: &str, body: &[u8]) -> axum::response::Response {
+    let prompt = String::from_utf8_lossy(body);
+    let (read, written, input) = if prompt.contains("plain") {
+        (serde_json::Value::Null, serde_json::Value::Null, 9000)
+    } else if prompt.contains("cached") {
+        (serde_json::json!(2000), serde_json::Value::Null, 10)
+    } else if prompt.contains("written") {
+        (serde_json::Value::Null, serde_json::json!(1500), 10)
+    } else {
+        (serde_json::json!(10), serde_json::Value::Null, 10)
+    };
+    serde_json::json!({
+        "id": format!("msg_{tag}"),
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": format!("from-{tag}")}],
+        "model": "claude-sonnet-4-6",
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {
+            "input_tokens": input,
+            "output_tokens": 4,
+            "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": written,
+        },
+    })
+    .to_string()
+    .into_response()
+}
+
+/// An upstream that names its member in its answer and answers 500 while
+/// the request says `down-{tag}`.
+fn upstream_by_prompt(tag: &'static str) -> Router {
+    Router::new().route(
+        "/{*path}",
+        post(move |body: axum::body::Bytes| async move {
+            if String::from_utf8_lossy(&body).contains(&format!("down-{tag}")) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"error":"warming up"}"#.to_owned(),
+                )
+                    .into_response();
+            }
+            answered_by_prompt(tag, &body)
+        }),
+    )
+}
+
+/// The members `a` and `b` and the pool `worth` over them, in that order:
+/// `a` answers as [`upstream_by_prompt`] does and `b` through `router`. A
+/// member that answered 500 is back 80 ms later, and a request that says
+/// `down-a` reaches `b`.
+async fn worth_pool(router: Router, affinity: AffinityConfig) -> (Vec<ProviderConfig>, PoolConfig) {
+    let a = spawn_upstream(upstream_by_prompt("a")).await;
+    let b = spawn_upstream(router).await;
+    (
+        vec![member("a", a, None), member("b", b, None)],
+        pool(
+            "worth",
+            vec!["a", "b"],
+            one_attempt(Duration::from_millis(80)),
+            affinity,
+        ),
+    )
+}
+
+/// An engine over [`worth_pool`] with `b` answering through `router`: the
+/// engine and the cooldown store a test waits a member's cooldown out on.
+async fn worth_engine_over(
+    router: Router,
+    affinity: AffinityConfig,
+) -> (Engine, Arc<CooldownStore>) {
+    let (members, pool) = worth_pool(router, affinity).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, _) = build_engine_on(
+        members,
+        vec![pool],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+    (engine, cooldowns)
+}
+
+/// [`worth_engine_over`] with both members answering from the prompt, the
+/// pool pinned from `threshold` cache tokens for `cold_after`.
+async fn worth_engine(
+    threshold: Option<u64>,
+    cold_after: Option<Duration>,
+) -> (Engine, Arc<CooldownStore>) {
+    worth_engine_over(
+        upstream_by_prompt("b"),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: threshold,
+            cold_after,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_session_is_pinned_only_once_its_cache_is_worth_it() {
+    let (engine, cooldowns) = worth_engine(Some(1024), None).await;
+    let session = |prompt: &str| session_saying("worth", prompt, "sess-worth", false);
+
+    // b answers twice, once with ten cache tokens read and once with none:
+    // neither is worth a pin, so once a is back the session follows the
+    // configured order to it.
+    for prompt in ["down-a hello", "down-a plain"] {
+        let served = engine.execute(session(prompt)).await.expect("served");
+        assert_eq!(response_text(&served), "from-b", "{prompt}");
+    }
+    await_cooldown(&cooldowns, "a").await;
+    let unpinned = engine.execute(session("hello")).await.expect("served");
+    assert_eq!(
+        response_text(&unpinned),
+        "from-a",
+        "input tokens and a few cache tokens do not pin a session"
+    );
+
+    // b's next answer reads 2000 tokens from its cache.
+    let cached = engine
+        .execute(session("down-a cached"))
+        .await
+        .expect("served");
+    assert_eq!(response_text(&cached), "from-b");
+    await_cooldown(&cooldowns, "a").await;
+    let pinned = engine.execute(session("hello")).await.expect("served");
+    assert_eq!(
+        response_text(&pinned),
+        "from-b",
+        "the session stays on the member its cache is worth a pin to"
+    );
+}
+
+#[tokio::test]
+async fn a_cache_write_counts_towards_the_threshold() {
+    let (engine, cooldowns) = worth_engine(Some(1024), None).await;
+
+    // b's answer wrote 1500 tokens to its cache and read none: a first
+    // turn, whose cache the next one would read.
+    let written = engine
+        .execute(session_saying(
+            "worth",
+            "down-a written",
+            "sess-written",
+            false,
+        ))
+        .await
+        .expect("served by b");
+    assert_eq!(response_text(&written), "from-b");
+    await_cooldown(&cooldowns, "a").await;
+    let next = engine
+        .execute(session_saying("worth", "hello", "sess-written", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&next),
+        "from-b",
+        "cache written counts like cache read"
+    );
+}
+
+#[tokio::test]
+async fn a_pin_lapses_when_the_session_goes_cold() {
+    let (engine, cooldowns) = worth_engine(None, Some(Duration::from_millis(300))).await;
+    let session = |prompt: &str| session_saying("worth", prompt, "sess-cold", false);
+
+    let first = engine
+        .execute(session("down-a"))
+        .await
+        .expect("served by b");
+    assert_eq!(response_text(&first), "from-b");
+    await_cooldown(&cooldowns, "a").await;
+    let warm = engine.execute(session("hello")).await.expect("served");
+    assert_eq!(
+        response_text(&warm),
+        "from-b",
+        "inside the window the session stays on its member"
+    );
+
+    // 400 ms with no request from the session: past its window.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let cold = engine.execute(session("hello")).await.expect("served");
+    assert_eq!(
+        response_text(&cold),
+        "from-a",
+        "a cold session follows the configured order again"
+    );
+
+    // The next answer is worth a new pin.
+    let again = engine
+        .execute(session("down-a"))
+        .await
+        .expect("served by b");
+    assert_eq!(response_text(&again), "from-b");
+    await_cooldown(&cooldowns, "a").await;
+    let repinned = engine.execute(session("hello")).await.expect("served");
+    assert_eq!(response_text(&repinned), "from-b", "and pins again");
+}
+
+#[tokio::test]
+async fn a_pin_made_on_one_engine_holds_on_another_over_the_same_table() {
+    let (members, pool) = worth_pool(
+        upstream_by_prompt("b"),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+    let registry =
+        Arc::new(ProviderRegistry::from_parts(members, vec![pool]).expect("registry with pools"));
+    let affinity = Arc::new(AffinityTable::default());
+    let build = || {
+        EngineBuilder::new(test_config())
+            .providers(Arc::clone(&registry))
+            .affinity(Arc::clone(&affinity) as Arc<dyn Affinity>)
+            .build()
+            .expect("engine builds")
+    };
+    let before = build();
+    let after = build();
+
+    let pinned = before
+        .execute(session_saying(
+            "worth",
+            "down-a cached",
+            "sess-rebuilt",
+            false,
+        ))
+        .await
+        .expect("served by b");
+    assert_eq!(response_text(&pinned), "from-b");
+
+    // The second engine's cooldowns start empty, so a is its first
+    // candidate: only the pin keeps the session on b.
+    let session = after
+        .execute(session_saying("worth", "hello", "sess-rebuilt", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&session),
+        "from-b",
+        "the pin holds on a rebuilt engine"
+    );
+    let anonymous = after
+        .execute(engine_request("worth", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&anonymous),
+        "from-a",
+        "a request without the session takes the order"
     );
 }
 
@@ -3147,6 +3447,7 @@ async fn a_pinned_session_stays_on_its_member_in_a_stream_under_rotate() {
         pool.affinity = AffinityConfig {
             sticky: true,
             on_conflict,
+            ..Default::default()
         };
         let (engine, _) = build_engine_on(
             vec![member("a", a, None), member("b", b, None)],
@@ -3191,6 +3492,224 @@ async fn a_pinned_session_stays_on_its_member_in_a_stream_under_rotate() {
             "{on_conflict:?}: streams without a session keep taking the pool's turns in order"
         );
     }
+}
+
+/// A stream's `message_start`: seven input tokens and nothing of the
+/// prompt cache.
+const STREAM_START: &str = r#"{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}}"#;
+/// A `message_delta` reporting 2000 tokens read from the prompt cache, and
+/// no stop reason.
+const CACHED_DELTA: &str = r#"{"type":"message_delta","delta":{"stop_reason":null,"stop_sequence":null},"usage":{"input_tokens":7,"output_tokens":1,"cache_read_input_tokens":2000}}"#;
+const STREAM_STOP: &str = r#"{"type":"message_stop"}"#;
+
+/// One event of an Anthropic stream.
+fn sse_event(name: &'static str, data: &'static str) -> Result<Event, std::convert::Infallible> {
+    Ok(Event::default().event(name).data(data))
+}
+
+/// The events one stream of a [`stream_member`] answers with.
+type StreamEvents = futures::stream::BoxStream<'static, Result<Event, std::convert::Infallible>>;
+
+/// A member that answers a stream with what `events` yields when asked, and
+/// anything else like [`upstream_by_prompt`] does for `b`.
+fn stream_member(events: impl Fn() -> StreamEvents + Send + Sync + 'static) -> Router {
+    let events: Arc<dyn Fn() -> StreamEvents + Send + Sync> = Arc::new(events);
+    Router::new().route("/{*path}", post(stream_answer).with_state(events))
+}
+
+async fn stream_answer(
+    axum::extract::State(events): axum::extract::State<Arc<dyn Fn() -> StreamEvents + Send + Sync>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    if !asks_for_stream(&body) {
+        return answered_by_prompt("b", &body);
+    }
+    sse(events())
+}
+
+/// An SSE stream that opens on a `message_delta` reporting 2000 tokens read
+/// from the prompt cache, then stays open.
+fn upstream_stream_head_usage() -> Router {
+    stream_member(|| {
+        futures::stream::iter([sse_event("message_delta", CACHED_DELTA)])
+            .chain(futures::stream::pending())
+            .boxed()
+    })
+}
+
+/// An SSE stream that opens on a `message_start` reporting no cache, and
+/// once `release` is notified goes on to a `message_delta` reporting 2000
+/// tokens read from the prompt cache, then its terminal.
+fn upstream_stream_final_usage(release: Arc<tokio::sync::Notify>) -> Router {
+    stream_member(move || {
+        let release = Arc::clone(&release);
+        let rest = futures::stream::once(async move {
+            release.notified().await;
+            sse_event("message_delta", CACHED_DELTA)
+        })
+        .chain(futures::stream::iter([sse_event(
+            "message_stop",
+            STREAM_STOP,
+        )]));
+        futures::stream::iter([sse_event("message_start", STREAM_START)])
+            .chain(rest)
+            .boxed()
+    })
+}
+
+/// An SSE stream that opens on a `message_start` reporting no cache, then
+/// reports 2000 tokens read from the prompt cache, and ends without a
+/// terminal event.
+fn upstream_stream_cut_after_usage() -> Router {
+    stream_member(|| {
+        futures::stream::iter([
+            sse_event("message_start", STREAM_START),
+            sse_event("message_delta", CACHED_DELTA),
+        ])
+        .boxed()
+    })
+}
+
+fn sse(
+    events: impl futures::Stream<Item = Result<Event, std::convert::Infallible>> + Send + 'static,
+) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Sse::new(events),
+    )
+        .into_response()
+}
+
+/// Whether an Anthropic request body asks for a stream.
+fn asks_for_stream(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|request| request.get("stream").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn a_stream_pins_with_the_usage_its_head_reported() {
+    let (engine, cooldowns) = worth_engine_over(
+        upstream_stream_head_usage(),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // a's 500 sends the session's stream to b, whose head reports 2000
+    // cache tokens. The stream then stays open, so nothing but the commit
+    // could have recorded the pin.
+    let _open = engine
+        .execute_stream(session_saying("worth", "down-a", "sess-head", true))
+        .await
+        .expect("the stream fails over to b and commits");
+    await_cooldown(&cooldowns, "a").await;
+    let served = engine
+        .execute(session_saying("worth", "hello", "sess-head", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&served),
+        "from-b",
+        "a stream pins with the usage its head reported"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_pins_with_the_usage_its_final_frame_reported() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (engine, cooldowns) = worth_engine_over(
+        upstream_stream_final_usage(Arc::clone(&release)),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // b's head reports no usage: with the stream still open the session
+    // follows the configured order, a being back.
+    let stream = engine
+        .execute_stream(session_saying("worth", "down-a", "sess-final", true))
+        .await
+        .expect("the stream fails over to b and commits");
+    assert!(
+        stream
+            .head
+            .iter()
+            .all(|event| !matches!(event, CoreEvent::UsageDelta { .. })),
+        "the head reports no usage"
+    );
+    await_cooldown(&cooldowns, "a").await;
+    let open = engine
+        .execute(session_saying("worth", "hello", "sess-final", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&open),
+        "from-a",
+        "until the stream reports usage the session is not pinned"
+    );
+
+    // The final frame reports 2000 cache tokens.
+    release.notify_one();
+    stream_text(stream).await;
+    let closed = engine
+        .execute(session_saying("worth", "hello", "sess-final", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&closed),
+        "from-b",
+        "a stream pins with the usage its final frame reported"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_fails_after_reporting_usage_still_pins_with_it() {
+    let (engine, cooldowns) = worth_engine_over(
+        upstream_stream_cut_after_usage(),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // b's stream reports 2000 cache tokens, then ends without a terminal
+    // event.
+    let stream = engine
+        .execute_stream(session_saying("worth", "down-a", "sess-cut", true))
+        .await
+        .expect("the stream fails over to b and commits");
+    let mut events = stream.head;
+    let mut tail = stream.tail;
+    while let Some(event) = tail.next().await {
+        events.push(event);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::Error { .. })),
+        "the stream ends in an in-band error"
+    );
+    await_cooldown(&cooldowns, "a").await;
+    let served = engine
+        .execute(session_saying("worth", "hello", "sess-cut", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&served),
+        "from-b",
+        "the usage a failed stream reported still pins the session"
+    );
 }
 
 /// The member `request`'s answer names, a stream read to its end.

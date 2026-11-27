@@ -117,6 +117,33 @@ Add pools, retries and failover on top of the routing decision in the
   `a_direct_route_does_not_pin_the_session`,
   `refuse_policy_holds_when_the_pinned_member_is_already_cooling`). A
   provider switch strips provider-bound state (`strip_provider_bound_state`).
+- `sticky = true` alone pins on the first response, for as long as the
+  table keeps the pin. `[pool.affinity]` has two settings that change
+  when a pin starts and when it ends: `pin_after_cache_tokens` pins a
+  session only once its response reports that many prompt cache tokens,
+  read or written (plain input tokens never count), and `cold_after`
+  lapses a pin that long after its member last served the session
+  (`a_session_is_pinned_only_once_its_cache_is_worth_it`,
+  `a_cache_write_counts_towards_the_threshold`,
+  `a_pin_lapses_when_the_session_goes_cold`). A request records its pin
+  from its response's usage; a stream records at commit from its head's
+  usage and again at its end from its final usage, on a clean end and on a
+  failed one that reported usage, and each record replaces the last, so a
+  session that fails over follows the member that now holds its cache
+  (`a_stream_pins_with_the_usage_its_head_reported`,
+  `a_stream_pins_with_the_usage_its_final_frame_reported`,
+  `a_stream_that_fails_after_reporting_usage_still_pins_with_it`), all in
+  `crates/llm-proxy-engine/tests/pools_and_failover.rs`. A pool with
+  `on_conflict = "refuse"` cannot carry either setting, and zero is
+  refused for both
+  (`refuse_with_a_threshold_or_a_cold_window_is_a_config_error`,
+  `a_zero_threshold_or_a_zero_cold_window_is_rejected`). Pins sit behind
+  the `Affinity` trait: the server's state holds the table, so an engine
+  rebuilt at a hot reload keeps them
+  (`an_engine_rebuilt_by_the_state_keeps_the_sessions_pinned`), and the
+  replica stores keep them across a restart
+  (`a_pin_recorded_by_one_replica_holds_on_another_and_is_kept_for_a_day`
+  in `crates/llm-proxy-store-redis/tests/replica_state.rs`).
 - A pool's `strategy` picks the member a request starts on: `ordered` (the
   default: the failover order), `rotate` (each request starts one healthy
   member further along) or `weighted` (smooth weighted round robin by each

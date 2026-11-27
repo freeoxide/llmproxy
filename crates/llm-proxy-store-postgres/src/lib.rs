@@ -1,12 +1,13 @@
 //! Replica-shared proxy state in Postgres (plan 09 step 1, audit conflict
-//! 13): the admission counters, upstream cooldowns and usage events of
-//! every instance that points at the same database, so two replicas
-//! enforce one budget between them.
+//! 13): the admission counters, upstream cooldowns, sticky-session pins and
+//! usage events of every instance that points at the same database, so two
+//! replicas enforce one budget between them.
 //!
 //! Everything here implements an engine trait —
 //! [`AdmissionBackend`](llm_proxy_engine::AdmissionBackend) through
 //! [`PostgresAdmissionBackend`], [`Cooldowns`](llm_proxy_engine::Cooldowns)
-//! through [`PostgresCooldowns`], and
+//! through [`PostgresCooldowns`], [`Affinity`](llm_proxy_engine::Affinity)
+//! through [`PostgresAffinity`], and
 //! [`EventBus`](llm_proxy_storage::EventBus) through
 //! [`PostgresEventBus`] — so the rules (allowlists, estimates, statuses)
 //! stay in the engine and no second admission policy exists. Use
@@ -45,10 +46,12 @@ use llm_proxy_engine::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+mod affinity;
 mod cooldowns;
 mod event_bus;
 mod schema;
 
+pub use affinity::PostgresAffinity;
 pub use cooldowns::PostgresCooldowns;
 pub use event_bus::PostgresEventBus;
 pub use schema::SCHEMA_SQL;
@@ -196,15 +199,15 @@ impl PostgresStore {
 
     /// Deletes window rows that can no longer be queried: minute rows
     /// older than two minutes, day rows older than one day, budget-window
-    /// rows whose bucket ended more than 48 hours ago, and leases older
-    /// than the lease TTL. An expired lease held in-flight slots, reserved
-    /// tokens and reserved budget until its owner died; deleting it
-    /// without releasing those would leak them permanently (after `cap`
-    /// crashed leases a member sits at its in-flight cap forever), so the
-    /// purge releases exactly what [`PostgresAdmissionBackend::settle`]
-    /// would have — in one transaction, locking the lease rows so a
-    /// concurrent settle of the same lease cannot double-release. Call on
-    /// a timer.
+    /// rows whose bucket ended more than 48 hours ago, session pins whose
+    /// member last served more than a day ago, and leases older than the
+    /// lease TTL. An expired lease held in-flight slots, reserved tokens and
+    /// reserved budget until its owner died; deleting it without releasing
+    /// those would leak them permanently (after `cap` crashed leases a
+    /// member sits at its in-flight cap forever), so the purge releases
+    /// exactly what [`PostgresAdmissionBackend::settle`] would have — in one
+    /// transaction, locking the lease rows so a concurrent settle of the
+    /// same lease cannot double-release. Call on a timer.
     ///
     /// # Errors
     ///
@@ -214,11 +217,14 @@ impl PostgresStore {
         let minute_cut = unix_minute(now) - 2;
         let today = now.date();
         let day_cut = pg_date(today.previous_day().unwrap_or(today));
-        let lease_cut = now
-            .checked_sub(time::Duration::seconds(
-                i64::try_from(LEASE_TTL.as_secs()).unwrap_or(i64::MAX),
+        let cut_off = |span: Duration| {
+            now.checked_sub(time::Duration::seconds(
+                i64::try_from(span.as_secs()).unwrap_or(i64::MAX),
             ))
-            .unwrap_or(now);
+            .unwrap_or(now)
+        };
+        let lease_cut = cut_off(LEASE_TTL);
+        let pin_cut = cut_off(PIN_TTL);
         let window_cut = now
             .unix_timestamp()
             .saturating_sub(i64::try_from(WINDOW_GRACE.as_secs()).unwrap_or(i64::MAX));
@@ -256,6 +262,13 @@ impl PostgresStore {
                 &[&window_cut],
             )
             .await?;
+        let total = total.saturating_add(rows);
+        let rows = client
+            .execute(
+                "DELETE FROM affinity_pins WHERE last_served < $1",
+                &[&pin_cut],
+            )
+            .await?;
         Ok(total.saturating_add(rows))
     }
 }
@@ -288,6 +301,10 @@ const LEASE_TTL: Duration = Duration::from_secs(3600);
 /// How long a budget window's counters outlive their bucket, so a late
 /// settlement still lands; the purge deletes them after it.
 const WINDOW_GRACE: Duration = Duration::from_secs(48 * 3600);
+
+/// How long a session pin outlives the member's last answer; the purge
+/// deletes it after that.
+const PIN_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// How a lease's window hold names what it holds, in `admission_lease_windows`.
 const METRIC_TOKENS: &str = "tokens";

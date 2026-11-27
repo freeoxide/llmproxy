@@ -21,16 +21,18 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use llm_proxy_core::{
-    KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy, WindowMetric,
+    AffinityConfig, KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy,
+    WindowMetric,
 };
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, Cooldowns, EngineError, KeyPolicy, LimitWindow,
-    Settlement, WindowRule,
+    Admission, AdmissionClaim, AdmissionOutcome, Affinity, Cooldowns, EngineError, KeyPolicy,
+    LimitWindow, Settlement, WindowRule,
 };
 use llm_proxy_protocol::core::ModelRef;
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived};
 use llm_proxy_store_postgres::{
-    PostgresAdmissionBackend, PostgresCooldowns, PostgresEventBus, PostgresStore, replica_admission,
+    PostgresAdmissionBackend, PostgresAffinity, PostgresCooldowns, PostgresEventBus, PostgresStore,
+    replica_admission,
 };
 use time::OffsetDateTime;
 
@@ -744,6 +746,64 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
     assert!(
         b.provider_available(&name, now + Duration::from_secs(31))
             .await
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn a_pin_recorded_by_one_replica_holds_on_another_until_the_purge_drops_it() {
+    // Two pools over one database: another replica, or this one after a
+    // restart.
+    let db = store().await;
+    let a = PostgresAffinity::new(db.clone());
+    let b = PostgresAffinity::new(store().await);
+    let now = OffsetDateTime::now_utc();
+    let stamp = now.unix_timestamp_nanos();
+    let session = format!("sess-{stamp}");
+    let stale = format!("sess-stale-{stamp}");
+    let worth = AffinityConfig {
+        sticky: true,
+        pin_after_cache_tokens: Some(1024),
+        ..Default::default()
+    };
+    let forever = AffinityConfig {
+        sticky: true,
+        ..Default::default()
+    };
+
+    assert_eq!(b.pinned(&session, &worth, now).await, None);
+    a.record(&session, "member", 2000, now).await;
+    assert_eq!(
+        b.pinned(&session, &worth, now).await.as_deref(),
+        Some("member"),
+        "the other replica holds the session to the member"
+    );
+    b.record(&session, "other", 10, now).await;
+    assert_eq!(
+        a.pinned(&session, &worth, now).await,
+        None,
+        "the later record replaced the pin: ten cache tokens are not worth one"
+    );
+    a.record(&session, "member", 2000, now).await;
+
+    // A pin whose member last served two days ago is gone after a purge;
+    // the fresh one stays.
+    a.record(&stale, "member", 0, now - Duration::from_secs(48 * 3600))
+        .await;
+    assert_eq!(
+        b.pinned(&stale, &forever, now).await.as_deref(),
+        Some("member")
+    );
+    db.purge_expired().await.expect("the purge runs");
+    assert_eq!(
+        b.pinned(&stale, &forever, now).await,
+        None,
+        "the purge dropped the stale pin"
+    );
+    assert_eq!(
+        b.pinned(&session, &worth, now).await.as_deref(),
+        Some("member"),
+        "a fresh pin stays"
     );
 }
 

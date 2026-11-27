@@ -552,6 +552,17 @@ pub struct AffinityConfig {
     /// What happens when the pinned member has to be switched away from.
     #[serde(default)]
     pub on_conflict: AffinityConflictPolicy,
+    /// Pin a session only once its last response reported this many prompt
+    /// cache tokens, read or written; a session below it follows the pool's
+    /// order like any other. Unset, the first response pins.
+    #[serde(default)]
+    pub pin_after_cache_tokens: Option<u64>,
+    /// How long after its member last served the session a pin holds; past
+    /// it the session follows the pool's order again until a response is
+    /// worth a new pin. Unset, a pin holds for as long as the table keeps
+    /// it.
+    #[serde(default, with = "humantime_serde::option")]
+    pub cold_after: Option<Duration>,
 }
 
 impl Default for AffinityConfig {
@@ -559,6 +570,8 @@ impl Default for AffinityConfig {
         Self {
             sticky: false,
             on_conflict: AffinityConflictPolicy::Strip,
+            pin_after_cache_tokens: None,
+            cold_after: None,
         }
     }
 }
@@ -3323,10 +3336,11 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
 }
 
 /// Validates one pool definition in isolation: non-empty name and members,
-/// no duplicate members, a valid retry ladder, and weights that name
-/// members and are set only under `strategy = "weighted"`. Membership and
-/// name collisions with providers are checked by [`validate_registry_pools`],
-/// which sees both sets.
+/// no duplicate members, a valid retry ladder, weights that name members
+/// and are set only under `strategy = "weighted"`, and affinity settings
+/// that are positive and unset under `on_conflict = "refuse"`. Membership
+/// and name collisions with providers are checked by
+/// [`validate_registry_pools`], which sees both sets.
 ///
 /// # Errors
 ///
@@ -3399,6 +3413,30 @@ pub(crate) fn validate_pool_config_against(
                 "weight of \"{member}\" must be at least 1"
             )));
         }
+    }
+    let affinity = &pool.affinity;
+    if affinity.on_conflict == AffinityConflictPolicy::Refuse {
+        let set = if affinity.pin_after_cache_tokens.is_some() {
+            Some("pin_after_cache_tokens")
+        } else {
+            affinity.cold_after.is_some().then_some("cold_after")
+        };
+        if let Some(setting) = set {
+            return Err(invalid(format!(
+                "affinity.{setting} is set, but a pool with affinity.on_conflict = \"refuse\" \
+                 keeps its sessions on their members for the whole session"
+            )));
+        }
+    }
+    if affinity.pin_after_cache_tokens == Some(0) {
+        return Err(invalid(
+            "affinity.pin_after_cache_tokens must be at least 1".to_owned(),
+        ));
+    }
+    if affinity.cold_after == Some(Duration::ZERO) {
+        return Err(invalid(
+            "affinity.cold_after must be longer than 0s".to_owned(),
+        ));
     }
     let retry = &pool.retry;
     if retry.max_attempts == 0 {
@@ -6713,5 +6751,52 @@ db_host = "postgres.example"
                 "every parse builds a fresh map, and all of them must name the same weight"
             );
         }
+    }
+
+    #[test]
+    fn refuse_with_a_threshold_or_a_cold_window_is_a_config_error() {
+        for (setting, value) in [("pin_after_cache_tokens", "1024"), ("cold_after", "\"5m\"")] {
+            let message = pool_problem(&format!(
+                "[pool.affinity]\nsticky = true\non_conflict = \"refuse\"\n{setting} = {value}\n"
+            ));
+            assert!(
+                message.contains(&format!("affinity.{setting}")) && message.contains("\"refuse\""),
+                "the error names the setting and why a refuse pool cannot have it: {message}"
+            );
+        }
+
+        let pooled = pool_file(
+            "[pool.affinity]\nsticky = true\npin_after_cache_tokens = 1024\ncold_after = \
+             \"5m\"\n",
+        )
+        .expect("under strip both settings parse");
+        assert_eq!(pooled.affinity.pin_after_cache_tokens, Some(1024));
+        assert_eq!(
+            pooled.affinity.cold_after,
+            Some(Duration::from_secs(5 * 60))
+        );
+        validate_pool_config(&pooled).expect("under strip both settings are valid");
+    }
+
+    #[test]
+    fn a_zero_threshold_or_a_zero_cold_window_is_rejected() {
+        assert!(
+            pool_problem("[pool.affinity]\npin_after_cache_tokens = 0\n").contains("at least 1"),
+            "a threshold of 0 pins every session, so it is not a threshold"
+        );
+        assert!(
+            pool_problem("[pool.affinity]\ncold_after = \"0s\"\n").contains("longer than 0s"),
+            "a cold window of zero lapses every pin at once"
+        );
+    }
+
+    #[test]
+    fn a_sticky_pool_file_without_the_settings_parses_with_no_threshold_and_no_cold_window() {
+        let pooled = pool_file("[pool.affinity]\nsticky = true\n").expect("a sticky pool parses");
+        assert!(pooled.affinity.sticky);
+        assert_eq!(pooled.affinity.on_conflict, AffinityConflictPolicy::Strip);
+        assert_eq!(pooled.affinity.pin_after_cache_tokens, None);
+        assert_eq!(pooled.affinity.cold_after, None);
+        validate_pool_config(&pooled).expect("sticky alone is valid");
     }
 }
