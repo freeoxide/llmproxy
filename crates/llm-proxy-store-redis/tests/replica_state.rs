@@ -1127,3 +1127,102 @@ async fn an_expired_lease_releases_its_window_holds() {
         .await
         .expect("both windows are free again");
 }
+
+/// A connection dropped while a hold is being taken must leave the window
+/// as it was: neither a second hold (a listed hold over a counter that was
+/// already decremented is released again by the next check) nor one that
+/// no request holds (an increment nothing lists is never given back). So
+/// the failed check gives the increment back only once the entry is
+/// confirmed away, and gives it back whenever nothing lists the hold. Cut
+/// off before that, the hold stays listed and counted until the next check
+/// gives it back.
+#[tokio::test]
+async fn a_hold_left_half_taken_by_a_dropped_connection_is_taken_back_once() {
+    // The commands that go unanswered and the keys they name, then what
+    // the failed check leaves: the counter, and how many holds are listed.
+    for (dropped, left) in [
+        (vec![("HSET", ":held")], (Some("0"), 0)),
+        (vec![("EXPIRE", ":held")], (Some("0"), 0)),
+        (vec![("EXPIRE", ":tok")], (Some("0"), 0)),
+        (
+            vec![("EXPIRE", ":held"), ("HDEL", ":held")],
+            (Some("1000"), 1),
+        ),
+    ] {
+        let server = TestRedis::start().expect("bind the in-process test Redis");
+        let (_now, clock) = sunday_clock();
+        // 1,000 tokens a week: one claim of 500 in and 500 out fills it.
+        let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Tokens, 1_000)]);
+        let admission = replica_admission(
+            keys,
+            pricing(),
+            HashMap::new(),
+            RedisStore::connect(&server.url(), "test")
+                .await
+                .expect("connect"),
+        )
+        .with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        });
+        let request = claim("key", "p", "m");
+        let tokens = format!("test:ad:win:key:week::{}:tok", at("2026-11-16T00:00:00Z"));
+        let client = redis::Client::open(server.url()).expect("client");
+        let inspect = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("raw connection");
+        let state = || async {
+            let mut conn = inspect.clone();
+            let listed: HashMap<String, i64> = conn
+                .hgetall(format!("{tokens}:held"))
+                .await
+                .expect("hold list");
+            (server.get(&tokens), listed)
+        };
+
+        let failure = format!(
+            "{} dropped",
+            dropped
+                .iter()
+                .map(|(command, on)| format!("{command} on {on}"))
+                .collect::<Vec<_>>()
+                .join(", then ")
+        );
+        for (command, on) in &dropped {
+            server.drop_next(command, on);
+        }
+        let error = admission
+            .reserve(&request)
+            .await
+            .expect_err("the check fails on the dropped connection");
+        assert!(
+            matches!(error, EngineError::Internal(_)),
+            "{failure}: got {error:?}"
+        );
+        let (counter, listed) = state().await;
+        assert_eq!(
+            (counter.as_deref(), listed.len()),
+            left,
+            "{failure}: got {counter:?} and {listed:?}"
+        );
+
+        // The window still fits exactly one hold.
+        admission
+            .reserve(&request)
+            .await
+            .expect("the window is as free as before the failure");
+        let (counter, listed) = state().await;
+        assert_eq!(
+            (counter.as_deref(), listed.len()),
+            (Some("1000"), 1),
+            "{failure}: got {counter:?} and {listed:?}"
+        );
+        let (message, _) = refusal_of(admission.reserve(&request).await);
+        assert!(
+            message.contains("tokens limit 1000 per week")
+                && message.contains("(held 1000, this request 1000)"),
+            "{failure}: a hold given back twice would have let this through: {message}"
+        );
+    }
+}

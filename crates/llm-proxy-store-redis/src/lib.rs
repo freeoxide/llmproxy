@@ -279,6 +279,37 @@ fn holds_key(counter: &str) -> String {
     format!("{counter}:held")
 }
 
+/// Undoes a hold whose listing failed. The entry may have landed without
+/// its reply, so it is taken away first and the increment goes back only
+/// once that is confirmed: listed over a counter that was already
+/// decremented, the next check would release it a second time. Nothing
+/// else has released it, since the lease's record still stands.
+async fn take_back_unlisted(conn: &mut ConnectionManager, counter: &str, lease: &str, amount: i64) {
+    match conn
+        .hdel::<&str, &str, i64>(&holds_key(counter), lease)
+        .await
+    {
+        // Gone, whether it had landed (1) or never did (0).
+        Ok(_) => undo_unlisted(conn, counter, amount).await,
+        Err(unlisted) => tracing::warn!(
+            %unlisted,
+            "hold not unlisted; the next check gives it back if it was listed"
+        ),
+    }
+}
+
+/// Gives back an increment that nothing lists. No other release of that
+/// hold can follow, so the decrement needs no gate; a hold that may be
+/// listed is [`take_back_unlisted`]'s.
+async fn undo_unlisted(conn: &mut ConnectionManager, counter: &str, amount: i64) {
+    if let Err(undo) = conn.decr::<&str, i64, i64>(counter, amount).await {
+        tracing::warn!(
+            %undo,
+            "hold not undone; the window keeps it till the counter ends"
+        );
+    }
+}
+
 /// The Redis-backed [`AdmissionBackend`]: windows, budgets, concurrency
 /// caps and leases held in the shared store.
 #[derive(Debug, Clone)]
@@ -760,17 +791,18 @@ impl RedisAdmissionBackend {
             .incr(&key, amount)
             .await
             .map_err(|error| store_error(&error))?;
+        if let Err(error) = self.expire(conn, &key, window_ttl(bucket)).await {
+            // Not listed yet, so nothing can give this hold back later.
+            undo_unlisted(conn, &key, amount).await;
+            return Err(error);
+        }
         if let Err(error) = self
             .list_hold(conn, &key, lease, window.reserved, holds_ttl(bucket))
             .await
         {
-            // Unlisted, this hold would never be given back.
-            if let Err(undo) = conn.decr::<&str, i64, i64>(&key, amount).await {
-                tracing::warn!(%undo, "an admission hold was neither listed nor undone");
-            }
+            take_back_unlisted(conn, &key, lease, amount).await;
             return Err(error);
         }
-        self.expire(conn, &key, window_ttl(bucket)).await?;
         Ok((key, held))
     }
 
@@ -1080,7 +1112,7 @@ impl AdmissionBackend for RedisAdmissionBackend {
                 tracing::warn!(
                     %failure,
                     lease = lease.as_str(),
-                    "a refused admission's lease record could not be deleted; it expires within the hour"
+                    "a refused admission's lease record was not deleted; it expires within the hour"
                 );
             }
             return Err(error);

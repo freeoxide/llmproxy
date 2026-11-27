@@ -32,6 +32,15 @@ struct Db {
     sets: Mutex<HashMap<String, Vec<String>>>,
     streams: Mutex<HashMap<String, Vec<String>>>,
     stream_seq: Mutex<u64>,
+    /// The faults a test armed, in the order they fire.
+    drops: Mutex<Vec<Dropped>>,
+}
+
+/// Close the connection instead of answering a `command` whose key ends
+/// with `key_suffix`.
+struct Dropped {
+    command: String,
+    key_suffix: String,
 }
 
 fn now_ms() -> u64 {
@@ -65,6 +74,7 @@ impl TestRedis {
             sets: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             stream_seq: Mutex::new(0),
+            drops: Mutex::new(Vec::new()),
         });
         let mut threads = Vec::new();
         // A bounded pool of connection threads is plenty for tests.
@@ -94,6 +104,21 @@ impl TestRedis {
     #[must_use]
     pub fn url(&self) -> String {
         format!("redis://{}", self.addr)
+    }
+
+    /// Close the connection instead of answering the next `command` whose
+    /// key ends with `key_suffix`: what a dropped connection looks like to
+    /// the client, with every command before it already applied. Armed
+    /// faults fire one at a time, each on the next command that matches.
+    pub fn drop_next(&self, command: &str, key_suffix: &str) {
+        self.db
+            .drops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Dropped {
+                command: command.to_ascii_uppercase(),
+                key_suffix: key_suffix.to_owned(),
+            });
     }
 
     /// Number of entries in a stream (XLEN equivalent).
@@ -132,11 +157,36 @@ fn serve_connection(stream: TcpStream, db: &Arc<Db>) {
             Some(args) => args,
             None => return,
         };
+        if drops(db, &args) {
+            return;
+        }
         let reply = handle(&args, db);
         if writer.write_all(reply.as_bytes()).is_err() {
             return;
         }
     }
+}
+
+/// Whether an armed fault is for this command; that fault then fires.
+fn drops(db: &Arc<Db>, args: &[String]) -> bool {
+    let mut armed = db
+        .drops
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let fired = armed.iter().position(
+        |Dropped {
+             command,
+             key_suffix,
+         }| {
+            args.first()
+                .is_some_and(|name| name.eq_ignore_ascii_case(command))
+                && args.get(1).is_some_and(|key| key.ends_with(key_suffix))
+        },
+    );
+    if let Some(at) = fired {
+        armed.swap_remove(at);
+    }
+    fired.is_some()
 }
 
 /// Reads one RESP2 command (array of bulk strings); `None` on EOF or a
