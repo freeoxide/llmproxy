@@ -682,6 +682,41 @@ server_name = "reload-test"
         );
     }
 
+    /// `[server.ollama]` mounts its routes when the router is built, so a
+    /// reload that switches it on cannot apply it: the refusal names the
+    /// section and the engine stands.
+    #[tokio::test]
+    async fn an_ollama_section_edit_is_refused_as_restart_required() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        write_provider(dir.path(), "prov", &endpoint, 1);
+        let _startup_config = write_config(dir.path(), "");
+        let state = state_for(dir.path()).await;
+        let engine_before = state.engine().expect("engine builds");
+
+        let edited = write_config(
+            dir.path(),
+            "\n[server.ollama]\nenabled = true\ntarget = \"prov\"\n",
+        );
+        let error = reload_registry(&state, &edited, None)
+            .await
+            .expect_err("the section cannot be applied by a reload");
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with("restart-required:"),
+            "the refusal carries the stable prefix operators grep for: {message}"
+        );
+        assert!(
+            message.contains("server.ollama"),
+            "the refusal names the section: {message}"
+        );
+        let engine_after = state.engine().expect("engine");
+        assert!(
+            Arc::ptr_eq(&engine_before, &engine_after),
+            "the engine was not swapped by a refused reload"
+        );
+    }
+
     /// The CLI port override outranks the file on reload too: the server
     /// keeps its `--port`, and the file's own port value does not turn every
     /// reload into a spurious `server.bind` refusal.

@@ -194,18 +194,15 @@ async fn handle_tags_inner(
     })?;
 
     let entries = target_catalog(state, provider_name, refresh_live).await?;
-    let digests: Vec<String> = entries.iter().map(|entry| digest_of(&entry.id)).collect();
     let listed: Vec<ShowEntry<'_>> = entries
         .iter()
-        .zip(digests.iter())
-        .map(|(entry, digest)| ShowEntry {
+        .map(|entry| ShowEntry {
             id: &entry.id,
-            digest,
             context_length: entry.context_length,
         })
         .collect();
     Ok(json_response(
-        llm_proxy_protocol::client::ollama::encode_tags_response(&listed),
+        llm_proxy_protocol::client::ollama::encode_tags_response(&listed, digest_of),
     ))
 }
 
@@ -279,15 +276,13 @@ async fn show_inner(
     let entries = target_catalog(state, target, false).await?;
     let registry = state.providers();
     let id = ollama_model_id(&registry, target, requested, &entries);
-    let Some(entry) = entries.iter().find(|entry| entry.id == id) else {
-        return Err(RouteError::UnknownModel(id));
+    let context_length = match how_served(&registry, target, &entries, id) {
+        Some(Served::Listed(context_length)) => context_length,
+        // Reached through an alias alone: the chat routes take it too.
+        Some(Served::Aliased) => None,
+        None => return Err(RouteError::UnknownModel(requested.to_owned())),
     };
-    let digest = digest_of(&entry.id);
-    let shown = ShowEntry {
-        id: &entry.id,
-        digest: &digest,
-        context_length: entry.context_length,
-    };
+    let shown = ShowEntry { id, context_length };
     Ok(json_response(
         llm_proxy_protocol::client::ollama::encode_show_response(&shown),
     ))
@@ -393,14 +388,24 @@ async fn root_model_body(
     let Some(requested) = raw.get("model").and_then(serde_json::Value::as_str) else {
         return body;
     };
-    let entries = target_catalog(state, target, false)
-        .await
-        .unwrap_or_default();
+    let entries = match target_catalog(state, target, false).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            warn!(
+                target,
+                error = %error,
+                "the target's catalog could not be read; a model asked for as name:latest \
+                 goes upstream as asked"
+            );
+            Vec::new()
+        }
+    };
     let registry = state.providers();
     let served = ollama_model_id(&registry, target, requested, &entries);
     if served == requested {
         return body;
     }
+    let served = served.to_owned();
     info!(
         requested,
         served, "a root Ollama request names an untagged model as :latest; serving the bare name"
@@ -457,27 +462,48 @@ async fn target_catalog(
     Ok(entries)
 }
 
+/// How the target serves a model name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Served {
+    /// The target's catalog lists it, with the window it records.
+    Listed(Option<u32>),
+    /// Only a member's model alias reaches it, so no window is known.
+    Aliased,
+}
+
 /// The catalog id a request's model name stands for. The `ollama` CLI asks
-/// for an untagged model as `name:latest`: a tagged name nothing knows (no
-/// catalog id, no member's model alias) stands for the bare name when that
-/// is known.
-fn ollama_model_id(
+/// for an untagged model as `name:latest`: a tagged name the target does not
+/// serve stands for the bare name when it serves that.
+fn ollama_model_id<'a>(
     registry: &ProviderRegistry,
     target: &str,
-    requested: &str,
+    requested: &'a str,
     entries: &[StaticModelCatalogEntry],
-) -> String {
+) -> &'a str {
     let Some(bare) = requested.strip_suffix(":latest") else {
-        return requested.to_owned();
+        return requested;
     };
-    let known = |name: &str| {
-        entries.iter().any(|entry| entry.id == name) || aliased(registry, target, name)
-    };
-    if known(requested) || !known(bare) {
-        requested.to_owned()
+    let serves = |name: &str| how_served(registry, target, entries, name).is_some();
+    if serves(requested) || !serves(bare) {
+        requested
     } else {
-        bare.to_owned()
+        bare
     }
+}
+
+/// How `name` reaches the target: a catalog entry, or else a model alias a
+/// provider behind the target maps to an upstream model; `None` when
+/// neither does.
+fn how_served(
+    registry: &ProviderRegistry,
+    target: &str,
+    entries: &[StaticModelCatalogEntry],
+    name: &str,
+) -> Option<Served> {
+    if let Some(entry) = entries.iter().find(|entry| entry.id == name) {
+        return Some(Served::Listed(entry.context_length));
+    }
+    aliased(registry, target, name).then_some(Served::Aliased)
 }
 
 /// Whether a provider behind `target` maps `name` to an upstream model

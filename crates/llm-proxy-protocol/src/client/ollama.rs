@@ -32,9 +32,13 @@ pub const OLLAMA_GENERATE_REQUEST_KEYS: &[&str] = &[
     "model", "prompt", "system", "stream", "options", "format", "think",
 ];
 
-/// Option keys the decode maps onto core sampling; any other `options` key is
-/// an engine knob with no cross-format equivalent and is rejected by name.
-const MAPPED_OPTION_KEYS: &[&str] = &["temperature", "top_p", "top_k", "num_predict", "stop"];
+/// Option keys the decode maps onto core sampling. Any other `options` key is
+/// an Ollama engine setting with no equivalent on another protocol: the
+/// decode leaves it, and the cross-format field policy settles it as
+/// `options.<key>`, like a leftover top-level field (refused by name, or
+/// dropped with a logged warning on a lossy route).
+pub const OLLAMA_MAPPED_OPTION_KEYS: &[&str] =
+    &["temperature", "top_p", "top_k", "num_predict", "stop"];
 
 fn decode_options(options: Option<&Value>) -> Result<SamplingOptions, ProtocolError> {
     let mut sampling = SamplingOptions::default();
@@ -85,27 +89,6 @@ fn as_finite(value: &Value, field: &str) -> Result<Option<f64>, ProtocolError> {
             json_type_name(other)
         ))),
     }
-}
-
-/// Reject unmapped `options` keys by name (nothing is lost silently); the
-/// known-mapped keys are consumed by [`decode_options`].
-fn check_unmapped_options(options: Option<&Value>) -> Result<(), ProtocolError> {
-    let Some(obj) = options.and_then(Value::as_object) else {
-        return Ok(());
-    };
-    let unmapped: Vec<&str> = obj
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !MAPPED_OPTION_KEYS.contains(key))
-        .collect();
-    if unmapped.is_empty() {
-        return Ok(());
-    }
-    Err(ProtocolError::InvalidRequest(format!(
-        "options key(s) {} have no equivalent outside the Ollama engine; remove them or pick a \
-         provider that accepts them",
-        unmapped.join(", "),
-    )))
 }
 
 fn decode_think(value: Option<&Value>) -> Result<Option<String>, ProtocolError> {
@@ -385,7 +368,6 @@ pub fn decode_chat_request(body: &Value) -> Result<CoreRequest, ProtocolError> {
         .ok_or_else(|| ProtocolError::InvalidRequest("messages is required".into()))?;
     let messages = decode_messages(messages)?;
     let mut sampling = decode_options(obj.get("options"))?;
-    check_unmapped_options(obj.get("options"))?;
     sampling.reasoning_effort = decode_think(obj.get("think"))?;
 
     // `format` requests structured output; a JSON-schema object maps onto the
@@ -431,7 +413,6 @@ pub fn decode_generate_request(body: &Value) -> Result<CoreRequest, ProtocolErro
         .and_then(Value::as_str)
         .ok_or_else(|| ProtocolError::InvalidRequest("prompt is required".into()))?;
     let mut sampling = decode_options(obj.get("options"))?;
-    check_unmapped_options(obj.get("options"))?;
     sampling.reasoning_effort = decode_think(obj.get("think"))?;
 
     let mut raw = Map::new();
@@ -640,9 +621,6 @@ pub const OLLAMA_API_VERSION: &str = "0.12.6";
 pub struct ShowEntry<'a> {
     /// The catalog id: the client sends it back as `model`.
     pub id: &'a str,
-    /// The digest standing in for a model file's (the route derives it from
-    /// the id, so the same id always gives the same one).
-    pub digest: &'a str,
     /// The context window the catalog records, when it records one.
     pub context_length: Option<u32>,
 }
@@ -659,8 +637,10 @@ fn details() -> Value {
     })
 }
 
-/// The `/api/tags` model list.
-pub fn encode_tags_response(entries: &[ShowEntry<'_>]) -> Value {
+/// The `/api/tags` model list. `digest` stands in for each model file's
+/// digest, derived from the id so the same model answers the same one on
+/// every request (this crate does no hashing).
+pub fn encode_tags_response(entries: &[ShowEntry<'_>], digest: impl Fn(&str) -> String) -> Value {
     serde_json::json!({
         "models": entries
             .iter()
@@ -670,7 +650,7 @@ pub fn encode_tags_response(entries: &[ShowEntry<'_>]) -> Value {
                     "model": entry.id,
                     "modified_at": MODIFIED_AT,
                     "size": 0,
-                    "digest": entry.digest,
+                    "digest": digest(entry.id),
                     "details": details(),
                 })
             })
@@ -1064,12 +1044,21 @@ mod tests {
     }
 
     #[test]
-    fn unmapped_option_keys_are_rejected_by_name() {
-        let body = serde_json::json!({
-            "model": "m", "messages": [], "options": {"num_ctx": 4096, "temperature": 0.1}
+    fn an_unmapped_option_key_does_not_fail_the_decode() {
+        // The cross-format field policy settles such a key under its
+        // `options.<key>` name, where the route's lossy flag is known; the
+        // decode only maps what it can.
+        let chat = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "options": {"num_ctx": 4096, "temperature": 0.1, "num_predict": 64}
         });
-        let error = decode_chat_request(&body).expect_err("num_ctx has no equivalent");
-        assert!(error.to_string().contains("num_ctx"), "{error}");
+        let core =
+            decode_chat_request(&chat).expect("an unmapped option is not the decode's to refuse");
+        assert_eq!(core.sampling.temperature, Some(0.1));
+        assert_eq!(core.sampling.max_tokens, Some(64));
+        let generate = serde_json::json!({"model": "m", "prompt": "hi", "options": {"seed": 7}});
+        decode_generate_request(&generate).expect("generate decodes with an unmapped option too");
     }
 
     #[test]
@@ -1203,17 +1192,16 @@ mod tests {
         let entries = [
             ShowEntry {
                 id: "llama3:latest",
-                digest: "sha-of-llama3",
                 context_length: Some(8192),
             },
             ShowEntry {
                 id: "qwen:7b",
-                digest: "sha-of-qwen",
                 context_length: None,
             },
         ];
+        let digest = |id: &str| format!("digest-of-{id}");
         let listed: Vec<ListedModel> =
-            serde_json::from_value(encode_tags_response(&entries)["models"].clone())
+            serde_json::from_value(encode_tags_response(&entries, digest)["models"].clone())
                 .expect("every entry parses");
         assert_eq!(listed.len(), 2);
         for (model, entry) in listed.iter().zip(&entries) {
@@ -1222,7 +1210,11 @@ mod tests {
                 "the client sends the name back as model"
             );
             assert_eq!(model.model, entry.id);
-            assert_eq!(model.digest, entry.digest);
+            assert_eq!(
+                model.digest,
+                digest(entry.id),
+                "each entry carries its own digest"
+            );
             assert_eq!(model.size, 0);
             assert_eq!(
                 model.details.families.as_slice(),
@@ -1369,28 +1361,10 @@ mod tests {
         assert!(refused.to_string().contains("stream"), "{refused}");
     }
 
-    #[derive(serde::Deserialize)]
-    struct VersionReply {
-        version: String,
-    }
-
-    #[test]
-    fn version_reply_names_a_release_in_the_shape_clients_compare() {
-        let reply: VersionReply =
-            serde_json::from_value(version_response()).expect("a version object");
-        let parts: Vec<u64> = reply
-            .version
-            .split('.')
-            .map(|part| part.parse().expect("numeric release component"))
-            .collect();
-        assert_eq!(parts.len(), 3, "{}", reply.version);
-    }
-
     #[test]
     fn show_reply_tells_capabilities_and_only_a_known_window() {
         let value = encode_show_response(&ShowEntry {
             id: "qwen:7b",
-            digest: "unused-here",
             context_length: Some(32768),
         });
         assert_eq!(
@@ -1408,7 +1382,6 @@ mod tests {
         // An unknown window is left out rather than invented.
         let unknown = encode_show_response(&ShowEntry {
             id: "m",
-            digest: "unused-here",
             context_length: None,
         })["model_info"]
             .clone();

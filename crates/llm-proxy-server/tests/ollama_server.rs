@@ -243,52 +243,74 @@ mod tests {
             .expect("registry")
     }
 
-    /// A state whose only provider answers chat at `upstream`, with
-    /// `[server.ollama]` pointing at `target` (off when `None`).
-    fn ollama_state(registry: ProviderRegistry, target: Option<&str>) -> AppState {
-        AppState::new(
-            AppConfig {
-                server: ServerConfig {
-                    bind: "127.0.0.1:3456".parse().expect("bind"),
-                    request_timeout: Duration::from_secs(300),
-                    shutdown_timeout: Duration::from_secs(30),
-                    log_level: "info".to_owned(),
-                    hot_reload: false,
-                    allowed_origins: None,
-                    server_name: "ollama-test".to_owned(),
-                    rate_limit_rpm: 10_000,
-                    trust_forwarded_headers: false,
-                    cache: Default::default(),
-                    idempotency: Default::default(),
-                    metrics: Default::default(),
-                    log_format: Default::default(),
-                    admin_bind: None,
-                    admin_on_main_listener: false,
-                    endpoint_families: Default::default(),
-                    upstream_timeouts: Default::default(),
-                    bare_v1: Default::default(),
-                    ollama: OllamaServerConfig {
-                        enabled: target.is_some(),
-                        target: target.map(str::to_owned),
-                    },
-                    preflight: Default::default(),
-                    semantic_cache: Default::default(),
+    /// A state with `[server.ollama]` pointing at `target` (off when
+    /// `None`), reading catalog caches from `catalog_dir` when set.
+    fn ollama_state_with_catalog_dir(
+        registry: ProviderRegistry,
+        target: Option<&str>,
+        catalog_dir: Option<std::path::PathBuf>,
+    ) -> AppState {
+        let config = AppConfig {
+            server: ServerConfig {
+                bind: "127.0.0.1:3456".parse().expect("bind"),
+                request_timeout: Duration::from_secs(300),
+                shutdown_timeout: Duration::from_secs(30),
+                log_level: "info".to_owned(),
+                hot_reload: false,
+                allowed_origins: None,
+                server_name: "ollama-test".to_owned(),
+                rate_limit_rpm: 10_000,
+                trust_forwarded_headers: false,
+                cache: Default::default(),
+                idempotency: Default::default(),
+                metrics: Default::default(),
+                log_format: Default::default(),
+                admin_bind: None,
+                admin_on_main_listener: false,
+                endpoint_families: Default::default(),
+                upstream_timeouts: Default::default(),
+                bare_v1: Default::default(),
+                ollama: OllamaServerConfig {
+                    enabled: target.is_some(),
+                    target: target.map(str::to_owned),
                 },
-                auth: Default::default(),
-                storage: None,
-                replica: None,
-                mcp: None,
+                preflight: Default::default(),
+                semantic_cache: Default::default(),
             },
+            auth: Default::default(),
+            storage: None,
+            replica: None,
+            mcp: None,
+        };
+        let build = BuildInfo {
+            name: "test",
+            version: "0.0.0",
+            target: "test",
+            git_sha: "test",
+        };
+        AppState::new_with_catalog_dir(
+            config,
             registry,
             ProviderAdapterRegistry::builtin(),
             ProxyClient::new(),
-            BuildInfo {
-                name: "test",
-                version: "0.0.0",
-                target: "test",
-                git_sha: "test",
-            },
+            build,
+            catalog_dir,
         )
+    }
+
+    /// A state with `[server.ollama]` pointing at `target` (off when
+    /// `None`).
+    fn ollama_state(registry: ProviderRegistry, target: Option<&str>) -> AppState {
+        ollama_state_with_catalog_dir(registry, target, None)
+    }
+
+    /// `provider` with `aliases` as its model aliases.
+    fn with_aliases(mut provider: ProviderConfig, aliases: &[(&str, &str)]) -> ProviderConfig {
+        provider.model_aliases = aliases
+            .iter()
+            .map(|(alias, upstream)| ((*alias).to_owned(), (*upstream).to_owned()))
+            .collect();
+        provider
     }
 
     fn client_auth_for(key_id: &str, token: &str) -> ClientAuth {
@@ -347,8 +369,11 @@ mod tests {
         body
     }
 
-    /// What Zed's Ollama provider sends: wrapped tools, and `keep_alive`,
-    /// which it always carries.
+    /// What Zed's Ollama provider puts on the wire
+    /// (crates/language_models/src/provider/ollama.rs at f02fe65): tools in
+    /// Ollama's wrapped shape, `keep_alive` -1 (keep the model loaded),
+    /// `options.num_ctx` (always set) with `temperature` 1.0, and `think`
+    /// null for a model that reports no thinking.
     fn zed_request(model: &str) -> Value {
         json!({
             "model": model,
@@ -357,8 +382,8 @@ mod tests {
                 {"role": "user", "content": "weather in SF?"}
             ],
             "stream": true,
-            "keep_alive": "5m",
-            "options": null,
+            "keep_alive": -1,
+            "options": {"num_ctx": 4096, "temperature": 1.0},
             "tools": [{
                 "type": "function",
                 "function": {
@@ -507,6 +532,65 @@ mod tests {
                 .filter_map(|part| part["text"].as_str())
                 .collect(),
             _ => String::new(),
+        }
+    }
+
+    /// Everything this test binary logs, through one process-wide subscriber.
+    /// A thread-local one is not enough: when a parallel test registers a
+    /// callsite, `tracing` recomputes every callsite's interest from the
+    /// calling thread's default subscriber and drops the events of other
+    /// threads.
+    struct TraceCapture {
+        buffer: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    static CAPTURE_BUFFER: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    static CAPTURE_INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+    impl TraceCapture {
+        fn install() -> Self {
+            use tracing_subscriber::layer::SubscriberExt;
+            let buffer = CAPTURE_BUFFER.get_or_init(|| Arc::new(std::sync::Mutex::new(Vec::new())));
+            CAPTURE_INSTALLED.get_or_init(|| {
+                let layer = tracing_subscriber::fmt::layer()
+                    .with_writer(BufferWriter(Arc::clone(buffer)))
+                    .with_ansi(false);
+                tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
+                    .expect("the global capture subscriber installs exactly once");
+            });
+            Self {
+                buffer: Arc::clone(buffer),
+            }
+        }
+
+        fn text(&self) -> String {
+            let bytes = self.buffer.lock().expect("buffer lock").clone();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+    }
+
+    #[derive(Clone)]
+    struct BufferWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufferWriter {
+        type Writer = BufferWriterGuard<'a>;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            BufferWriterGuard(self.0.lock().expect("buffer lock"))
+        }
+    }
+
+    struct BufferWriterGuard<'a>(std::sync::MutexGuard<'a, Vec<u8>>);
+
+    impl std::io::Write for BufferWriterGuard<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
     }
 
@@ -738,11 +822,13 @@ mod tests {
         assert_eq!(call.function.name, "get_weather");
         assert_eq!(call.function.arguments["city"], "SF");
 
-        // The upstream got it as Chat Completions, without the Ollama knob.
+        // The upstream got it as Chat Completions: the option the adapter
+        // maps is there, and nothing it cannot map is.
         let sent = upstream.requests.lock().expect("capture lock");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["model"], "qwen:7b");
         assert_eq!(sent[0]["stream"], true);
+        assert_eq!(sent[0]["temperature"], 1.0);
         assert_eq!(sent[0]["tools"][0]["type"], "function");
         assert_eq!(sent[0]["tools"][0]["function"]["name"], "get_weather");
         assert_eq!(
@@ -754,20 +840,28 @@ mod tests {
             text_of(&sent[0]["messages"][1]["content"]),
             "weather in SF?"
         );
-        assert!(sent[0].get("keep_alive").is_none());
+        for unmapped in ["keep_alive", "options", "num_ctx"] {
+            assert!(
+                sent[0].get(unmapped).is_none(),
+                "{unmapped} has no equivalent upstream and was dropped: {}",
+                sent[0]
+            );
+        }
     }
 
     #[tokio::test]
-    async fn ollama_root_chat_names_keep_alive_on_a_strict_route() {
-        // Zed always sends keep_alive, an Ollama-engine knob no other
-        // protocol has: a strict route refuses the request naming it, and
-        // the route's lossy opt-in is what lets such a client through.
+    async fn ollama_root_chat_names_zeds_unmappable_fields_on_a_strict_route() {
+        // Zed always sends `keep_alive` and `options.num_ctx`, Ollama-engine
+        // settings no other protocol has: a strict route refuses the request
+        // naming each, and the route's lossy opt-in is what lets such a
+        // client through.
         let upstream = spawn_fake_upstream(false).await;
         let app = build_router(ollama_state(
             single_provider(&upstream, false, catalog()),
             Some(PROVIDER),
         ));
         let response = app
+            .clone()
             .oneshot(request(
                 Method::POST,
                 "/api/chat",
@@ -777,13 +871,131 @@ mod tests {
             .expect("served");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let error = body_json(response).await;
+        let message = error["error"].as_str().expect("an error string");
+        for field in ["keep_alive", "options.num_ctx"] {
+            assert!(
+                message.contains(field),
+                "the refusal names {field}: {error}"
+            );
+        }
+        assert!(upstream.requests.lock().expect("capture lock").is_empty());
+
+        // An option the adapter maps still crosses the strict route.
+        let mut mapped_only = zed_request("qwen:7b");
+        mapped_only
+            .as_object_mut()
+            .expect("a request object")
+            .remove("keep_alive");
+        mapped_only["options"] = json!({"temperature": 1.0});
+        let response = app
+            .oneshot(request(Method::POST, "/api/chat", Some(&mapped_only)))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            upstream
+                .requests
+                .lock()
+                .expect("capture lock")
+                .last()
+                .expect("the upstream received a request")["temperature"],
+            1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_provider_routes_settle_an_unmapped_option_the_same_way() {
+        // A lossy provider route used to answer 400 for an unmapped option
+        // and now drops it; a strict one still refuses.
+        let body = json!({
+            "model": "qwen:7b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false,
+            "options": {"num_ctx": 4096, "temperature": 0.2}
+        });
+
+        let upstream = spawn_fake_upstream(false).await;
+        let strict = build_router(ollama_state(
+            single_provider(&upstream, false, catalog()),
+            Some(PROVIDER),
+        ));
+        let response = strict
+            .oneshot(request(
+                Method::POST,
+                "/providers/ollama-target/api/chat",
+                Some(&body),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error = body_json(response).await;
         assert!(
             error["error"]
                 .as_str()
-                .is_some_and(|message| message.contains("keep_alive")),
+                .is_some_and(|message| message.contains("options.num_ctx")),
             "{error}"
         );
         assert!(upstream.requests.lock().expect("capture lock").is_empty());
+
+        let upstream = spawn_fake_upstream(false).await;
+        let lossy = build_router(ollama_state(
+            single_provider(&upstream, true, catalog()),
+            Some(PROVIDER),
+        ));
+        let response = lossy
+            .oneshot(request(
+                Method::POST,
+                "/providers/ollama-target/api/chat",
+                Some(&body),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent = upstream.requests.lock().expect("capture lock");
+        let sent = sent.last().expect("the upstream received a request");
+        assert_eq!(sent["temperature"], 0.2, "{sent}");
+        assert!(
+            sent.get("num_ctx").is_none() && sent.get("options").is_none(),
+            "{sent}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lossy_route_logs_what_it_dropped_by_name_and_route_only() {
+        // The route is this test's own, so its warnings are the only lines
+        // in the shared capture that name it.
+        let route = "lossy-log-probe";
+        let upstream = spawn_fake_upstream(false).await;
+        let chat = format!("{}/v1/chat/completions", upstream.base_url);
+        let registry =
+            ProviderRegistry::from_providers(vec![provider(route, chat, true, catalog())])
+                .expect("registry");
+        let app = build_router(ollama_state(registry, Some(route)));
+        let capture = TraceCapture::install();
+        // A value no other log line could carry by accident.
+        let mut body = zed_request("qwen:7b");
+        body["options"]["num_ctx"] = json!(987_654_321);
+        let response = app
+            .oneshot(request(Method::POST, "/api/chat", Some(&body)))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let logs = capture.text();
+        for field in ["keep_alive", "options.num_ctx"] {
+            let line = logs
+                .lines()
+                .find(|line| {
+                    line.contains(&format!("field=\"{field}\""))
+                        && line.contains(&format!("route=\"{route}\""))
+                })
+                .unwrap_or_else(|| panic!("a warning names {field} and the route: {logs}"));
+            assert!(line.contains("WARN"), "{line}");
+        }
+        assert!(
+            !logs.contains("987654321"),
+            "a dropped field's value is never logged: {logs}"
+        );
     }
 
     #[tokio::test]
@@ -873,6 +1085,204 @@ mod tests {
                 "{asked}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ollama_root_show_and_chat_agree_on_what_an_alias_serves() {
+        // Two aliases on the target: `mistral`, so `mistral:latest` stands
+        // for it, and the tagged `qwen:7b:latest` itself, so that name is
+        // served as asked although the catalog lists `qwen:7b`.
+        let upstream = spawn_fake_upstream(false).await;
+        let chat = format!("{}/v1/chat/completions", upstream.base_url);
+        let target = with_aliases(
+            provider(PROVIDER, chat, false, catalog()),
+            &[
+                ("mistral", "mistral-small-upstream"),
+                ("qwen:7b:latest", "qwen-7b-upstream"),
+            ],
+        );
+        let app = build_router(ollama_state(
+            ProviderRegistry::from_providers(vec![target]).expect("registry"),
+            Some(PROVIDER),
+        ));
+
+        let (status, shown) = show(&app, "mistral:latest", "model").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            shown["model_info"]["general.basename"], "mistral",
+            "`mistral:latest` stands for the alias it is asked as"
+        );
+        assert!(
+            shown["model_info"]
+                .as_object()
+                .expect("model_info is an object")
+                .keys()
+                .all(|key| !key.ends_with(".context_length")),
+            "an alias records no window: {}",
+            shown["model_info"]
+        );
+        let (status, shown) = show(&app, "qwen:7b:latest", "model").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            shown["model_info"]["general.basename"], "qwen:7b:latest",
+            "a tagged name the target serves is not rewritten"
+        );
+        let (status, error) = show(&app, "ghost:latest", "model").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("ghost:latest")),
+            "the error names the model as asked: {error}"
+        );
+
+        for (asked, served) in [
+            ("mistral:latest", "mistral-small-upstream"),
+            ("qwen:7b:latest", "qwen-7b-upstream"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    Method::POST,
+                    "/api/chat",
+                    Some(&generation_body(asked, None, Some(false))),
+                ))
+                .await
+                .expect("served");
+            assert_eq!(response.status(), StatusCode::OK, "{asked}");
+            assert_eq!(
+                upstream
+                    .requests
+                    .lock()
+                    .expect("capture lock")
+                    .last()
+                    .expect("the upstream received a request")["model"],
+                served,
+                "{asked}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn ollama_root_chat_goes_on_when_the_catalog_cannot_be_read() {
+        // The `name:latest` rewrite needs the catalog. When the catalog
+        // cannot be read, the chat still runs and the name goes upstream as
+        // asked: a readable catalog would have rewritten this one.
+        let upstream = spawn_fake_upstream(false).await;
+        let catalog_dir = tempfile::tempdir().expect("catalog dir");
+        std::fs::write(
+            catalog_dir.path().join(format!("{PROVIDER}.toml")),
+            "not a catalog {{{{",
+        )
+        .expect("cache file");
+        let app = build_router(ollama_state_with_catalog_dir(
+            single_provider(&upstream, false, catalog()),
+            Some(PROVIDER),
+            Some(catalog_dir.path().to_path_buf()),
+        ));
+
+        let response = app
+            .oneshot(request(
+                Method::POST,
+                "/api/chat",
+                Some(&generation_body("qwen:7b:latest", None, Some(false))),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            upstream
+                .requests
+                .lock()
+                .expect("capture lock")
+                .last()
+                .expect("the upstream received a request")["model"],
+            "qwen:7b:latest"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_root_version_answers_the_one_field_a_client_compares() {
+        let upstream = spawn_fake_upstream(false).await;
+        let app = build_router(ollama_state(
+            single_provider(&upstream, false, catalog()),
+            Some(PROVIDER),
+        ));
+        let response = app
+            .oneshot(request(Method::GET, "/api/version", None))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        let version = body_json(response).await;
+        assert_eq!(
+            version.as_object().map(serde_json::Map::len),
+            Some(1),
+            "{version}"
+        );
+        assert!(
+            version["version"]
+                .as_str()
+                .is_some_and(|release| !release.is_empty()),
+            "{version}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_root_routes_write_the_ledger_rows_every_route_writes() {
+        use llm_proxy_storage::{ProxyEvent, RecordingBus};
+
+        let upstream = spawn_fake_upstream(false).await;
+        let bus = Arc::new(RecordingBus::new());
+        let state = ollama_state(single_provider(&upstream, false, catalog()), Some(PROVIDER))
+            .with_event_bus(Arc::<RecordingBus>::clone(&bus));
+        let app = build_router(state);
+
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/chat",
+                Some(&generation_body("qwen:7b", None, Some(false))),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(body_text(response).await);
+        let (status, _) = show(&app, "ghost", "model").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let events = bus.snapshot();
+        let received = events
+            .iter()
+            .find_map(|event| match event {
+                ProxyEvent::RequestReceived(row) => Some(row),
+                _ => None,
+            })
+            .expect("the chat is recorded as received");
+        assert_eq!(received.provider, PROVIDER);
+        assert_eq!(received.model.requested, "qwen:7b");
+        let completed = events
+            .iter()
+            .find_map(|event| match event {
+                ProxyEvent::ResponseCompleted(row) => Some(row),
+                _ => None,
+            })
+            .expect("the chat is recorded as completed");
+        assert_eq!(completed.request_id, received.request_id);
+        assert_eq!(completed.provider, PROVIDER);
+        assert_eq!(
+            completed.usage.input_tokens, 21,
+            "the upstream's usage is the ledger's"
+        );
+        let failed = events
+            .iter()
+            .find_map(|event| match event {
+                ProxyEvent::ResponseFailed(row) => Some(row),
+                _ => None,
+            })
+            .expect("the refused show is recorded as failed");
+        assert_eq!(failed.error_kind, "UnknownModel");
+        assert_eq!(failed.http_status, 404);
     }
 
     #[tokio::test]

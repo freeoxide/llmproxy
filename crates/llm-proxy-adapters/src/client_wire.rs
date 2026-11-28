@@ -272,14 +272,18 @@ pub fn field_disposition(provider: &ProtocolName, field: &str) -> FieldDispositi
     }
 }
 
-/// Applies the cross-format field policy to the client's extra fields.
+/// Applies the cross-format field policy to the client's leftover fields:
+/// the top-level keys the decode did not consume and, for an Ollama client,
+/// the `options` keys it left unmapped, each as `options.<key>`.
 ///
 /// Returns the `Carried` fields (the caller injects them verbatim); `Mapped`
 /// fields are the caller's translation code. A `Rejected` field fails with an
 /// error naming every rejected field, unless `lossy` drops them with a logged
-/// warning instead.
+/// warning instead; `route` is the provider whose adapter is asked, named in
+/// that warning.
 pub fn apply_field_policy(
     client: &ClientWireRequest,
+    route: &str,
     provider: &ProtocolName,
     lossy: bool,
 ) -> Result<serde_json::Map<String, Value>, ProviderError> {
@@ -299,6 +303,7 @@ pub fn apply_field_policy(
             FieldDisposition::Rejected => rejected.push(field.to_owned()),
         }
     }
+    rejected.extend(unmapped_ollama_options(&client.body, client.format));
 
     check_cross_format_tools(client, provider, lossy)?;
     check_output_config_subkeys(client, provider, lossy)?;
@@ -310,6 +315,7 @@ pub fn apply_field_policy(
         for field in &rejected {
             tracing::warn!(
                 field,
+                route,
                 provider = %provider,
                 "lossy route: dropping client field with no provider equivalent"
             );
@@ -320,6 +326,31 @@ pub fn apply_field_policy(
         "field(s) {} have no {provider} equivalent; remove them or enable the route's lossy mode",
         rejected.join(", "),
     )))
+}
+
+/// `options.<key>` for every Ollama option the client codec left unmapped: an
+/// Ollama engine setting with no equivalent on another protocol, settled
+/// like a leftover top-level field.
+fn unmapped_ollama_options(body: &Value, format: ClientWireFormat) -> Vec<String> {
+    if !matches!(
+        format,
+        ClientWireFormat::OllamaChat | ClientWireFormat::OllamaGenerate
+    ) {
+        return Vec::new();
+    }
+    body.get("options")
+        .and_then(Value::as_object)
+        .map(|options| {
+            options
+                .keys()
+                .filter(|key| {
+                    !llm_proxy_protocol::client::ollama::OLLAMA_MAPPED_OPTION_KEYS
+                        .contains(&key.as_str())
+                })
+                .map(|key| format!("options.{key}"))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Server tools (Anthropic `{"type": "web_search_...", ...}`, Responses
@@ -593,6 +624,7 @@ mod tests {
         );
         let carried = apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::ANTHROPIC_MESSAGES),
             false,
         )
@@ -608,6 +640,7 @@ mod tests {
         );
         let err = apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::ANTHROPIC_MESSAGES),
             false,
         )
@@ -625,11 +658,101 @@ mod tests {
         );
         let carried = apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::ANTHROPIC_MESSAGES),
             true,
         )
         .expect("lossy drops instead of rejecting");
         assert!(carried.is_empty());
+    }
+
+    #[test]
+    fn unmapped_ollama_options_are_settled_like_leftover_fields() {
+        // An Ollama engine setting no other protocol has, under its full
+        // name: refused on a strict route, dropped on a lossy one, and never
+        // forwarded either way.
+        let chat = wire(
+            ClientWireFormat::OllamaChat,
+            json!({"model": "m", "messages": [], "options": {"num_ctx": 4096, "seed": 7}}),
+        );
+        let generate = wire(
+            ClientWireFormat::OllamaGenerate,
+            json!({"model": "m", "prompt": "hi", "options": {"num_ctx": 4096}}),
+        );
+        for (client, unmapped) in [
+            (&chat, "options.num_ctx, options.seed"),
+            (&generate, "options.num_ctx"),
+        ] {
+            let err = apply_field_policy(
+                client,
+                "route-a",
+                &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
+                false,
+            )
+            .expect_err("a strict route refuses the unmapped options");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "request not representable for this provider: field(s) {unmapped} have no \
+                     openai_chat_completions equivalent; remove them or enable the route's lossy \
+                     mode"
+                )
+            );
+            let carried = apply_field_policy(
+                client,
+                "route-a",
+                &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
+                true,
+            )
+            .expect("a lossy route drops the unmapped options");
+            assert!(carried.is_empty(), "{carried:?}");
+        }
+    }
+
+    #[test]
+    fn a_mapped_ollama_option_is_no_leftover_field() {
+        for client in [
+            wire(
+                ClientWireFormat::OllamaChat,
+                json!({"model": "m", "messages": [], "options": {"temperature": 1.0}}),
+            ),
+            wire(
+                ClientWireFormat::OllamaGenerate,
+                json!({"model": "m", "prompt": "hi", "options": {"num_predict": 64}}),
+            ),
+        ] {
+            let carried = apply_field_policy(
+                &client,
+                "route-a",
+                &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
+                false,
+            )
+            .expect("a mapped option crosses a strict route");
+            assert!(
+                carried.is_empty(),
+                "the adapter maps it itself: {carried:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_options_object_of_another_dialect_is_one_leftover_field() {
+        // Only the Ollama codecs leave keys inside `options`; elsewhere the
+        // whole object is one unconsumed top-level field, named as such.
+        let client = wire(
+            ClientWireFormat::OpenAiChatCompletions,
+            json!({"model": "m", "messages": [], "options": {"num_ctx": 4096}}),
+        );
+        let err = apply_field_policy(
+            &client,
+            "route-a",
+            &ProtocolName::new(protocols::ANTHROPIC_MESSAGES),
+            false,
+        )
+        .expect_err("an unknown top-level field is refused");
+        let message = err.to_string();
+        assert!(message.contains("field(s) options have"), "{message}");
+        assert!(!message.contains("options.num_ctx"), "{message}");
     }
 
     #[test]
@@ -640,6 +763,7 @@ mod tests {
         );
         let carried = apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::ANTHROPIC_MESSAGES),
             false,
         )
@@ -655,6 +779,7 @@ mod tests {
         );
         apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
             false,
         )
@@ -672,6 +797,7 @@ mod tests {
         );
         let err = apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
             false,
         )
@@ -683,6 +809,7 @@ mod tests {
         // Same contract on the Responses path.
         let err = apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::OPENAI_RESPONSES),
             false,
         )
@@ -704,6 +831,7 @@ mod tests {
         );
         let carried = apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
             true,
         )
@@ -719,6 +847,7 @@ mod tests {
         );
         let err = apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
             false,
         )
@@ -734,6 +863,7 @@ mod tests {
         );
         apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
             false,
         )
@@ -751,6 +881,7 @@ mod tests {
         );
         let err = apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
             false,
         )
@@ -772,6 +903,7 @@ mod tests {
         );
         apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
             true,
         )
@@ -790,6 +922,7 @@ mod tests {
         );
         apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
             false,
         )
@@ -886,6 +1019,7 @@ mod tests {
         );
         let carried = apply_field_policy(
             &client,
+            "route-a",
             &ProtocolName::new(protocols::OPENAI_RESPONSES),
             false,
         )

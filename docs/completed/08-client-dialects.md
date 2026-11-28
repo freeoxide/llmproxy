@@ -69,7 +69,9 @@ pipeline code.
   (messages, `images`, `tool_calls`, `tools`) and `/api/generate`
   (`prompt` + `system`); `options.{temperature, top_p, top_k,
   num_predict, stop}` map onto core sampling and any other option key is
-  rejected by name (an Ollama engine knob has no cross-format equivalent);
+  settled by the cross-format field policy as `options.<key>` (an Ollama
+  engine setting has no cross-format equivalent): refused by name, or
+  dropped with a logged warning on a lossy route (plan 13);
   `think` levels map onto `reasoning_effort`. Streaming is NDJSON (one JSON
   object per line, no SSE), tool calls emit as complete `tool_calls`
   function objects, and the terminal object carries `done_reason` plus

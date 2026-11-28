@@ -383,6 +383,7 @@ impl GeminiAdapter {
         // leftover client fields first.
         let carried = super::client_wire::apply_field_policy(
             client,
+            &target.provider_name,
             &ProtocolName::new(protocols::GEMINI_GENERATE_CONTENT),
             target.lossy,
         )?;

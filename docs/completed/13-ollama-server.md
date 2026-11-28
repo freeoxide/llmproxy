@@ -38,17 +38,29 @@ this plan adds the root routes behind one opt-in section.
   (`ollama_root_routes_ask_for_the_client_key_like_every_route`). `/api/version` and
   `/api/tags` use the `models` endpoint family; `/api/show`, `/api/chat` and
   `/api/generate` use `ollama`. A pool target lists every member's models
-  (`ollama_root_routes_answer_from_a_pool_target`).
-- `/api/version` answers `OLLAMA_API_VERSION` (`0.12.6`). `/api/tags` lists `name` and
-  `model` as the catalog id, a `digest` that is the same for the same id on every
-  call, `size` 0, one constant `modified_at`, and `details` with empty format,
-  parameter size and quantization (`ollama_root_tags_carry_what_a_client_requires`).
-  `/api/show` reports `completion` and `tools`, and `model_info` carries the
-  catalog's context window only when the catalog has one; an unlisted model is a 404
-  naming it, a missing model or bad JSON a 400
-  (`ollama_root_show_describes_a_listed_model_and_refuses_the_rest`).
+  (`ollama_root_routes_answer_from_a_pool_target`). They write the ledger rows every
+  route writes: a completed chat under the target, a failed row for a refused
+  request (`ollama_root_routes_write_the_ledger_rows_every_route_writes`). A reload
+  that edits the section is refused as restart-required and leaves the engine in
+  place (`an_ollama_section_edit_is_refused_as_restart_required` in
+  `apps/llm-proxy/src/reload.rs`).
+- `/api/version` answers `OLLAMA_API_VERSION` (`0.12.6`) as its one field
+  (`ollama_root_version_answers_the_one_field_a_client_compares`). `/api/tags` lists
+  `name` and `model` as the catalog id, a `digest` that is the same for the same id
+  on every call, `size` 0, one constant `modified_at`, and `details` with empty
+  format, parameter size and quantization
+  (`ollama_root_tags_carry_what_a_client_requires`). `/api/show` reports
+  `completion` and `tools`, and `model_info` carries the catalog's context window
+  only when the catalog has one; an unlisted model is a 404 naming it as asked, a
+  missing model or bad JSON a 400
+  (`ollama_root_show_describes_a_listed_model_and_refuses_the_rest`). A model only a
+  member's model alias reaches is shown without a window, as the chat routes take
+  it (`ollama_root_show_and_chat_agree_on_what_an_alias_serves`).
 - A model asked for as `name:latest` is served under its bare id when only that one
-  is known (`ollama_root_chat_serves_an_untagged_model_asked_as_latest`).
+  is known (`ollama_root_chat_serves_an_untagged_model_asked_as_latest`). The
+  rewrite reads the catalog; when that cannot be read the chat goes on and the
+  name goes upstream as asked, with a logged warning
+  (`ollama_root_chat_goes_on_when_the_catalog_cannot_be_read`).
 - The codec emits each tool call's id, decodes the wrapped
   `{type: "function", function: {...}}` tool shape beside the flat one, and streams
   unless `stream` is `false` on both generation routes; another `stream` value is
@@ -63,11 +75,25 @@ this plan adds the root routes behind one opt-in section.
   (`an_ollama_request_that_does_not_say_stream_follows_the_method_called` in
   `crates/llm-proxy-bridge/tests/surface.rs`).
 - A client field with no equivalent on the upstream is refused by name, as on every
-  cross-format route. Zed always sends `keep_alive`, so it needs `lossy = true` on
-  the target's chat adapter (`ollama_root_chat_names_keep_alive_on_a_strict_route`).
+  cross-format route. Zed always sends `keep_alive` and `options.num_ctx`, so it
+  needs `lossy = true` on the target's chat adapter, which drops both, each with one
+  logged warning naming the field and the route and no value
+  (`ollama_root_chat_serves_a_zed_request_and_keeps_tool_call_ids`,
+  `ollama_root_chat_names_zeds_unmappable_fields_on_a_strict_route`,
+  `a_lossy_route_logs_what_it_dropped_by_name_and_route_only`). An `options` key the
+  codec does not map (`OLLAMA_MAPPED_OPTION_KEYS`) is settled as `options.<key>`
+  like a leftover top-level field. It used to be refused in the decode whatever the
+  route, so a lossy route under `/providers/{provider}/api/chat` or `/api/generate`
+  now answers 200 where it answered 400, and a strict route refuses as before
+  (`unmapped_ollama_options_are_settled_like_leftover_fields` and
+  `a_mapped_ollama_option_is_no_leftover_field` in
+  `crates/llm-proxy-adapters/src/client_wire.rs`,
+  `ollama_provider_routes_settle_an_unmapped_option_the_same_way`). The root route
+  takes its strictness from the target's adapter.
 - Not built: the warm-up answer for an empty request (`done_reason: load`), a
   `keep_alive` mapping, the `vision` and `thinking` capabilities (the catalog records
-  no per-model ability), and per-client `allow_models` on listings.
+  no per-model ability), per-client `allow_models` on listings, and listing a model
+  that only a model alias reaches (it is served and shown).
 
 ## Done when
 

@@ -86,11 +86,16 @@ margin_tokens = 512
 # every other route. `target` must name a loaded provider or pool; startup
 # and `llm-proxy validate` refuse one that does not. Off by default: those
 # paths 404. A change here needs a restart.
+# GET /api/tags and POST /api/show read the target's catalog, so the target
+# needs [provider.catalog] models or a discovery endpoint; with neither the
+# list is empty and a client that picks its model from the list sees none,
+# although /api/chat still answers for any model the target serves.
 # The section mounts no /v1 route: a client that also chats on
-# /v1/chat/completions needs [server.bare_v1] with the same target.
+# /v1/chat/completions needs [server.bare_v1] with `default_target` (or a
+# `models` entry) naming the same provider or pool.
 # A client that sends an Ollama-engine field no other protocol has (Zed
-# sends keep_alive) needs lossy = true on the target's chat adapter, or
-# its chats are refused naming the field.
+# sends keep_alive and options.num_ctx on every chat) needs lossy = true on
+# the target's chat adapter, or its chats are refused naming the fields.
 # [server.ollama]
 # enabled = true
 # target = "ollama-upstream"

@@ -58,8 +58,10 @@ are the catalog id, which the client sends back. A request streams unless it
 sets `stream` to `false`. On the root routes, a model asked for as
 `name:latest` is served under its bare id when only that one is listed. A
 client field with no equivalent on the upstream protocol is refused by name
-like any other cross-format field, so a client that always sends
-`keep_alive` needs `lossy = true` on the target's chat adapter.
+like any other cross-format field, an `options` key the codec does not map
+included (`options.num_ctx`), so a client that always sends Ollama-only
+fields such as `keep_alive` or `num_ctx` needs `lossy = true` on the target's
+chat adapter.
 
 ## Boundaries
 

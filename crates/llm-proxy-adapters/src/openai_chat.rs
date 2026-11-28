@@ -522,6 +522,7 @@ fn encode_normalized_request(
 ) -> Result<serde_json::Value, ProviderError> {
     let carried = super::client_wire::apply_field_policy(
         client,
+        &target.provider_name,
         &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
         target.lossy,
     )?;
