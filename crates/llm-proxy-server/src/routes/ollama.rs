@@ -1,6 +1,8 @@
 //! Ollama-native client routes (plan 08, step 3): `/api/chat`, `/api/generate`
-//! and `/api/tags` under `/providers/{provider}`. Both generation routes
-//! resolve through the provider's `chat_completions` adapter (they are chat
+//! and `/api/tags` under `/providers/{provider}`, and, behind
+//! `[server.ollama]`, the Ollama server API at the root for clients that
+//! accept nothing but an Ollama server. Both generation routes resolve
+//! through the provider's `chat_completions` adapter (they are chat
 //! endpoints reached in the Ollama dialect) and reuse the same admission
 //! middleware chain.
 
@@ -8,9 +10,13 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, Response, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use axum::response::IntoResponse;
-use llm_proxy_core::ProviderRouteKind;
+use llm_proxy_core::{
+    ProviderConfig, ProviderRegistry, ProviderRouteKind, StaticModelCatalogEntry,
+};
+use llm_proxy_protocol::client::ollama::ShowEntry;
+use sha2::{Digest as _, Sha256};
 use tracing::{info, warn};
 
 use crate::middleware::RequestMeta;
@@ -18,6 +24,7 @@ use crate::state::AppState;
 
 use super::core_pipeline;
 use super::error_response::{ClientProtocol, RouteError, route_error_response};
+use super::models::map_catalog_error;
 
 pub(crate) async fn handle_ollama_chat(
     State(state): State<AppState>,
@@ -146,10 +153,7 @@ pub(crate) async fn handle_ollama_tags(
     req: axum::extract::Request,
 ) -> Response<Body> {
     let start = std::time::Instant::now();
-    let refresh_live = req
-        .uri()
-        .query()
-        .is_some_and(|q| q.contains("refresh=live"));
+    let refresh_live = is_refresh_live(&req);
     match handle_tags_inner(&state, &provider, refresh_live).await {
         Ok(response) => response,
         Err(error) => {
@@ -165,6 +169,12 @@ pub(crate) async fn handle_ollama_tags(
             route_error_response(ClientProtocol::Ollama, &error)
         }
     }
+}
+
+fn is_refresh_live(req: &axum::extract::Request) -> bool {
+    req.uri()
+        .query()
+        .is_some_and(|q| q.contains("refresh=live"))
 }
 
 async fn handle_tags_inner(
@@ -183,40 +193,317 @@ async fn handle_tags_inner(
         );
     })?;
 
-    // A pool name lists the union of its members' catalogs, like /v1/models.
+    let entries = target_catalog(state, provider_name, refresh_live).await?;
+    let digests: Vec<String> = entries.iter().map(|entry| digest_of(&entry.id)).collect();
+    let listed: Vec<ShowEntry<'_>> = entries
+        .iter()
+        .zip(digests.iter())
+        .map(|(entry, digest)| ShowEntry {
+            id: &entry.id,
+            digest,
+            context_length: entry.context_length,
+        })
+        .collect();
+    Ok(json_response(
+        llm_proxy_protocol::client::ollama::encode_tags_response(&listed),
+    ))
+}
+
+/// `GET /api/version` with `[server.ollama]` on: the Ollama release this
+/// server reports itself as.
+pub(crate) async fn handle_ollama_version(
+    State(state): State<AppState>,
+    meta: RequestMeta,
+) -> Response<Body> {
+    if !state.app_config().server.ollama.enabled {
+        return root_failure(
+            &state,
+            &meta.request_id.0,
+            None,
+            &RouteError::NotFound,
+            std::time::Instant::now(),
+        );
+    }
+    json_response(llm_proxy_protocol::client::ollama::version_response())
+}
+
+/// `GET /api/tags` with `[server.ollama]` on: the configured target's
+/// catalog.
+pub(crate) async fn handle_root_ollama_tags(
+    State(state): State<AppState>,
+    meta: RequestMeta,
+    req: axum::extract::Request,
+) -> Response<Body> {
+    let start = std::time::Instant::now();
+    let refresh_live = is_refresh_live(&req);
+    let served = match root_target(&state) {
+        Ok(target) => handle_tags_inner(&state, &target, refresh_live).await,
+        Err(error) => Err(error),
+    };
+    match served {
+        Ok(response) => response,
+        Err(error) => root_failure(&state, &meta.request_id.0, None, &error, start),
+    }
+}
+
+/// `POST /api/show` with `[server.ollama]` on: one model of the configured
+/// target, as Ollama describes a pulled one.
+pub(crate) async fn handle_ollama_show(
+    State(state): State<AppState>,
+    meta: RequestMeta,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response<Body> {
+    let start = std::time::Instant::now();
+    let served = match root_target(&state) {
+        Ok(target) => show_inner(&state, &target, &headers, &body).await,
+        Err(error) => Err(error),
+    };
+    match served {
+        Ok(response) => response,
+        Err(error) => root_failure(&state, &meta.request_id.0, None, &error, start),
+    }
+}
+
+async fn show_inner(
+    state: &AppState,
+    target: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response<Body>, RouteError> {
+    core_pipeline::validate_json_content_type(headers)?;
+    let raw: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| RouteError::InvalidRequest(format!("invalid JSON syntax: {e}")))?;
+    let requested = llm_proxy_protocol::client::ollama::show_request_model(&raw)
+        .ok_or_else(|| RouteError::InvalidRequest("model is required".into()))?;
+    let entries = target_catalog(state, target, false).await?;
+    let registry = state.providers();
+    let id = ollama_model_id(&registry, target, requested, &entries);
+    let Some(entry) = entries.iter().find(|entry| entry.id == id) else {
+        return Err(RouteError::UnknownModel(id));
+    };
+    let digest = digest_of(&entry.id);
+    let shown = ShowEntry {
+        id: &entry.id,
+        digest: &digest,
+        context_length: entry.context_length,
+    };
+    Ok(json_response(
+        llm_proxy_protocol::client::ollama::encode_show_response(&shown),
+    ))
+}
+
+/// `POST /api/chat` with `[server.ollama]` on: the configured target serves
+/// the request the provider-scoped route would.
+pub(crate) async fn handle_root_ollama_chat(
+    State(state): State<AppState>,
+    meta: RequestMeta,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response<Body> {
+    root_generation(state, meta, headers, body, false).await
+}
+
+/// `POST /api/generate` with `[server.ollama]` on.
+pub(crate) async fn handle_root_ollama_generate(
+    State(state): State<AppState>,
+    meta: RequestMeta,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response<Body> {
+    root_generation(state, meta, headers, body, true).await
+}
+
+async fn root_generation(
+    state: AppState,
+    meta: RequestMeta,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    generate: bool,
+) -> Response<Body> {
+    let start = std::time::Instant::now();
+    let target = match root_target(&state) {
+        Ok(target) => target,
+        Err(error) => return root_failure(&state, &meta.request_id.0, None, &error, start),
+    };
+    let body = root_model_body(&state, &target, body).await;
+    match handle_generation_inner(state, meta, target, headers, body, generate).await {
+        Ok(response) => response,
+        Err(error) => {
+            warn!(error = %error, "request failed");
+            route_error_response(ClientProtocol::Ollama, &error)
+        }
+    }
+}
+
+/// The target of a root Ollama request: `NotFound` while `[server.ollama]`
+/// is off; a target that no longer exists (a reload removed it) is a 404
+/// naming it.
+fn root_target(state: &AppState) -> Result<String, RouteError> {
+    if !state.app_config().server.ollama.enabled {
+        return Err(RouteError::NotFound);
+    }
+    let target = state
+        .app_config()
+        .server
+        .ollama
+        .target
+        .clone()
+        .ok_or_else(|| {
+            RouteError::Internal("[server.ollama] is enabled but names no target".into())
+        })?;
+    if !core_pipeline::route_target_exists(state, &target) {
+        return Err(RouteError::UnknownProvider(target));
+    }
+    Ok(target)
+}
+
+/// A failed root Ollama request: its ledger row, then the Ollama error body.
+fn root_failure(
+    state: &AppState,
+    request_id: &str,
+    provider: Option<&str>,
+    error: &RouteError,
+    start: std::time::Instant,
+) -> Response<Body> {
+    warn!(error = %error, "root Ollama request failed");
+    core_pipeline::emit_response_failed(&state.event_bus, request_id, provider, None, error, start);
+    route_error_response(ClientProtocol::Ollama, error)
+}
+
+/// The `ollama` CLI's tag for a model with no tag of its own.
+const LATEST: &[u8] = b":latest";
+
+/// The body of a root chat or generate request with its `model` set to the
+/// id the target serves ([`ollama_model_id`]). Unchanged when nothing is
+/// rewritten, and when it does not parse: the shared handler reports that.
+async fn root_model_body(
+    state: &AppState,
+    target: &str,
+    body: axum::body::Bytes,
+) -> axum::body::Bytes {
+    // Only a `name:latest` model is ever rewritten, and the shared handler
+    // parses the body anyway: every other body skips this parse.
+    if !body.windows(LATEST.len()).any(|window| window == LATEST) {
+        return body;
+    }
+    let Ok(mut raw) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return body;
+    };
+    let Some(requested) = raw.get("model").and_then(serde_json::Value::as_str) else {
+        return body;
+    };
+    let entries = target_catalog(state, target, false)
+        .await
+        .unwrap_or_default();
+    let registry = state.providers();
+    let served = ollama_model_id(&registry, target, requested, &entries);
+    if served == requested {
+        return body;
+    }
+    info!(
+        requested,
+        served, "a root Ollama request names an untagged model as :latest; serving the bare name"
+    );
+    let Some(request) = raw.as_object_mut() else {
+        return body;
+    };
+    request.insert("model".to_owned(), serde_json::Value::String(served));
+    match serde_json::to_vec(&raw) {
+        Ok(bytes) => axum::body::Bytes::from(bytes),
+        Err(error) => {
+            warn!(error = %error, "re-encoding a rewritten Ollama request failed; forwarding the original body");
+            body
+        }
+    }
+}
+
+/// The catalog `target` serves: a pool lists the union of its members'
+/// catalogs (the first listing of an id wins), a provider its own.
+async fn target_catalog(
+    state: &AppState,
+    target: &str,
+    refresh_live: bool,
+) -> Result<Vec<StaticModelCatalogEntry>, RouteError> {
+    // One registry snapshot answers the pool and member lookups alike, so a
+    // reload landing between them cannot split the view.
     let live_providers = state.providers();
-    let member_names: Vec<String> = match live_providers.pool(provider_name) {
+    let member_names: Vec<String> = match live_providers.pool(target) {
         Some(pool) => pool.members.clone(),
         None => {
-            if live_providers.get(provider_name).is_none() {
-                return Err(RouteError::UnknownProvider(provider_name.to_owned()));
+            if live_providers.get(target).is_none() {
+                return Err(RouteError::UnknownProvider(target.to_owned()));
             }
-            vec![provider_name.to_owned()]
+            vec![target.to_owned()]
         }
     };
-
-    let mut models = Vec::new();
+    let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for member in &member_names {
-        let Some(provider) = live_providers.get(member) else {
+    for member_name in &member_names {
+        let Some(provider) = live_providers.get(member_name) else {
             continue;
         };
-        let entries = state
+        let member_entries = state
             .model_catalogs()
             .catalog(provider, refresh_live)
             .await
-            .map_err(super::models::map_catalog_error)?;
-        for entry in entries {
+            .map_err(map_catalog_error)?;
+        for entry in member_entries {
             if seen.insert(entry.id.clone()) {
-                models.push(entry.id);
+                entries.push(entry);
             }
         }
     }
-    let body = llm_proxy_protocol::client::ollama::encode_tags_response(&models);
+    Ok(entries)
+}
+
+/// The catalog id a request's model name stands for. The `ollama` CLI asks
+/// for an untagged model as `name:latest`: a tagged name nothing knows (no
+/// catalog id, no member's model alias) stands for the bare name when that
+/// is known.
+fn ollama_model_id(
+    registry: &ProviderRegistry,
+    target: &str,
+    requested: &str,
+    entries: &[StaticModelCatalogEntry],
+) -> String {
+    let Some(bare) = requested.strip_suffix(":latest") else {
+        return requested.to_owned();
+    };
+    let known = |name: &str| {
+        entries.iter().any(|entry| entry.id == name) || aliased(registry, target, name)
+    };
+    if known(requested) || !known(bare) {
+        requested.to_owned()
+    } else {
+        bare.to_owned()
+    }
+}
+
+/// Whether a provider behind `target` maps `name` to an upstream model
+/// through its model aliases.
+fn aliased(registry: &ProviderRegistry, target: &str, name: &str) -> bool {
+    let has_alias = |provider: &ProviderConfig| provider.model_aliases.contains_key(name);
+    match registry.pool(target) {
+        Some(pool) => pool
+            .members
+            .iter()
+            .any(|member| registry.get(member).is_some_and(has_alias)),
+        None => registry.get(target).is_some_and(has_alias),
+    }
+}
+
+/// The digest standing in for a model file's: the sha256 hex of the id, so
+/// the same model answers the same one on every request.
+fn digest_of(id: &str) -> String {
+    format!("{:x}", Sha256::digest(id.as_bytes()))
+}
+
+fn json_response(body: serde_json::Value) -> Response<Body> {
     let mut response = (StatusCode::OK, axum::Json(body)).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        axum::http::HeaderValue::from_static("application/json"),
+        HeaderValue::from_static("application/json"),
     );
-    Ok(response)
+    response
 }

@@ -59,7 +59,8 @@ pub fn cmd_validate(config_path: Option<&Path>) -> Result<()> {
 
     let providers_dir = providers_dir_for(&path);
     // Every gate startup runs (protocols, self-loop, bare /v1 targets, the
-    // auth/passthrough combination) runs here too, on the same shared path.
+    // root Ollama API's target, the auth/passthrough combination) runs here
+    // too, on the same shared path.
     let adapter_registry = ProviderAdapterRegistry::builtin();
     let registry = crate::state::load_registry_with_checks(&app_config, &path, &adapter_registry)?;
 
@@ -347,6 +348,69 @@ enabled = true
             message.contains("bare_v1") && message.contains("ghost-pool"),
             "the validate error names the section and the unknown target: {message}"
         );
+    }
+
+    #[test]
+    fn cmd_validate_rejects_an_ollama_target_naming_no_provider_or_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            r#"[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "t"
+
+[server.ollama]
+enabled = true
+target = "ghost-pool"
+"#,
+        )
+        .unwrap();
+
+        let result = cmd_validate(Some(&config));
+        let err = result.expect_err("an Ollama target naming no provider or pool is invalid");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("server.ollama") && message.contains("ghost-pool"),
+            "the validate error names the section and the unknown target: {message}"
+        );
+
+        std::fs::create_dir(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            dir.path().join("providers/real.toml"),
+            r#"[provider]
+name = "real"
+api_key = "k"
+auth_style = "bearer"
+
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "https://api.example.com/v1/chat/completions"
+
+[provider.routes]
+chat_completions = "chat"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &config,
+            r#"[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "t"
+
+[server.ollama]
+enabled = true
+target = "real"
+"#,
+        )
+        .unwrap();
+        cmd_validate(Some(&config)).expect("an Ollama target naming a loaded provider validates");
     }
 
     #[test]

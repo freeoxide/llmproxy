@@ -35,6 +35,10 @@ be combined without breaking each other.
   Clients use the same URL shape as a single provider.
 - Bare `/v1/...` is off by default. When enabled, it resolves a model name to a
   provider or pool.
+- The Ollama server API at the root (`/api/version`, `/api/tags`, `/api/show`,
+  `/api/chat`, `/api/generate`) is off by default. When enabled, one
+  configured provider or pool answers it, for clients that accept nothing but
+  an Ollama server.
 - Provider selection stays out of request headers.
 
 This amends locked decisions 1 and 2 in `docs/completed/remodel-proxy.md`. The

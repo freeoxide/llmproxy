@@ -137,6 +137,7 @@ fn state_with(
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: bare,
+            ollama: Default::default(),
             preflight: Default::default(),
             semantic_cache: Default::default(),
         },

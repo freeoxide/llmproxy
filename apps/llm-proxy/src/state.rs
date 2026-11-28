@@ -590,8 +590,9 @@ fn spawn_managed_key_refresh(
 /// Loads the provider and pool registry from the directory beside
 /// `config_path` and runs every cross-check that needs both the app config
 /// and the registry: known protocol names, self-loop refusal (backlog 32),
-/// bare `/v1/*` target resolution, and the auth/passthrough combination.
-/// Shared by startup and `llm-proxy validate`, so both refuse the same set.
+/// bare `/v1/*` target resolution, the root Ollama API's target, and the
+/// auth/passthrough combination. Shared by startup and `llm-proxy validate`,
+/// so both refuse the same set.
 pub fn load_registry_with_checks(
     app_config: &AppConfig,
     config_path: &Path,
@@ -639,6 +640,18 @@ pub fn load_registry_with_checks(
         anyhow::bail!(
             "validating [server.bare_v1] against the loaded providers and pools: {}",
             bare_problems.join("; ")
+        );
+    }
+
+    // The root Ollama API's target, for the same reason.
+    let ollama_problems =
+        llm_proxy_core::ollama_target_problems(&app_config.server.ollama, |name| {
+            registry.contains_route(name)
+        });
+    if !ollama_problems.is_empty() {
+        anyhow::bail!(
+            "validating [server.ollama] against the loaded providers and pools: {}",
+            ollama_problems.join("; ")
         );
     }
 
@@ -1316,6 +1329,65 @@ enabled = true
         .expect("a bare /v1 target naming a configured provider builds the state");
     }
 
+    fn write_ollama_config(dir: &std::path::Path, target: &str) -> std::path::PathBuf {
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "ollama-test"
+
+[server.ollama]
+enabled = true
+target = "{target}"
+"#
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn load_toml_state_rejects_an_ollama_target_naming_nothing_loadable() {
+        let dir = tempfile::tempdir().unwrap();
+        write_provider_file(dir.path(), None);
+        let path = write_ollama_config(dir.path(), "ghost-pool");
+
+        let err = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect_err("an Ollama target naming no provider or pool must fail startup");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("server.ollama") && message.contains("ghost-pool"),
+            "the error names the section and the unknown target: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_toml_state_builds_with_an_ollama_target_that_is_a_real_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        write_provider_file(dir.path(), None);
+        let path = write_ollama_config(dir.path(), "egress-test");
+
+        load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect("an Ollama target naming a configured provider builds the state");
+    }
+
     /// A client-keys config for provider `seeded` whose `[auth]` holds key
     /// `laptop`, with `auth_tables` written after its verifier: its windows,
     /// and whatever other keys the test adds.
@@ -1821,6 +1893,7 @@ path = "usage.db"
                 endpoint_families: Default::default(),
                 upstream_timeouts: Default::default(),
                 bare_v1: Default::default(),
+                ollama: Default::default(),
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
             },

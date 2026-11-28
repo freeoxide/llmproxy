@@ -297,7 +297,7 @@ fn decode_client(
     options: &ExecuteOptions,
     streaming: bool,
 ) -> Result<DecodedClient, BridgeError> {
-    let core = match spec.format {
+    let mut core = match spec.format {
         ClientWireFormat::AnthropicMessages => {
             let request: MessageRequest = serde_json::from_value(body.clone())
                 .map_err(|error| BridgeError::invalid(format!("invalid request body: {error}")))?;
@@ -316,7 +316,7 @@ fn decode_client(
         }
         ClientWireFormat::OllamaChat => ollama::decode_chat_request(body)?,
         ClientWireFormat::OllamaGenerate => ollama::decode_generate_request(body)?,
-        // `ClientWireFormat` is non-exhaustive; a future dialect has no
+        // `ClientWireFormat` is non_exhaustive; a future dialect has no
         // decode path here until this bridge learns it.
         other => {
             return Err(BridgeError::invalid(format!(
@@ -325,6 +325,16 @@ fn decode_client(
             )));
         }
     };
+    // Ollama streams unless the body says otherwise. Here the caller picks
+    // the framing with the method it calls, so a body that does not say
+    // follows that choice.
+    if matches!(
+        spec.format,
+        ClientWireFormat::OllamaChat | ClientWireFormat::OllamaGenerate
+    ) && body.get("stream").is_none_or(Value::is_null)
+    {
+        core.stream = streaming;
+    }
     let wire = ClientWireRequest::new(spec.format, body.clone());
     Ok(DecodedClient { core, wire, spec })
 }
@@ -739,6 +749,7 @@ fn embedded_server_config() -> ServerConfig {
         endpoint_families: Default::default(),
         upstream_timeouts: Default::default(),
         bare_v1: Default::default(),
+        ollama: Default::default(),
         preflight: Default::default(),
         semantic_cache: Default::default(),
     }

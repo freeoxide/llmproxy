@@ -111,6 +111,7 @@ pub fn provenance_report(
     let mut rows = server_rows(&table, &config.server, env);
     rows.extend(metrics_rows(&table, &config.server));
     rows.extend(feature_rows(&table, &config.server));
+    rows.extend(route_rows(&table, &config.server));
     rows.extend(auth_and_storage_rows(&table, config));
     if env.rust_log_format.is_some() {
         rows.push(line(
@@ -293,11 +294,6 @@ fn feature_rows(
             source_of(table, &["server", "upstream_timeouts", "total"]),
         ),
         line(
-            "server.bare_v1.enabled",
-            server.bare_v1.enabled.to_string(),
-            source_of(table, &["server", "bare_v1", "enabled"]),
-        ),
-        line(
             "server.preflight.mode",
             match server.preflight.mode {
                 llm_proxy_core::PreflightMode::Off => "off",
@@ -342,6 +338,20 @@ fn feature_rows(
             server.idempotency.max_entries.to_string(),
             source_of(table, &["server", "idempotency", "max_entries"]),
         ),
+    ]
+}
+
+/// The opt-in route sections: bare `/v1/*` and the root Ollama API.
+fn route_rows(
+    table: &toml::Table,
+    server: &llm_proxy_core::ServerConfig,
+) -> Vec<SettingProvenance> {
+    vec![
+        line(
+            "server.bare_v1.enabled",
+            server.bare_v1.enabled.to_string(),
+            source_of(table, &["server", "bare_v1", "enabled"]),
+        ),
         line(
             "server.bare_v1.models",
             render_bare_v1_models(server),
@@ -355,6 +365,20 @@ fn feature_rows(
                 .clone()
                 .unwrap_or_else(|| "none".to_owned()),
             source_of(table, &["server", "bare_v1", "default_target"]),
+        ),
+        line(
+            "server.ollama.enabled",
+            server.ollama.enabled.to_string(),
+            source_of(table, &["server", "ollama", "enabled"]),
+        ),
+        line(
+            "server.ollama.target",
+            server
+                .ollama
+                .target
+                .clone()
+                .unwrap_or_else(|| "none".to_owned()),
+            source_of(table, &["server", "ollama", "target"]),
         ),
     ]
 }
@@ -616,6 +640,10 @@ enabled = true
 "claude-sonnet-4-6" = "anthropic"
 "gpt-4o" = "openai"
 
+[server.ollama]
+enabled = true
+target = "local"
+
 [server.endpoint_families.messages]
 max_body_bytes = 2048
 request_timeout = "60s"
@@ -644,6 +672,8 @@ prune_interval = "2h"
                 "server.bare_v1.models",
                 "claude-sonnet-4-6 -> anthropic, gpt-4o -> openai",
             ),
+            ("server.ollama.enabled", "true"),
+            ("server.ollama.target", "local"),
             (
                 "server.endpoint_families",
                 "messages: max_body_bytes=2048, request_timeout=60s",
@@ -690,6 +720,8 @@ server_name = "t"
             "server.metrics.otlp.interval",
             "server.bare_v1.models",
             "server.bare_v1.default_target",
+            "server.ollama.enabled",
+            "server.ollama.target",
             "server.endpoint_families",
             "auth.admin",
             "storage.max_age",
@@ -705,6 +737,8 @@ server_name = "t"
             );
         }
         assert_eq!(find(&rows, "auth.admin").value, "absent");
+        assert_eq!(find(&rows, "server.ollama.enabled").value, "false");
+        assert_eq!(find(&rows, "server.ollama.target").value, "none");
         assert_eq!(
             find(&rows, "server.metrics.otlp.endpoint").value,
             "disabled"

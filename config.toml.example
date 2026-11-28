@@ -79,6 +79,22 @@ margin_tokens = 512
 # ttl = "24h"
 # max_entries = 1000
 
+# The Ollama server API at the root (plan 13), for a client that can be
+# pointed only at an Ollama server: GET /api/version, GET /api/tags,
+# POST /api/show, POST /api/chat and POST /api/generate, answered by one
+# provider or pool through the same client auth, limits and usage ledger as
+# every other route. `target` must name a loaded provider or pool; startup
+# and `llm-proxy validate` refuse one that does not. Off by default: those
+# paths 404. A change here needs a restart.
+# The section mounts no /v1 route: a client that also chats on
+# /v1/chat/completions needs [server.bare_v1] with the same target.
+# A client that sends an Ollama-engine field no other protocol has (Zed
+# sends keep_alive) needs lossy = true on the target's chat adapter, or
+# its chats are refused naming the field.
+# [server.ollama]
+# enabled = true
+# target = "ollama-upstream"
+
 # Client authentication for proxy routes.
 #
 # mode = "none" (default): no client authentication. Only permitted while

@@ -118,6 +118,7 @@ fn test_config() -> AppConfig {
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
             preflight: Default::default(),
             semantic_cache: Default::default(),
         },

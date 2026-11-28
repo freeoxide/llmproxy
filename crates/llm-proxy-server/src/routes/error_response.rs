@@ -59,6 +59,10 @@ pub(super) enum RouteError {
     ModelNotAllowed(String),
     #[error("unknown provider: {0}")]
     UnknownProvider(String),
+    /// A model the route's catalog does not list (`/api/show` of the root
+    /// Ollama API): 404 naming the model.
+    #[error("model not found: {0}")]
+    UnknownModel(String),
     #[error("unsupported route: {0}")]
     UnsupportedRoute(String),
     #[error("invalid provider name: {0}")]
@@ -362,6 +366,7 @@ pub(crate) fn route_error_variant_name(error: &RouteError) -> &'static str {
         RouteError::InvalidRequest(_) => "InvalidRequest",
         RouteError::ModelNotAllowed(_) => "ModelNotAllowed",
         RouteError::UnknownProvider(_) => "UnknownProvider",
+        RouteError::UnknownModel(_) => "UnknownModel",
         RouteError::UnsupportedRoute(_) => "UnsupportedRoute",
         RouteError::InvalidProviderName(_) => "InvalidProviderName",
         RouteError::Upstream { .. } => "Upstream",
@@ -402,6 +407,11 @@ pub(crate) fn extract_error_fields(error: &RouteError) -> (StatusCode, &'static 
             StatusCode::NOT_FOUND,
             "not_found_error",
             format!("unknown provider: {provider}"),
+        ),
+        RouteError::UnknownModel(model) => (
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            format!("model '{model}' not found"),
         ),
         RouteError::UnsupportedRoute(msg) => (
             StatusCode::BAD_REQUEST,
@@ -1234,6 +1244,7 @@ mod tests {
             RouteError::InvalidRequest("x".into()),
             RouteError::ModelNotAllowed("x".into()),
             RouteError::UnknownProvider("x".into()),
+            RouteError::UnknownModel("x".into()),
             RouteError::UnsupportedRoute("x".into()),
             RouteError::InvalidProviderName("x".into()),
             RouteError::Upstream {

@@ -19,7 +19,7 @@ catalogs, and transport.
 | Anthropic Messages | yes | yes |
 | OpenAI Responses | yes | yes |
 | Gemini GenerateContent | yes | yes |
-| Ollama (`/api/chat`, `/api/generate`, `/api/tags`) | yes | no |
+| Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/show`) | yes | no |
 
 The client routes are:
 
@@ -36,11 +36,30 @@ GET  /providers/{provider}/v1/models
 GET  /providers/{provider}/api/tags
 ```
 
+With `[server.ollama]` enabled, the Ollama server API is also served at the
+root, answered by the one provider or pool the section names:
+
+```text
+GET  /api/version
+GET  /api/tags
+POST /api/show
+POST /api/chat
+POST /api/generate
+```
+
 The Responses and Gemini-native routes resolve through the provider's
 `routes.responses` and `routes.generate_content` adapter entries; the Ollama
 routes resolve through `routes.chat_completions`. Ollama is a client dialect
 only — there is no Ollama upstream adapter; the same admission, routing and
 accounting pipeline serves every dialect.
+
+The Ollama routes list and describe the target's catalog: `name` and `model`
+are the catalog id, which the client sends back. A request streams unless it
+sets `stream` to `false`. On the root routes, a model asked for as
+`name:latest` is served under its bare id when only that one is listed. A
+client field with no equivalent on the upstream protocol is refused by name
+like any other cross-format field, so a client that always sends
+`keep_alive` needs `lossy = true` on the target's chat adapter.
 
 ## Boundaries
 

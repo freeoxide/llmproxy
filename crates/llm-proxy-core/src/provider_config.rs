@@ -293,6 +293,11 @@ pub struct ServerConfig {
     /// a model name resolves to a provider or pool.
     #[serde(default)]
     pub bare_v1: BareV1Config,
+    /// The Ollama server API at the root (`/api/version`, `/api/tags`,
+    /// `/api/show`, `/api/chat`, `/api/generate`): off by default; when
+    /// enabled, one provider or pool answers them.
+    #[serde(default)]
+    pub ollama: OllamaServerConfig,
     /// Context-window preflight (plan 05 step 8): warn by default.
     #[serde(default)]
     pub preflight: PreflightConfig,
@@ -480,6 +485,22 @@ pub struct BareV1Config {
     /// model a 404 naming the model.
     #[serde(default)]
     pub default_target: Option<String>,
+}
+
+/// The Ollama server API at the root (`[server.ollama]`): off by default.
+/// When enabled, `/api/version`, `/api/tags`, `/api/show`, `/api/chat` and
+/// `/api/generate` answer from the catalog of one provider or pool, for
+/// clients that can be pointed only at an Ollama server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OllamaServerConfig {
+    /// Serve the Ollama API routes at the root. Default `false`: those
+    /// paths 404.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The provider or pool that answers them. Required when enabled.
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 /// The retry/failover ladder for one route (plan 04 steps 2-3, 6). Present
@@ -3148,6 +3169,7 @@ pub fn load_app_config(path: impl AsRef<Path>) -> Result<AppConfig, CoreError> {
         }
     })?;
     validate_bare_v1(&cfg)?;
+    validate_ollama_server(&cfg)?;
     Ok(cfg)
 }
 
@@ -3202,6 +3224,48 @@ pub fn bare_v1_target_problems(
         ));
     }
     problems
+}
+
+/// Root Ollama API validation within the app config alone: an enabled
+/// `[server.ollama]` needs a target. The target is cross-checked against the
+/// loaded registry where it is available (startup and `llm-proxy validate`)
+/// through [`ollama_target_problems`], because provider files load after
+/// this runs; a target that disappears later 404s at request time naming it.
+fn validate_ollama_server(cfg: &AppConfig) -> Result<(), CoreError> {
+    let ollama = &cfg.server.ollama;
+    if !ollama.enabled {
+        return Ok(());
+    }
+    if ollama.target.as_deref().is_none_or(str::is_empty) {
+        return Err(CoreError::ConfigValidation {
+            message: "server.ollama is enabled but has no target; name the provider or pool \
+                      that answers the root /api routes"
+                .to_owned(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+/// Cross-checks the `[server.ollama]` target against `route_exists` (the
+/// registry's provider and pool names). Returns one message when the target
+/// names nothing loadable; a disabled [`OllamaServerConfig`] is not checked.
+/// Called by the startup path and the validate command, which see both the
+/// app config and the registry.
+#[must_use]
+pub fn ollama_target_problems(
+    ollama: &OllamaServerConfig,
+    route_exists: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    match ollama {
+        OllamaServerConfig {
+            enabled: true,
+            target: Some(target),
+        } if !route_exists(target) => vec![format!(
+            "server.ollama target \"{target}\" names no configured provider or pool"
+        )],
+        _ => Vec::new(),
+    }
 }
 
 /// Names every change between two config snapshots that hot reload cannot
@@ -4545,6 +4609,111 @@ enabled = true
             default_target: None,
         };
         assert!(bare_v1_target_problems(&bare, |_| false).is_empty());
+    }
+
+    /// An app config whose only variable part is `ollama_section` (empty:
+    /// no `[server.ollama]` at all), written under `dir`: its path.
+    fn write_config_with_ollama_section(dir: &Path, ollama_section: &str) -> PathBuf {
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "t"
+{ollama_section}"#
+            ),
+        )
+        .expect("write config");
+        cfg_path
+    }
+
+    #[test]
+    fn an_absent_ollama_section_is_off() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write_config_with_ollama_section(dir.path(), "");
+        let config = load_app_config(&path).expect("a config without the section still loads");
+        assert!(!config.server.ollama.enabled);
+        assert_eq!(config.server.ollama.target, None);
+    }
+
+    #[test]
+    fn an_enabled_ollama_section_needs_a_target() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for section in [
+            "[server.ollama]\nenabled = true\n",
+            "[server.ollama]\nenabled = true\ntarget = \"\"\n",
+        ] {
+            let path = write_config_with_ollama_section(dir.path(), section);
+            let err = load_app_config(&path)
+                .expect_err("enabled with no usable target is a config error");
+            assert!(
+                err.to_string().contains("server.ollama"),
+                "the load error names the section: {err}"
+            );
+        }
+        let path = write_config_with_ollama_section(
+            dir.path(),
+            "[server.ollama]\nenabled = true\ntarget = \"local\"\n",
+        );
+        load_app_config(&path)
+            .expect("enabled with a target loads; the registry cross-check runs later");
+    }
+
+    #[test]
+    fn an_unknown_key_under_the_ollama_section_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write_config_with_ollama_section(
+            dir.path(),
+            "[server.ollama]\nenabled = false\nport = 11434\n",
+        );
+        let err = load_app_config(&path).expect_err("the section rejects unknown keys, off or on");
+        assert!(err.to_string().contains("port"), "{err}");
+    }
+
+    #[test]
+    fn an_ollama_target_naming_nothing_loadable_is_reported() {
+        let on = OllamaServerConfig {
+            enabled: true,
+            target: Some("ghost".to_owned()),
+        };
+        let problems = ollama_target_problems(&on, |name| name == "real");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("server.ollama") && problems[0].contains("ghost"),
+            "the problem names the section and the target: {}",
+            problems[0]
+        );
+        assert!(ollama_target_problems(&on, |name| name == "ghost").is_empty());
+    }
+
+    #[test]
+    fn a_disabled_ollama_section_is_not_checked() {
+        let off = OllamaServerConfig {
+            enabled: false,
+            target: Some("ghost".to_owned()),
+        };
+        assert!(ollama_target_problems(&off, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_changed_ollama_section_needs_a_restart() {
+        // Routes are mounted when the router is built, so the section can
+        // never change under a reload.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let off =
+            load_app_config(write_config_with_ollama_section(dir.path(), "")).expect("off loads");
+        let on = load_app_config(write_config_with_ollama_section(
+            dir.path(),
+            "[server.ollama]\nenabled = true\ntarget = \"local\"\n",
+        ))
+        .expect("on loads");
+        assert_eq!(restart_required_changes(&off, &on), ["server.ollama"]);
+        assert!(restart_required_changes(&on, &on).is_empty());
     }
 
     #[test]

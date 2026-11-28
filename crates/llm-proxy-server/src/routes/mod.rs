@@ -46,7 +46,11 @@ use health::{health, ready, version};
 use llm_proxy_core::{family_max_body_bytes, family_request_timeout};
 use messages::{handle_bare_messages, handle_messages};
 use models::handle_models;
-use ollama::{handle_ollama_chat, handle_ollama_generate, handle_ollama_tags};
+use ollama::{
+    handle_ollama_chat, handle_ollama_generate, handle_ollama_show, handle_ollama_tags,
+    handle_ollama_version, handle_root_ollama_chat, handle_root_ollama_generate,
+    handle_root_ollama_tags,
+};
 use responses::handle_responses;
 use token_count::count_tokens;
 
@@ -69,8 +73,9 @@ fn family(spec: FamilySpec) -> axum::Extension<FamilySpec> {
 const NOT_FOUND_BODY_DRAIN_LIMIT: usize = 1024;
 
 /// Build the full HTTP router: `/health`, `/ready`, `/version`, provider API
-/// routes under `/providers/{provider}/v1/*`, and the 404/405 fallbacks. The
-/// admin `/usage` surface merges in only under the `admin_on_main_listener` opt-in.
+/// routes under `/providers/{provider}/v1/*`, the opt-in root Ollama API
+/// (`[server.ollama]`), and the 404/405 fallbacks. The admin `/usage`
+/// surface merges in only under the `admin_on_main_listener` opt-in.
 pub fn router(state: AppState) -> Router {
     let id_gen = Arc::clone(&state.request_id_gen);
     let trace = TraceLayer::new_for_http().make_span_with(make_request_span);
@@ -118,7 +123,7 @@ pub fn router(state: AppState) -> Router {
 
 /// The provider-scoped API surface: every client dialect's route, each under
 /// its endpoint family's admission chain, plus the opt-in bare `/v1/*` routes
-/// (plan 04 step 11).
+/// (plan 04 step 11) and the opt-in root Ollama API (`[server.ollama]`).
 #[expect(
     clippy::too_many_lines,
     reason = "a route table with one block per endpoint family; the family loops below replaced a longer unrolled list"
@@ -311,6 +316,22 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
             .route("/v1/chat/completions", post(handle_bare_chat_completions))
             .layer(admission(FAMILY_CHAT_COMPLETIONS));
         api = api.merge(bare_messages).merge(bare_chat);
+    }
+
+    // The Ollama server API at the root, for clients that accept nothing
+    // else: off by default, so those paths fall through to the 404 fallback;
+    // on, one configured provider or pool answers them.
+    if config.ollama.enabled {
+        let ollama_models = Router::new()
+            .route("/api/version", get(handle_ollama_version))
+            .route("/api/tags", get(handle_root_ollama_tags))
+            .layer(admission(FAMILY_MODELS));
+        let ollama_api = Router::new()
+            .route("/api/show", post(handle_ollama_show))
+            .route("/api/chat", post(handle_root_ollama_chat))
+            .route("/api/generate", post(handle_root_ollama_generate))
+            .layer(admission(FAMILY_OLLAMA));
+        api = api.merge(ollama_models).merge(ollama_api);
     }
     api
 }
@@ -638,6 +659,7 @@ mod auth_gate_tests {
                 endpoint_families: Default::default(),
                 upstream_timeouts: Default::default(),
                 bare_v1: Default::default(),
+                ollama: Default::default(),
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
             },

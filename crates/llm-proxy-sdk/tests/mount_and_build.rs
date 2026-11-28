@@ -40,6 +40,7 @@ fn app_config() -> core::AppConfig {
             endpoint_families: HashMap::new(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
             preflight: Default::default(),
             semantic_cache: Default::default(),
         },
