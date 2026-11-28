@@ -592,7 +592,8 @@ pub struct PoolHealthConfig {
 ///
 /// A member still cooling down is left out while another can serve, and a
 /// session a sticky pool is pinned to stays on its member. `rotate` and
-/// `weighted` keep a turn and running weights in the engine, which start
+/// `weighted` keep a turn and running weights in the engine, and `fastest`
+/// keeps each member's time to its first event there. All of it starts
 /// afresh at a reload or a restart.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -609,6 +610,17 @@ pub enum PoolStrategy {
     /// after it make up the difference, so they can run longer than a
     /// weight.
     Weighted,
+    /// The member whose price for the model makes the request cost least:
+    /// its input price times the estimated input tokens, plus its output
+    /// price times `max_tokens` (1024 when unset). Members without a price
+    /// for the model follow the priced ones, and with none priced the
+    /// configured order stands.
+    Cheapest,
+    /// The member that reached its first event soonest lately. Only a
+    /// stream measures a member; the rest follow the measured ones, and one
+    /// request in five starts on one left unmeasured. With nothing measured
+    /// the configured order stands.
+    Fastest,
 }
 
 /// A named pool of providers served at `/providers/{pool}/v1/...`
@@ -6666,10 +6678,12 @@ db_host = "postgres.example"
 
     #[test]
     fn an_unknown_strategy_is_rejected_with_the_allowed_names() {
-        const ALLOWED: [(&str, PoolStrategy); 3] = [
+        const ALLOWED: [(&str, PoolStrategy); 5] = [
             ("ordered", PoolStrategy::Ordered),
             ("rotate", PoolStrategy::Rotate),
             ("weighted", PoolStrategy::Weighted),
+            ("cheapest", PoolStrategy::Cheapest),
+            ("fastest", PoolStrategy::Fastest),
         ];
         for (name, strategy) in ALLOWED {
             let pool =
@@ -6704,7 +6718,7 @@ db_host = "postgres.example"
                 .contains("at least 1"),
             "a member cannot be weighed out of the pool"
         );
-        for other in ["ordered", "rotate"] {
+        for other in ["ordered", "rotate", "cheapest", "fastest"] {
             assert!(
                 pool_problem(&format!(
                     "strategy = \"{other}\"\nweights = {{ alpha = 3 }}\n"

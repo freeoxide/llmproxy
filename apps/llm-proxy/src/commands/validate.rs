@@ -397,7 +397,7 @@ strategy = "shuffled"
         let message = format!("{err:#}");
         assert!(
             message.contains("shuffled")
-                && ["ordered", "rotate", "weighted"]
+                && ["ordered", "rotate", "weighted", "cheapest", "fastest"]
                     .iter()
                     .all(|name| message.contains(name)),
             "the validate error names what was written and what is allowed: {message}"

@@ -19,9 +19,9 @@ use axum::routing::post;
 use futures::StreamExt;
 use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
-    AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, IdempotencyConfig, PoolConfig,
-    PoolStrategy, ProviderAdapterConfig, ProviderConfig, ProviderRegistry, ProviderRouteKind,
-    ProviderRoutesConfig, RetryConfig, ServerConfig,
+    AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, IdempotencyConfig, ModelId,
+    ModelPricing, PoolConfig, PoolStrategy, ProviderAdapterConfig, ProviderConfig,
+    ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
 use llm_proxy_engine::{
     Affinity, AffinityTable, ClientDialect, CooldownStore, Cooldowns, Engine, EngineBuilder,
@@ -33,6 +33,7 @@ use llm_proxy_protocol::core::{
 use llm_proxy_storage::{
     AttemptCompleted, AttemptOutcome, EventBus, ProxyEvent, RecordingBus, RequestReceived,
 };
+use rust_decimal::Decimal;
 use secrecy::SecretString;
 
 async fn spawn_upstream(app: Router) -> String {
@@ -316,6 +317,20 @@ fn member(name: &str, endpoint: String, api_keys: Option<Vec<&str>>) -> Provider
         pricing_sync: None,
         prompt_cache: None,
     }
+}
+
+/// [`member`] charging `input` and `output` millionths of a dollar per token,
+/// in and out, for the model the tests ask for.
+fn priced(mut provider: ProviderConfig, input: i64, output: i64) -> ProviderConfig {
+    provider.pricing.insert(
+        ModelId::new("claude-sonnet-4-6"),
+        ModelPricing {
+            input: Decimal::new(input, 6),
+            output: Decimal::new(output, 6),
+            ..ModelPricing::default()
+        },
+    );
+    provider
 }
 
 fn pool(
@@ -2616,11 +2631,15 @@ async fn weighted_follows_the_member_weights() {
 #[tokio::test]
 async fn a_cooling_member_is_skipped_under_every_strategy() {
     // a fails its first call; b and c always serve. Under `weighted` a and b
-    // weigh 3 and c 1, so the first pick is still a.
+    // weigh 3 and c 1, so the first pick is still a; `cheapest` and
+    // `fastest`, with no price and no sample to go by, start on a as
+    // `ordered` does.
     for (strategy, weights) in [
         (PoolStrategy::Ordered, vec![]),
         (PoolStrategy::Rotate, vec![]),
         (PoolStrategy::Weighted, vec![("a", 3), ("b", 3), ("c", 1)]),
+        (PoolStrategy::Cheapest, vec![]),
+        (PoolStrategy::Fastest, vec![]),
     ] {
         let (members, calls) = tagged_members(&["a", "b", "c"], &[1, 0, 0]).await;
         let cooldowns = Arc::new(CooldownStore::new());
@@ -2721,11 +2740,15 @@ async fn failover_works_under_every_strategy() {
     // alpha and beta fail their first call; spare always serves. One attempt
     // per member, so every failure is a failover to the next in the order.
     // Under `rotate` and `weighted` the turn also reaches beta, behind
-    // spare; `ordered` starts on spare once alpha is cooling.
+    // spare; `ordered` starts on spare once alpha is cooling, and so do
+    // `cheapest` and `fastest`, which here have neither a price nor a
+    // sample to go by.
     for (strategy, failed_members) in [
         (PoolStrategy::Ordered, vec!["alpha"]),
         (PoolStrategy::Rotate, vec!["alpha", "beta"]),
         (PoolStrategy::Weighted, vec!["alpha", "beta"]),
+        (PoolStrategy::Cheapest, vec!["alpha"]),
+        (PoolStrategy::Fastest, vec!["alpha"]),
     ] {
         let (members, _) = tagged_members(&["alpha", "spare", "beta"], &[1, 0, 1]).await;
         let (engine, bus) = build_engine(
@@ -2967,6 +2990,257 @@ async fn a_pin_does_not_reach_a_rotate_pool_that_is_not_sticky() {
         ["from-a", "from-b", "from-a", "from-b"],
         "a pin made by another pool does not hold the session here"
     );
+}
+
+#[tokio::test]
+async fn cheapest_sends_the_request_to_the_lowest_priced_member() {
+    // a is listed first and charges twice what b does per input token.
+    let a = priced(
+        member("a", spawn_upstream(upstream_tagged("a", 0).0).await, None),
+        4,
+        10,
+    );
+    let b = priced(
+        member("b", spawn_upstream(upstream_tagged("b", 0).0).await, None),
+        2,
+        10,
+    );
+    let cost = routed(
+        "cost",
+        &["a", "b"],
+        PoolStrategy::Cheapest,
+        &[],
+        one_attempt(Duration::from_secs(30)),
+    );
+    let (engine, _) = build_engine(vec![a, b], vec![cost.clone()]);
+    assert_eq!(
+        served_by(&engine, "cost", 3).await,
+        ["from-b"; 3],
+        "every request starts on the member that costs least"
+    );
+
+    // With no price to go by, the first member serves.
+    let (members, _) = tagged_members(&["a", "b"], &[0, 0]).await;
+    let (engine, _) = build_engine(members, vec![cost]);
+    assert_eq!(
+        served_by(&engine, "cost", 3).await,
+        ["from-a"; 3],
+        "an unpriced pool keeps the failover order"
+    );
+}
+
+#[tokio::test]
+async fn fastest_prefers_the_member_that_answers_first() {
+    // slow waits 150 ms before its first event; fast answers at once and is
+    // listed first.
+    let fast = member(
+        "fast",
+        spawn_upstream(upstream_tagged_stream("fast", 0)).await,
+        None,
+    );
+    let slow = member(
+        "slow",
+        spawn_upstream(paused(
+            upstream_tagged_stream("slow", 0),
+            Duration::from_millis(150),
+        ))
+        .await,
+        None,
+    );
+    let (engine, _) = build_engine(
+        vec![fast, slow],
+        vec![routed(
+            "swift",
+            &["fast", "slow"],
+            PoolStrategy::Fastest,
+            &[],
+            one_attempt(Duration::from_secs(30)),
+        )],
+    );
+
+    // Nothing is measured, so the first stream starts on fast and measures
+    // it. The four after it start there too, slow being unmeasured; the
+    // sixth explores slow, which measures it in turn.
+    let mut served = Vec::new();
+    for prompt in [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    ] {
+        served.push(answered_by(engine.clone(), saying("swift", prompt, None, true)).await);
+    }
+    assert_eq!(
+        served,
+        [
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-slow",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+        ],
+        "the probe measures the slow member once; every request after it is served by the fast one"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_committed_in_silence_measures_nothing() {
+    // fast answers at once and is listed first; silent never sends an event,
+    // so a stream started there commits on an empty head once the hold
+    // budget runs out.
+    let fast = member(
+        "fast",
+        spawn_upstream(upstream_tagged_stream("fast", 0)).await,
+        None,
+    );
+    let silent = member(
+        "silent",
+        spawn_upstream(upstream_silent_stream()).await,
+        None,
+    );
+    let mut held = one_attempt(Duration::from_secs(30));
+    held.hold = Duration::from_millis(200);
+    let (engine, _) = build_engine(
+        vec![fast, silent],
+        vec![routed(
+            "held",
+            &["fast", "silent"],
+            PoolStrategy::Fastest,
+            &[],
+            held,
+        )],
+    );
+
+    // The first stream measures fast and the sixth probes silent. Had the
+    // hold budget's expiry counted as a sample, silent would be measured,
+    // and nothing after that would start there.
+    let mut served = Vec::new();
+    for request in 1..=11 {
+        let stream = engine
+            .execute_stream(saying("held", &request.to_string(), None, true))
+            .await
+            .expect("the stream commits");
+        served.push(if stream.head.is_empty() {
+            "silent".to_owned()
+        } else {
+            stream_text(stream).await
+        });
+    }
+    assert_eq!(
+        served,
+        [
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "silent",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "silent",
+        ],
+        "the hold budget running out is no first-event time: silent stays unmeasured, so the \
+         probe comes round to it again"
+    );
+}
+
+#[tokio::test]
+async fn fastest_without_streamed_requests_keeps_the_configured_order() {
+    let (members, calls) = tagged_members(&["a", "b", "c"], &[0, 0, 0]).await;
+    let (engine, _) = build_engine(
+        members,
+        vec![routed(
+            "swift",
+            &["a", "b", "c"],
+            PoolStrategy::Fastest,
+            &[],
+            one_attempt(Duration::from_secs(30)),
+        )],
+    );
+
+    assert_eq!(
+        served_by(&engine, "swift", 10).await,
+        ["from-a"; 10],
+        "a request that is not a stream measures no member, so none is ranked ahead of the first"
+    );
+    assert_eq!(
+        call_counts(&calls),
+        [10, 0, 0],
+        "and nothing is sent looking for a measurement"
+    );
+}
+
+#[tokio::test]
+async fn a_pinned_session_stays_on_its_member_under_cheapest_and_fastest() {
+    // b is listed first and is the cheaper and the faster of the two; the
+    // session is pinned to a before it asks.
+    for strategy in [PoolStrategy::Cheapest, PoolStrategy::Fastest] {
+        let stream = strategy == PoolStrategy::Fastest;
+        let answer = |tag| {
+            if stream {
+                upstream_tagged_stream(tag, 0)
+            } else {
+                upstream_tagged(tag, 0).0
+            }
+        };
+        let b = priced(member("b", spawn_upstream(answer("b")).await, None), 1, 1);
+        let a = priced(
+            member(
+                "a",
+                spawn_upstream(paused(answer("a"), Duration::from_millis(150))).await,
+                None,
+            ),
+            4,
+            4,
+        );
+        let mut sticky = routed(
+            "sticky",
+            &["b", "a"],
+            strategy,
+            &[],
+            one_attempt(Duration::from_secs(30)),
+        );
+        sticky.affinity = AffinityConfig {
+            sticky: true,
+            ..Default::default()
+        };
+        let registry =
+            ProviderRegistry::from_parts(vec![a, b], vec![sticky]).expect("registry with pools");
+        let affinity = Arc::new(AffinityTable::new(16));
+        affinity
+            .record("sess", "a", 0, time::OffsetDateTime::now_utc())
+            .await;
+        let engine = EngineBuilder::new(test_config())
+            .providers(Arc::new(registry))
+            .affinity(affinity)
+            .build()
+            .expect("engine builds");
+
+        let mut served = Vec::new();
+        for (prompt, session) in [
+            ("one", None),
+            ("two", Some("sess")),
+            ("three", None),
+            ("four", Some("sess")),
+        ] {
+            let mut request = saying("sticky", prompt, None, stream);
+            if let Some(session) = session {
+                request
+                    .inbound
+                    .headers
+                    .insert("x-claude-code-session-id".to_owned(), session.to_owned());
+            }
+            served.push(answered_by(engine.clone(), request).await);
+        }
+        assert_eq!(
+            served,
+            ["from-b", "from-a", "from-b", "from-a"],
+            "{strategy:?}: the session's requests start on a, where it is pinned; the others on b"
+        );
+    }
 }
 
 /// An answer from `tag` whose report of the prompt cache follows what the

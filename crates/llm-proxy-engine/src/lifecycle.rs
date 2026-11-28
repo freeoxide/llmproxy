@@ -408,13 +408,15 @@ pub fn billed_cost(usage: &Usage, pricing: Option<&ModelPricing>) -> Option<Cost
 /// member the ladder will try first — cooldown reorder and pool strategy
 /// included, so the pricing and the concurrency slot start on the member
 /// that will actually serve (plan 05 step 4). `order` is the ladder's
-/// candidate order, settled once per request before this. Cache hits never
+/// candidate order, settled once per request before this, and
+/// `estimated_input_tokens` the count it was settled with. Cache hits never
 /// reach here, so they are neither preflighted nor charged.
 async fn admit(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
     plan: &RoutePlan,
     order: &[usize],
+    estimated_input_tokens: u64,
 ) -> Result<AdmissionTicket, EngineError> {
     let first = order
         .first()
@@ -422,12 +424,7 @@ async fn admit(
         .or_else(|| plan.candidates.first());
     let member = first.map_or("", |candidate| candidate.target.provider_name.as_str());
     let model = first.map_or("", |candidate| candidate.target.upstream_model.as_str());
-    let estimated_input_tokens = crate::preflight::estimate_input_tokens(&inner.counter, &req.core);
-    let max_output_tokens = req
-        .core
-        .sampling
-        .max_tokens
-        .and_then(|n| u64::try_from(n).ok());
+    let max_output_tokens = max_output_tokens(&req.core);
     let preflight_config = inner
         .config
         .load()
@@ -457,6 +454,12 @@ async fn admit(
         max_output_tokens,
     };
     inner.admission.reserve(&claim).await
+}
+
+/// The request's `max_tokens` when it is a count: what a cost estimate
+/// prices the output at.
+fn max_output_tokens(core: &CoreRequest) -> Option<u64> {
+    core.sampling.max_tokens.and_then(|n| u64::try_from(n).ok())
 }
 
 /// Strips provider-bound request state for a failover target (plan 04 step
@@ -1169,15 +1172,19 @@ async fn run_once_attempt(
     // through the lead drop backstop's internal error.
     // The candidate order is settled here, once per request: the reservation
     // is made against the member that will serve, and a pool's strategy
-    // takes one step whether the request then succeeds or not.
+    // takes one step whether the request then succeeds or not. The token
+    // estimate is counted here too, once, since `cheapest` prices the
+    // request by the same count admission reserves against.
+    let estimated_input_tokens = crate::preflight::estimate_input_tokens(&inner.counter, &req.core);
     let order = crate::ordering::candidate_order(
         inner,
         session_id_of(req).as_deref(),
         &plan,
+        crate::ordering::TokenEstimate::new(estimated_input_tokens, max_output_tokens(&req.core)),
         OffsetDateTime::now_utc(),
     )
     .await;
-    let ticket = match admit(inner, req, &plan, &order).await {
+    let ticket = match admit(inner, req, &plan, &order, estimated_input_tokens).await {
         Ok(ticket) => ticket,
         Err(error) => {
             if let Some(lead) = lead {
@@ -1731,14 +1738,16 @@ async fn execute_stream_attempt(
     // The candidate order is settled here, once per request, as in
     // [`run_once_attempt`]: the task below walks the order the reservation
     // was made against.
+    let estimated_input_tokens = crate::preflight::estimate_input_tokens(&inner.counter, &req.core);
     let order = crate::ordering::candidate_order(
         &inner,
         session_id_of(&req).as_deref(),
         &plan,
+        crate::ordering::TokenEstimate::new(estimated_input_tokens, max_output_tokens(&req.core)),
         OffsetDateTime::now_utc(),
     )
     .await;
-    let ticket = match admit(&inner, &req, &plan, &order).await {
+    let ticket = match admit(&inner, &req, &plan, &order, estimated_input_tokens).await {
         Ok(ticket) => ticket,
         Err(error) => {
             emit_response_failed(
@@ -2217,6 +2226,16 @@ async fn commit_and_stream(
     let ladder = &mut stream.ladder;
     let member = committed.ctx.provider_name.clone();
     let head = std::mem::take(&mut committed.head);
+    // Only a head with events says when the first one came; an empty one
+    // means the hold budget ran out on an upstream still silent.
+    if !head.is_empty() {
+        crate::ordering::note_first_event(
+            inner,
+            &ladder.plan.route,
+            &member,
+            attempt_start.elapsed(),
+        );
+    }
     // The head's usage is captured before the guards see it: a rejected
     // prefix was still billed by the provider, so its settlement charges
     // what was reported (plan 05 step 6).

@@ -1,17 +1,34 @@
 //! The order the ladder walks a pool's candidates in (plan 04 step 4):
 //! members past their cooldown first, and the pool's strategy choosing which
-//! of them goes first. `ordered` keeps no state; `rotate` and `weighted`
-//! keep theirs here, in the engine, so it starts afresh at a reload or a
-//! restart.
+//! of them goes first. `ordered` and `cheapest` keep no state; `rotate`,
+//! `weighted` and `fastest` keep theirs here, in the engine, so it starts
+//! afresh at a reload or a restart.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use llm_proxy_core::{PoolConfig, PoolStrategy};
+use llm_proxy_core::{ModelPricing, PoolConfig, PoolStrategy};
+use rust_decimal::Decimal;
 use time::OffsetDateTime;
 
 use crate::EngineInner;
 use crate::traits::RoutePlan;
+
+/// Output tokens a request is priced at when it sets no `max_tokens`:
+/// agent turns are mostly short answers.
+const ASSUMED_OUTPUT_TOKENS: u64 = 1024;
+
+/// How long a `fastest` sample takes to count half as much as a new one.
+const HALF_LIFE: Duration = Duration::from_secs(20 * 60);
+/// Past this since its last sample a member counts as not measured.
+const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+/// One `fastest` request in this many starts on a member left unmeasured.
+const PROBE_EVERY: u8 = 5;
+/// One `fastest` sample's weight, in the fixed point a [`Speed`] keeps.
+const SAMPLE: u64 = 1 << 16;
+/// The most a [`Speed`]'s samples together may weigh: sixteen of them.
+const HISTORY_CAP: u64 = 16 * SAMPLE;
 
 /// One plan candidate as a pool strategy sees it.
 #[derive(Clone, Copy)]
@@ -22,6 +39,26 @@ struct Member<'a> {
     candidate: usize,
     /// Whether the health sweep found the member past its cooldown.
     available: bool,
+    /// What the member charges for the model the request encodes for on it.
+    price: Option<&'a ModelPricing>,
+}
+
+/// The tokens a request is priced at.
+#[derive(Clone, Copy)]
+pub(crate) struct TokenEstimate {
+    /// The engine's estimate of the prompt.
+    input: u64,
+    /// The request's `max_tokens`, else [`ASSUMED_OUTPUT_TOKENS`].
+    output: u64,
+}
+
+impl TokenEstimate {
+    pub(crate) fn new(input: u64, max_output: Option<u64>) -> Self {
+        Self {
+            input,
+            output: max_output.unwrap_or(ASSUMED_OUTPUT_TOKENS),
+        }
+    }
 }
 
 /// The candidate indexes the ladder walks (plan 04 step 9): members past
@@ -32,6 +69,7 @@ pub(crate) async fn candidate_order(
     inner: &EngineInner,
     session_id: Option<&str>,
     plan: &RoutePlan,
+    estimate: TokenEstimate,
     now: OffsetDateTime,
 ) -> Vec<usize> {
     let mut swept = Vec::with_capacity(plan.candidates.len());
@@ -41,6 +79,9 @@ pub(crate) async fn candidate_order(
             name,
             candidate,
             available: inner.health.provider_available(name, now).await,
+            price: inner
+                .providers
+                .pricing_for(name, &target.target.upstream_model),
         });
     }
     let pool = inner.providers.pool(&plan.route);
@@ -51,7 +92,36 @@ pub(crate) async fn candidate_order(
     } else {
         None
     };
-    order(&inner.ordering, pool, &swept, pinned.as_deref())
+    order(
+        &inner.ordering,
+        pool,
+        &swept,
+        pinned.as_deref(),
+        estimate,
+        now,
+    )
+}
+
+/// Notes that a stream `route` served from `member` came to its first event
+/// `first_event` into its attempt: a sample for a pool routed `fastest`, and
+/// nothing to any other route.
+pub(crate) fn note_first_event(
+    inner: &EngineInner,
+    route: &str,
+    member: &str,
+    first_event: Duration,
+) {
+    let Some(pool) = inner
+        .providers
+        .pool(route)
+        .filter(|pool| pool.strategy == PoolStrategy::Fastest)
+    else {
+        return;
+    };
+    let sample = u64::try_from(first_event.as_micros()).unwrap_or(u64::MAX);
+    inner.ordering.with_pool(&pool.name, |state| {
+        state.note(member, sample, OffsetDateTime::now_utc());
+    });
 }
 
 /// [`candidate_order`]'s decision, once every candidate has been swept.
@@ -60,6 +130,8 @@ fn order(
     pool: Option<&PoolConfig>,
     swept: &[Member<'_>],
     pinned: Option<&str>,
+    estimate: TokenEstimate,
+    now: OffsetDateTime,
 ) -> Vec<usize> {
     if !swept.iter().any(|member| member.available) {
         return (0..swept.len()).collect();
@@ -87,7 +159,49 @@ fn order(
         PoolStrategy::Weighted => ordering.with_pool(&pool.name, |state| {
             state.weighted(&members, &pool.weights, pinned)
         }),
+        PoolStrategy::Cheapest => {
+            let healthy = healthy(&members);
+            let pinned = pinned_member(&healthy, pinned).map(|member| member.candidate);
+            with_first(
+                cheapest(&healthy, estimate).unwrap_or_else(plan_order),
+                pinned,
+            )
+        }
+        PoolStrategy::Fastest => ordering
+            .with_pool(&pool.name, |state| state.fastest(&members, pinned, now))
+            .unwrap_or_else(plan_order),
     }
+}
+
+/// `cheapest`'s order over the healthy `members`: the priced ones by what
+/// the request costs them, ties in configured order, then the unpriced ones
+/// as configured. `None` when none is priced. A cache price is never part of
+/// the cost, since whether a request reads or writes a cache is not known
+/// before it is sent.
+fn cheapest(members: &[Member<'_>], estimate: TokenEstimate) -> Option<Vec<usize>> {
+    let mut priced: Vec<(Decimal, usize)> = members
+        .iter()
+        .filter_map(|member| Some((expected_cost(member.price?, estimate), member.candidate)))
+        .collect();
+    if priced.is_empty() {
+        return None;
+    }
+    priced.sort_by_key(|(cost, _)| *cost);
+    let mut order: Vec<usize> = priced.iter().map(|(_, candidate)| *candidate).collect();
+    order.extend(
+        members
+            .iter()
+            .filter(|member| member.price.is_none())
+            .map(|member| member.candidate),
+    );
+    Some(order)
+}
+
+/// What the request costs at `price`; past what a `Decimal` holds, it costs
+/// the most there is.
+fn expected_cost(price: &ModelPricing, estimate: TokenEstimate) -> Decimal {
+    let term = |tokens: u64, per_token: Decimal| Decimal::from(tokens).saturating_mul(per_token);
+    term(estimate.input, price.input).saturating_add(term(estimate.output, price.output))
 }
 
 /// The plan's candidates as `pool`'s members, in configured order. `None`
@@ -101,8 +215,8 @@ fn configured_members<'a>(pool: &PoolConfig, swept: &[Member<'a>]) -> Option<Vec
     (members.len() == swept.len()).then_some(members)
 }
 
-/// The rotate cursor and running weights of every pool with a strategy that
-/// keeps state.
+/// The turn, running weights and first-event samples of every pool with a
+/// strategy that keeps state.
 #[derive(Debug, Default)]
 pub(crate) struct OrderingState {
     pools: Mutex<HashMap<String, PerPool>>,
@@ -130,9 +244,72 @@ struct PerPool {
     cursor: u64,
     /// Each member's running weight (smooth weighted round robin).
     current: HashMap<String, i64>,
+    /// Each member's time to its first event, once measured or probed.
+    speeds: HashMap<String, Speed>,
+    /// Requests counted towards the next probe.
+    toward_probe: u8,
 }
 
 impl PerPool {
+    /// Records that `member`'s stream reached its first event `sample`
+    /// microseconds into its attempt.
+    fn note(&mut self, member: &str, sample: u64, now: OffsetDateTime) {
+        self.speeds
+            .entry(member.to_owned())
+            .or_default()
+            .note(sample, now);
+    }
+
+    /// `fastest`: the measured members by their decayed mean time to a first
+    /// event, then the others as configured. One request in
+    /// [`PROBE_EVERY`] that could explore starts on the member gone longest
+    /// without a sample, and a pinned request is never one. `None` when
+    /// nothing is measured.
+    fn fastest(
+        &mut self,
+        members: &[Member<'_>],
+        pinned: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Option<Vec<usize>> {
+        let healthy = healthy(members);
+        let pinned = pinned_member(&healthy, pinned);
+        let mut measured = Vec::with_capacity(healthy.len());
+        let mut unmeasured = Vec::new();
+        for member in &healthy {
+            match self
+                .speeds
+                .get(member.name)
+                .filter(|speed| speed.measured(now))
+            {
+                Some(speed) => measured.push((speed.mean_us, member.candidate)),
+                None => unmeasured.push(*member),
+            }
+        }
+        if measured.is_empty() {
+            return None;
+        }
+        measured.sort_by_key(|(mean_us, _)| *mean_us);
+        let mut order: Vec<usize> = measured.iter().map(|(_, candidate)| *candidate).collect();
+        order.extend(unmeasured.iter().map(|member| member.candidate));
+        if pinned.is_none() && !unmeasured.is_empty() {
+            self.toward_probe += 1;
+            if self.toward_probe >= PROBE_EVERY {
+                self.toward_probe = 0;
+                let probed = unmeasured.iter().min_by_key(|member| {
+                    self.speeds.get(member.name).and_then(|speed| speed.asked())
+                });
+                if let Some(probed) = probed {
+                    self.speeds
+                        .entry(probed.name.to_owned())
+                        .or_default()
+                        .probed = Some(now);
+                    order = with_first(order, Some(probed.candidate));
+                }
+            }
+        }
+        Some(with_first(order, pinned.map(|member| member.candidate)))
+    }
+
     /// Round robin: each request starts one healthy member further along. A
     /// pinned member goes first and leaves the cursor where it is.
     fn rotate(&mut self, members: &[Member<'_>], pinned: Option<&str>) -> Vec<usize> {
@@ -245,6 +422,68 @@ fn pinned_member<'a>(members: &[Member<'a>], pinned: Option<&str>) -> Option<Mem
         .find(|member| pinned.is_some_and(|pinned| pinned == member.name))
 }
 
+/// A member's time to its first event under `fastest`: a mean of its
+/// samples, each weighing less the longer ago it was taken.
+#[derive(Debug, Default)]
+struct Speed {
+    /// The decayed mean, in microseconds.
+    mean_us: u64,
+    /// How much the mean's samples weigh together, in [`SAMPLE`]ths of a
+    /// sample.
+    weight: u64,
+    /// When the last sample was taken.
+    sampled: Option<OffsetDateTime>,
+    /// When a probe last started on the member, so the next goes to one
+    /// left alone longer.
+    probed: Option<OffsetDateTime>,
+}
+
+impl Speed {
+    /// Whether the last sample is recent enough to rank the member by.
+    fn measured(&self, now: OffsetDateTime) -> bool {
+        self.sampled
+            .is_some_and(|at| elapsed(at, now) <= STALE_AFTER)
+    }
+
+    /// When a sample or a probe last went to the member: never, when neither
+    /// did.
+    fn asked(&self) -> Option<OffsetDateTime> {
+        self.sampled.max(self.probed)
+    }
+
+    /// Folds in a sample of `sample` microseconds taken at `now`.
+    fn note(&mut self, sample: u64, now: OffsetDateTime) {
+        let history = self.sampled.map_or(Duration::ZERO, |at| elapsed(at, now));
+        // The new sample always weighs one, so the history makes room for it.
+        let weight = decayed(self.weight, history).min(HISTORY_CAP.saturating_sub(SAMPLE));
+        let sum =
+            u128::from(self.mean_us) * u128::from(weight) + u128::from(sample) * u128::from(SAMPLE);
+        self.mean_us = u64::try_from(sum / u128::from(weight + SAMPLE)).unwrap_or(u64::MAX);
+        self.weight = weight + SAMPLE;
+        self.sampled = Some(now);
+    }
+}
+
+/// `weight` after `since`: halved for every whole [`HALF_LIFE`] in it, then
+/// scaled down over what is left towards the next halving.
+fn decayed(weight: u64, since: Duration) -> u64 {
+    if since.is_zero() {
+        return weight;
+    }
+    let (since, half_life) = (since.as_nanos(), HALF_LIFE.as_nanos());
+    let halvings = u32::try_from(since / half_life).unwrap_or(u32::MAX);
+    let Some(halved) = weight.checked_shr(halvings) else {
+        return 0;
+    };
+    let scaled = u128::from(halved) * (2 * half_life - since % half_life) / (2 * half_life);
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+/// How long before `now` `at` was: nothing at all when `at` lies ahead.
+fn elapsed(at: OffsetDateTime, now: OffsetDateTime) -> Duration {
+    Duration::try_from(now - at).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -252,6 +491,21 @@ mod tests {
     use super::*;
 
     const NAMES: [&str; 3] = ["a", "b", "c"];
+
+    /// A request of a thousand input tokens that sets no `max_tokens`.
+    fn estimate() -> TokenEstimate {
+        TokenEstimate::new(1_000, None)
+    }
+
+    /// `secs` after the epoch.
+    fn at(secs: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(secs).expect("a valid time")
+    }
+
+    /// The moment every request of a test is made, unless it says otherwise.
+    fn now() -> OffsetDateTime {
+        at(1_800_000_000)
+    }
 
     fn pool(
         name: &str,
@@ -283,12 +537,63 @@ mod tests {
                 name,
                 candidate,
                 available: !cooling.contains(&name),
+                price: None,
             })
             .collect()
     }
 
-    /// What `requests` requests through `pool` were ordered as, each finding
-    /// the `cooling` members still inside their cooldown.
+    /// A price of `input` and `output` dollars per token, each in millionths.
+    fn price(input: i64, output: i64) -> Option<ModelPricing> {
+        Some(ModelPricing {
+            input: Decimal::new(input, 6),
+            output: Decimal::new(output, 6),
+            ..ModelPricing::default()
+        })
+    }
+
+    /// Healthy members `names` costing what `prices` says, in that order;
+    /// `None` prices no model.
+    fn costing<'a>(names: &[&'a str], prices: &'a [Option<ModelPricing>]) -> Vec<Member<'a>> {
+        names
+            .iter()
+            .zip(prices)
+            .enumerate()
+            .map(|(candidate, (&name, price))| Member {
+                name,
+                candidate,
+                available: true,
+                price: price.as_ref(),
+            })
+            .collect()
+    }
+
+    /// Notes for `pool` that each member's stream reached its first event
+    /// `millis` milliseconds into its attempt at `at`.
+    fn samples(state: &OrderingState, pool: &str, samples: &[(&str, u64)], at: OffsetDateTime) {
+        state.with_pool(pool, |state| {
+            for (member, millis) in samples {
+                state.note(member, millis * 1_000, at);
+            }
+        });
+    }
+
+    /// What `requests` requests through `pool` were ordered as at `at`, each
+    /// finding the `cooling` members still inside their cooldown.
+    fn requests_at(
+        state: &OrderingState,
+        pool: &PoolConfig,
+        names: &[&str],
+        cooling: &[&str],
+        requests: usize,
+        at: OffsetDateTime,
+    ) -> Vec<Vec<usize>> {
+        let swept = swept(names, cooling);
+        (0..requests)
+            .map(|_| order(state, Some(pool), &swept, None, estimate(), at))
+            .collect()
+    }
+
+    /// [`requests_at`] at [`now`].
     fn requests(
         state: &OrderingState,
         pool: &PoolConfig,
@@ -296,10 +601,20 @@ mod tests {
         cooling: &[&str],
         requests: usize,
     ) -> Vec<Vec<usize>> {
-        let swept = swept(names, cooling);
-        (0..requests)
-            .map(|_| order(state, Some(pool), &swept, None))
-            .collect()
+        requests_at(state, pool, names, cooling, requests, now())
+    }
+
+    /// What [`PerPool::fastest`] itself answers for `pool`'s healthy
+    /// `names` at `at`, before the configured order stands in for a `None`.
+    fn ranked(
+        state: &OrderingState,
+        pool: &PoolConfig,
+        names: &[&str],
+        at: OffsetDateTime,
+    ) -> Option<Vec<usize>> {
+        state.with_pool(&pool.name, |state| {
+            state.fastest(&swept(names, &[]), None, at)
+        })
     }
 
     /// The member each order starts with.
@@ -539,7 +854,7 @@ mod tests {
         let pool = pool("sticky", &NAMES, PoolStrategy::Rotate, &[]);
         let members = swept(&NAMES, &[]);
         let pinned = (0..4)
-            .map(|_| order(&state, Some(&pool), &members, Some("c")))
+            .map(|_| order(&state, Some(&pool), &members, Some("c"), estimate(), now()))
             .collect::<Vec<_>>();
         assert_eq!(
             pinned,
@@ -549,8 +864,15 @@ mod tests {
 
         let mut anonymous = Vec::new();
         for _ in 0..3 {
-            order(&state, Some(&pool), &members, Some("c"));
-            anonymous.push(order(&state, Some(&pool), &members, None));
+            order(&state, Some(&pool), &members, Some("c"), estimate(), now());
+            anonymous.push(order(
+                &state,
+                Some(&pool),
+                &members,
+                None,
+                estimate(),
+                now(),
+            ));
         }
         assert_eq!(
             firsts(&anonymous),
@@ -571,7 +893,7 @@ mod tests {
         let members = swept(&["a", "b"], &[]);
 
         assert_eq!(
-            order(&state, Some(&pool), &members, Some("b")),
+            order(&state, Some(&pool), &members, Some("b"), estimate(), now()),
             [1, 0],
             "the pinned member goes first, ahead of the round's pick"
         );
@@ -596,12 +918,12 @@ mod tests {
         let members = swept(&NAMES, &[]);
 
         assert_eq!(
-            order(&state, Some(&pool), &members, Some("a")),
+            order(&state, Some(&pool), &members, Some("a"), estimate(), now()),
             [0, 2, 1],
             "the pinned member, then the round's pick, then the rest as configured"
         );
         assert_eq!(
-            order(&state, Some(&pool), &members, Some("c")),
+            order(&state, Some(&pool), &members, Some("c"), estimate(), now()),
             [2, 0, 1],
             "a pinned member that is the pick leads the order once"
         );
@@ -641,12 +963,12 @@ mod tests {
         let plan = swept(&["b", "a", "c"], &["c"]);
         let ordered = pool("ordered", &NAMES, PoolStrategy::Ordered, &[]);
         assert_eq!(
-            order(&state, Some(&ordered), &plan, Some("b")),
+            order(&state, Some(&ordered), &plan, Some("b"), estimate(), now()),
             [0, 1],
             "ordered keeps the plan's order, the pinned member first"
         );
         assert_eq!(
-            order(&state, None, &plan, None),
+            order(&state, None, &plan, None, estimate(), now()),
             [0, 1],
             "a route that is not a pool is tried as planned"
         );
@@ -655,6 +977,375 @@ mod tests {
             requests(&state, &custom, &["x", "a"], &[], 2),
             [[0, 1], [0, 1]],
             "a plan that is not the pool's members keeps its own order, turn after turn"
+        );
+    }
+
+    /// What a `cheapest` pool orders its members `a`, `b` and `c` in, at
+    /// `prices` and for a request of `estimate` tokens.
+    fn cost_order(prices: &[Option<ModelPricing>], estimate: TokenEstimate) -> Vec<usize> {
+        let state = OrderingState::default();
+        let pool = pool("cost", &NAMES, PoolStrategy::Cheapest, &[]);
+        order(
+            &state,
+            Some(&pool),
+            &costing(&NAMES, prices),
+            None,
+            estimate,
+            now(),
+        )
+    }
+
+    #[test]
+    fn cheapest_starts_on_the_member_the_request_costs_least() {
+        // a charges twice b per input token; their output prices match.
+        let split = [price(4, 10), price(2, 10), None];
+        assert_eq!(
+            cost_order(&split, estimate()),
+            [1, 0, 2],
+            "b's lower input price wins, and c, with no price, follows the priced ones"
+        );
+        let level = [price(2, 10), price(2, 10), price(2, 10)];
+        assert_eq!(
+            cost_order(&level, estimate()),
+            [0, 1, 2],
+            "equal prices keep the configured order"
+        );
+    }
+
+    #[test]
+    fn a_cheapest_pool_with_no_price_keeps_the_configured_order() {
+        let unpriced = [None, None, None];
+        assert_eq!(
+            cost_order(&unpriced, estimate()),
+            [0, 1, 2],
+            "nothing is priced, so the failover order stands"
+        );
+        assert!(
+            cheapest(&costing(&NAMES, &unpriced), estimate()).is_none(),
+            "there is no cheapest order to take"
+        );
+    }
+
+    #[test]
+    fn the_input_and_the_output_price_both_count() {
+        // a is dearer than b per output token and cheaper per input one.
+        let prices = [price(1, 10), price(2, 1), None];
+        let short = TokenEstimate::new(10_000, Some(1_024));
+        assert_eq!(
+            cost_order(&prices, short),
+            [0, 1, 2],
+            "ten thousand tokens in and a thousand out: a costs least"
+        );
+        let long = TokenEstimate::new(10_000, Some(100_000));
+        assert_eq!(
+            cost_order(&prices, long),
+            [1, 0, 2],
+            "a hundred thousand out: b's lower output price wins"
+        );
+    }
+
+    #[test]
+    fn a_request_without_max_tokens_is_priced_at_a_short_answer() {
+        // The two cost the same at two thousand output tokens.
+        let prices = [price(2, 4), price(4, 3), None];
+        assert_eq!(
+            cost_order(&prices, estimate()),
+            [0, 1, 2],
+            "with no max_tokens the answer is assumed short, where a costs least"
+        );
+        let longer = TokenEstimate::new(1_000, Some(4_096));
+        assert_eq!(
+            cost_order(&prices, longer),
+            [1, 0, 2],
+            "a longer answer than assumed flips the order to b"
+        );
+    }
+
+    #[test]
+    fn costs_that_are_equal_on_paper_tie_and_keep_the_configured_order() {
+        let prices = [price(2, 4), price(4, 2), None];
+        assert_eq!(
+            cost_order(&prices, TokenEstimate::new(1_000, Some(1_000))),
+            [0, 1, 2],
+            "a thousand tokens at 0.000002 in and 0.000004 out cost what they do at 0.000004 \
+             and 0.000002: an exact tie, so a stays first"
+        );
+    }
+
+    #[test]
+    fn fastest_starts_on_the_member_that_answered_soonest_lately() {
+        let state = OrderingState::default();
+        let pool = pool("swift", &NAMES, PoolStrategy::Fastest, &[]);
+        let members = swept(&NAMES, &[]);
+        assert_eq!(
+            order(&state, Some(&pool), &members, None, estimate(), now()),
+            [0, 1, 2],
+            "nothing measured: the configured order"
+        );
+        assert!(
+            ranked(&state, &pool, &NAMES, now()).is_none(),
+            "with no sample there is no ranking to go by"
+        );
+
+        samples(&state, "swift", &[("b", 900), ("c", 500)], now());
+        assert_eq!(
+            order(&state, Some(&pool), &members, None, estimate(), now()),
+            [2, 1, 0],
+            "c answered soonest and b after it; a, never measured, follows them both"
+        );
+
+        // Twenty minutes on b answers in ten milliseconds. Its old sample
+        // counts half against the new one, (900 × ½ + 10) ÷ 1½, so b now
+        // leads c.
+        let later = now() + HALF_LIFE;
+        samples(&state, "swift", &[("b", 10)], later);
+        assert_eq!(
+            order(&state, Some(&pool), &members, None, estimate(), later),
+            [1, 2, 0],
+            "a newer sample moves b ahead of c"
+        );
+    }
+
+    #[test]
+    fn members_that_answer_as_fast_keep_the_configured_order() {
+        let state = OrderingState::default();
+        let pool = pool("swift", &NAMES, PoolStrategy::Fastest, &[]);
+        samples(&state, "swift", &[("c", 500), ("b", 500)], now());
+        assert_eq!(
+            order(
+                &state,
+                Some(&pool),
+                &swept(&NAMES, &[]),
+                None,
+                estimate(),
+                now()
+            ),
+            [1, 2, 0],
+            "b and c answer alike, so b goes first as configured; a follows unmeasured"
+        );
+    }
+
+    #[test]
+    fn a_member_silent_for_an_hour_is_unmeasured() {
+        let state = OrderingState::default();
+        let pool = pool("swift", &NAMES, PoolStrategy::Fastest, &[]);
+        samples(&state, "swift", &[("b", 900), ("c", 500)], now());
+        let later = now() + STALE_AFTER + Duration::from_secs(1);
+        assert!(
+            ranked(&state, &pool, &NAMES, later).is_none(),
+            "every sample is an hour and a second old: none counts"
+        );
+        assert_eq!(
+            order(
+                &state,
+                Some(&pool),
+                &swept(&NAMES, &[]),
+                None,
+                estimate(),
+                later
+            ),
+            [0, 1, 2],
+            "so the configured order stands again"
+        );
+    }
+
+    #[test]
+    fn a_samples_weight_halves_every_twenty_minutes() {
+        let whole = 8 * SAMPLE;
+        assert_eq!(decayed(whole, Duration::ZERO), whole, "no time, no decay");
+        assert_eq!(decayed(whole, HALF_LIFE), whole / 2, "one half-life on");
+        assert_eq!(
+            decayed(whole, 2 * HALF_LIFE),
+            whole / 4,
+            "two half-lives on"
+        );
+        let midway = decayed(whole, HALF_LIFE / 2);
+        assert!(
+            whole / 4 < midway && midway < whole,
+            "between two halvings the weight scales down over the half-life left: {midway}"
+        );
+        assert_eq!(
+            decayed(whole, 64 * HALF_LIFE),
+            0,
+            "halved sixty-four times, nothing is left"
+        );
+    }
+
+    #[test]
+    fn a_new_sample_is_averaged_against_the_decayed_history() {
+        let mut speed = Speed::default();
+        speed.note(1_000, at(0));
+        assert_eq!(speed.mean_us, 1_000, "one sample is its own mean");
+        speed.note(4_000, at(0) + HALF_LIFE);
+        assert_eq!(
+            speed.mean_us, 3_000,
+            "the first sample weighs half a half-life on: (1000 × ½ + 4000) ÷ 1½"
+        );
+    }
+
+    #[test]
+    fn a_long_history_weighs_no_more_than_sixteen_samples() {
+        let mut speed = Speed::default();
+        for second in 0..40 {
+            speed.note(1_000, at(second));
+        }
+        speed.note(41_000, at(40));
+        assert_eq!(
+            speed.mean_us, 3_500,
+            "forty samples of 1000 weigh fifteen once the new one makes room: (15 × 1000 + 41000) ÷ 16"
+        );
+    }
+
+    #[test]
+    fn fastest_measures_an_unmeasured_member_one_request_in_five() {
+        let state = OrderingState::default();
+        let pool = pool("swift", &["a", "b"], PoolStrategy::Fastest, &[]);
+        let members = ["a", "b"];
+
+        assert_eq!(
+            firsts(&requests(&state, &pool, &members, &[], 5)),
+            [0; 5],
+            "nothing measured: no probe, only the configured order"
+        );
+
+        samples(&state, "swift", &[("a", 100)], now());
+        assert_eq!(
+            firsts(&requests(&state, &pool, &members, &[], 10)),
+            [0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+            "a measured and b not: four requests start on a, the fifth probes b, and it repeats"
+        );
+
+        samples(&state, "swift", &[("b", 500)], now());
+        assert_eq!(
+            firsts(&requests(&state, &pool, &members, &[], 5)),
+            [0; 5],
+            "both measured, b the slower: every request starts on a, the fifth too"
+        );
+
+        // An hour and a second on, b's sample is stale and a has a new one.
+        let later = now() + STALE_AFTER + Duration::from_secs(1);
+        samples(&state, "swift", &[("a", 100)], later);
+        assert_eq!(
+            firsts(&requests_at(&state, &pool, &members, &[], 10, later)),
+            [0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+            "b's slow sample gone stale, it is left alone no longer"
+        );
+    }
+
+    #[test]
+    fn the_probe_goes_round_the_members_left_unmeasured() {
+        let state = OrderingState::default();
+        let pool = pool("swift", &NAMES, PoolStrategy::Fastest, &[]);
+        samples(&state, "swift", &[("a", 100)], now());
+        assert_eq!(
+            firsts(&requests(&state, &pool, &NAMES, &[], 15)),
+            [0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1],
+            "every fifth request probes b, then c, then b again: a probe that \
+             brought no sample does not keep the next one off the others"
+        );
+    }
+
+    #[test]
+    fn a_request_that_finds_every_member_cooling_is_no_probe() {
+        let state = OrderingState::default();
+        let plain = pool("plain", &["a", "b"], PoolStrategy::Fastest, &[]);
+        let interrupted = pool("probed", &["a", "b"], PoolStrategy::Fastest, &[]);
+        for pool in [&plain, &interrupted] {
+            samples(&state, &pool.name, &[("a", 100)], now());
+        }
+
+        let untouched = firsts(&requests(&state, &plain, &["a", "b"], &[], 5));
+        let mut sequence = requests(&state, &interrupted, &["a", "b"], &[], 2);
+        assert_eq!(
+            requests(&state, &interrupted, &["a", "b"], &["a", "b"], 1),
+            [vec![0, 1]],
+            "every member cooling: the plan's order stands"
+        );
+        sequence.extend(requests(&state, &interrupted, &["a", "b"], &[], 3));
+        assert_eq!(
+            firsts(&sequence),
+            untouched,
+            "the request that found everything cooling counted towards no probe"
+        );
+    }
+
+    #[test]
+    fn a_pinned_member_goes_first_under_cheapest_and_fastest() {
+        let state = OrderingState::default();
+        // a is the dearest of the two.
+        let dear = [price(4, 4), price(1, 1)];
+        let cheap = pool("cheap", &["a", "b"], PoolStrategy::Cheapest, &[]);
+        assert_eq!(
+            order(
+                &state,
+                Some(&cheap),
+                &costing(&["a", "b"], &dear),
+                None,
+                estimate(),
+                now()
+            ),
+            [1, 0],
+            "b costs least, so it starts"
+        );
+        assert_eq!(
+            order(
+                &state,
+                Some(&cheap),
+                &costing(&["a", "b"], &dear),
+                Some("a"),
+                estimate(),
+                now()
+            ),
+            [0, 1],
+            "a session pinned to a stays on it, dear as it is"
+        );
+
+        // a is also the slower of the two.
+        let members = swept(&["a", "b"], &[]);
+        let swift = pool("swift", &["a", "b"], PoolStrategy::Fastest, &[]);
+        samples(&state, "swift", &[("a", 900), ("b", 50)], now());
+        assert_eq!(
+            order(&state, Some(&swift), &members, None, estimate(), now()),
+            [1, 0],
+            "b answers sooner, so it starts"
+        );
+        assert_eq!(
+            order(&state, Some(&swift), &members, Some("a"), estimate(), now()),
+            [0, 1],
+            "a session pinned to a starts there still"
+        );
+    }
+
+    #[test]
+    fn a_pinned_request_is_no_probe() {
+        let state = OrderingState::default();
+        let pool = pool("swift", &["a", "b"], PoolStrategy::Fastest, &[]);
+        let members = swept(&["a", "b"], &[]);
+        samples(&state, "swift", &[("a", 100)], now());
+
+        let mut free = Vec::new();
+        for _ in 0..4 {
+            for _ in 0..3 {
+                order(&state, Some(&pool), &members, Some("a"), estimate(), now());
+            }
+            free.push(order(
+                &state,
+                Some(&pool),
+                &members,
+                None,
+                estimate(),
+                now(),
+            ));
+        }
+        assert_eq!(
+            firsts(&free),
+            [0; 4],
+            "the twelve pinned requests counted towards no probe"
+        );
+        assert_eq!(
+            order(&state, Some(&pool), &members, None, estimate(), now()),
+            [1, 0],
+            "so the fifth request free to explore is the probe"
         );
     }
 }

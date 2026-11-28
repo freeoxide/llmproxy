@@ -146,15 +146,59 @@ Add pools, retries and failover on top of the routing decision in the
   in `crates/llm-proxy-store-redis/tests/replica_state.rs`).
 - A pool's `strategy` picks the member a request starts on: `ordered` (the
   default: the failover order), `rotate` (each request starts one healthy
-  member further along) or `weighted` (smooth weighted round robin by each
-  member's `weights` entry; a member without one weighs 1). A pool file
-  without the setting parses as ordered
+  member further along), `weighted` (smooth weighted round robin by each
+  member's `weights` entry; a member without one weighs 1), `cheapest` (the
+  member whose price makes the request cost least) or `fastest` (the member
+  that reached its first event soonest lately). A pool file without the
+  setting parses as ordered
   (`a_pool_file_without_strategy_parses_as_ordered`), and a name outside
-  those three is a configuration error
+  those five is a configuration error
   (`an_unknown_strategy_is_rejected_with_the_allowed_names`,
   `cmd_validate_rejects_a_pool_strategy_outside_the_allowed_names`), in
   `crates/llm-proxy-core/src/provider_config.rs` and
   `apps/llm-proxy/src/commands/validate.rs`.
+- `cheapest` prices each healthy member at its `[provider.pricing]` for the
+  model the request encodes for on it: the input price times the engine's
+  estimated input tokens, plus the output price times the request's
+  `max_tokens`, or 1024 when it sets none. Cache prices are left out. The
+  cheapest starts, ties keep the configured order, and members with no price
+  for the model follow the priced ones. With none priced the configured
+  order stands (`cheapest_sends_the_request_to_the_lowest_priced_member`
+  in `crates/llm-proxy-engine/tests/pools_and_failover.rs`, and
+  `cheapest_starts_on_the_member_the_request_costs_least`,
+  `the_input_and_the_output_price_both_count`,
+  `a_request_without_max_tokens_is_priced_at_a_short_answer` and
+  `costs_that_are_equal_on_paper_tie_and_keep_the_configured_order` on the
+  ordering itself in `crates/llm-proxy-engine/src/ordering.rs`). The token
+  estimate is counted once per request, before the order, and admission
+  reserves against the same count.
+- `fastest` ranks the healthy members by a decayed mean of how long their
+  streams took from the attempt's start to the first event. A sample's
+  weight halves every 20 minutes, and the history weighs at most sixteen
+  samples. Only a stream measures a member: a request that is not a stream
+  measures nothing, and so does a stream committed on an empty head, after
+  the hold budget ran out in silence. A member with no sample in the last
+  hour is unmeasured and follows the measured ones in configured order, and
+  with nothing measured the configured order stands, so a pool that sees no
+  streaming traffic behaves as `ordered`
+  (`fastest_without_streamed_requests_keeps_the_configured_order` and
+  `a_stream_committed_in_silence_measures_nothing` in
+  `crates/llm-proxy-engine/tests/pools_and_failover.rs`). One request in
+  five that finds some members measured and others not starts on the member
+  gone longest without a sample, so a faster member is found and a slow one
+  is asked again once its sample is stale
+  (`fastest_prefers_the_member_that_answers_first` in the same file, and
+  `fastest_starts_on_the_member_that_answered_soonest_lately`,
+  `a_member_silent_for_an_hour_is_unmeasured` and
+  `fastest_measures_an_unmeasured_member_one_request_in_five` on the ordering
+  itself in `crates/llm-proxy-engine/src/ordering.rs`). The samples live in
+  the engine and start afresh at a reload or a restart.
+- A pinned session stays on its member under `cheapest` and `fastest`, and a
+  pinned request is never one of `fastest`'s probes
+  (`a_pinned_session_stays_on_its_member_under_cheapest_and_fastest` in
+  `crates/llm-proxy-engine/tests/pools_and_failover.rs`, and
+  `a_pinned_member_goes_first_under_cheapest_and_fastest` and
+  `a_pinned_request_is_no_probe` in `ordering.rs`).
 - Members still cooling down are left out under every strategy while
   another can serve, and failover walks the rest
   (`a_cooling_member_is_skipped_under_every_strategy`,

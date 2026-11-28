@@ -163,8 +163,9 @@ pub(crate) struct EngineInner {
     /// so an engine rebuilt at a reload, or a replica deployment, keeps the
     /// pins the last engine made.
     pub(crate) affinity: Arc<dyn Affinity>,
-    /// The turn and running weights of pools routed `rotate` or `weighted`
-    /// (plan 04 step 4).
+    /// The turn and running weights of pools routed `rotate` or `weighted`,
+    /// and the first-event samples of those routed `fastest` (plan 04 step
+    /// 4).
     pub(crate) ordering: ordering::OrderingState,
     /// The token counter behind the input estimate admission and preflight
     /// share (plan 05 steps 4 and 8).
