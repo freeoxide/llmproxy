@@ -31,7 +31,40 @@ pub(crate) async fn handle_responses(
     }
 }
 
-async fn handle_responses_inner(
+/// Bare `/v1/responses`: resolve the model to a provider or pool, then run
+/// the same handler the provider-scoped route runs.
+pub(crate) async fn handle_bare_responses(
+    state: State<AppState>,
+    meta: RequestMeta,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response<Body> {
+    if !state.app_config().server.bare_v1.enabled {
+        return route_error_response(ClientProtocol::OpenAiResponses, &RouteError::NotFound);
+    }
+    let model = match core_pipeline::bare_model_of(&body) {
+        Ok(model) => model,
+        Err(error) => {
+            warn!(error = %error, "bare /v1/responses request failed");
+            return route_error_response(ClientProtocol::OpenAiResponses, &error);
+        }
+    };
+    match core_pipeline::resolve_bare_target(&state, &model) {
+        Ok(target) => match handle_responses_inner(state.0, meta, target, headers, body).await {
+            Ok(response) => response,
+            Err(error) => {
+                warn!(error = %error, "request failed");
+                route_error_response(ClientProtocol::OpenAiResponses, &error)
+            }
+        },
+        Err(error) => {
+            warn!(error = %error, "bare /v1/responses target resolution failed");
+            route_error_response(ClientProtocol::OpenAiResponses, &error)
+        }
+    }
+}
+
+pub(super) async fn handle_responses_inner(
     state: AppState,
     meta: RequestMeta,
     provider: String,

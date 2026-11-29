@@ -474,8 +474,8 @@ pub fn validate_upstream_timeouts(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BareV1Config {
-    /// Serve the bare `/v1/messages` and `/v1/chat/completions` routes.
-    /// Default `false`: those routes 404.
+    /// Serve the bare `/v1/messages`, `/v1/chat/completions`, `/v1/responses`
+    /// and `/v1/models` routes. Default `false`: those routes 404.
     #[serde(default)]
     pub enabled: bool,
     /// Model name to provider or pool name.

@@ -36,6 +36,14 @@ GET  /providers/{provider}/v1/models
 GET  /providers/{provider}/api/tags
 ```
 
+With `[server.bare_v1]` enabled, four of them are also served without the
+provider segment: `GET /v1/models` and `POST /v1/messages`,
+`/v1/chat/completions` and `/v1/responses`. A request's model name picks its
+provider or pool through the section's `models` map, then its
+`default_target`. The listing carries one card per mapped model, `owned_by`
+the target it resolves to, followed by the default target's catalog without
+the mapped names, so every listed id resolves to the target its card names.
+
 With `[server.ollama]` enabled, the Ollama server API is also served at the
 root, answered by the one provider or pool the section names:
 

@@ -45,13 +45,13 @@ use gemini_generate::handle_generate_content;
 use health::{health, ready, version};
 use llm_proxy_core::{family_max_body_bytes, family_request_timeout};
 use messages::{handle_bare_messages, handle_messages};
-use models::handle_models;
+use models::{handle_bare_models, handle_models};
 use ollama::{
     handle_ollama_chat, handle_ollama_generate, handle_ollama_show, handle_ollama_tags,
     handle_ollama_version, handle_root_ollama_chat, handle_root_ollama_generate,
     handle_root_ollama_tags,
 };
-use responses::handle_responses;
+use responses::{handle_bare_responses, handle_responses};
 use token_count::count_tokens;
 
 /// Endpoint families (audit conflict 16): admission, routing and accounting
@@ -339,7 +339,17 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
         let bare_chat = Router::new()
             .route("/v1/chat/completions", post(handle_bare_chat_completions))
             .layer(admission(FAMILY_CHAT_COMPLETIONS));
-        api = api.merge(bare_messages).merge(bare_chat);
+        let bare_models = Router::new()
+            .route("/v1/models", get(handle_bare_models))
+            .layer(admission(FAMILY_MODELS));
+        let bare_responses = Router::new()
+            .route("/v1/responses", post(handle_bare_responses))
+            .layer(admission(FAMILY_RESPONSES));
+        api = api
+            .merge(bare_messages)
+            .merge(bare_chat)
+            .merge(bare_models)
+            .merge(bare_responses);
     }
 
     // The Ollama server API at the root, for clients that accept nothing

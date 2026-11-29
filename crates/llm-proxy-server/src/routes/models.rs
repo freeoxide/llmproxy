@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -5,10 +6,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, Response, StatusCode, header};
 use axum::response::IntoResponse;
 use llm_proxy_adapters::ProviderError;
+use llm_proxy_core::{BareV1Config, ProviderRegistry, ProviderRouteKind, StaticModelCatalogEntry};
 use llm_proxy_protocol::core::ModelRef;
 use serde::Serialize;
 use tracing::warn;
 
+use crate::middleware::RequestMeta;
 use crate::state::AppState;
 
 use super::core_pipeline;
@@ -21,7 +24,7 @@ struct ModelsResponse {
     first_id: Option<String>,
     last_id: Option<String>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct ModelCard {
     id: String,
     object: &'static str,
@@ -33,6 +36,23 @@ struct ModelCard {
     created_at: Option<String>,
     supports: Vec<&'static str>,
     context_length: Option<u32>,
+}
+
+impl ModelCard {
+    /// A card that says only which target serves `id`.
+    fn new(id: impl Into<String>, owner: &str) -> Self {
+        Self {
+            id: id.into(),
+            object: "model",
+            created: 0,
+            owned_by: owner.to_owned(),
+            model_type: "model",
+            display_name: None,
+            created_at: None,
+            supports: Vec::new(),
+            context_length: None,
+        }
+    }
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -52,10 +72,6 @@ pub(crate) async fn handle_models(
         }
     }
 }
-#[expect(
-    clippy::too_many_lines,
-    reason = "one handler with per-stage ledger emission; splitting would scatter the failure rows"
-)]
 async fn handle_models_inner(
     state: &AppState,
     provider_name: &str,
@@ -63,123 +79,213 @@ async fn handle_models_inner(
 ) -> Result<Response<Body>, RouteError> {
     let start = std::time::Instant::now();
     let event_bus = Arc::clone(&state.event_bus);
-    let request_id = "models";
-    let query = Query::<ModelsQuery>::try_from_uri(req.uri())
-        .map(|query| query.0)
-        .map_err(|rejection| {
-            warn!(error = %rejection, "malformed query string on /v1/models");
-            RouteError::InvalidRequest("malformed query string".to_owned())
-        })
-        .inspect_err(|e| {
-            core_pipeline::emit_response_failed(
-                &event_bus,
-                request_id,
-                Some(provider_name),
-                None::<&ModelRef>,
-                e,
-                start,
-            )
-        })?;
-    let refresh_live = query.refresh.as_deref() == Some("live");
-
-    core_pipeline::validate_provider_name(provider_name).inspect_err(|e| {
+    let emit_failed = |e: &RouteError| {
         core_pipeline::emit_response_failed(
             &event_bus,
-            request_id,
+            "models",
             Some(provider_name),
             None::<&ModelRef>,
             e,
             start,
-        )
-    })?;
-    // A pool name lists the union of its members' catalogs; a provider name
-    // lists its own (plan 04 step 4: clients use the same URL shape either
-    // way). One captured registry snapshot answers both lookups, so a reload
-    // landing between them cannot split the view.
+        );
+    };
+    let refresh_live = models_refresh_live(&req).inspect_err(&emit_failed)?;
+    core_pipeline::validate_provider_name(provider_name).inspect_err(&emit_failed)?;
     let live_providers = state.providers();
-    let member_names: Vec<String> = match live_providers.pool(provider_name) {
-        Some(pool) => pool.members.clone(),
-        None => {
-            if live_providers.get(provider_name).is_none() {
-                let err = RouteError::UnknownProvider(provider_name.to_owned());
-                core_pipeline::emit_response_failed(
-                    &event_bus,
-                    request_id,
-                    Some(provider_name),
-                    None::<&ModelRef>,
-                    &err,
-                    start,
-                );
-                return Err(err);
-            }
-            vec![provider_name.to_owned()]
+    if !live_providers.contains_route(provider_name) {
+        let err = RouteError::UnknownProvider(provider_name.to_owned());
+        emit_failed(&err);
+        return Err(err);
+    }
+    match catalog_cards(state, &live_providers, provider_name, refresh_live).await {
+        Ok(data) => Ok(models_response(data)),
+        Err(error) => {
+            emit_failed(&error);
+            Err(error)
         }
+    }
+}
+
+/// Bare `GET /v1/models`: [`bare_listing`], or `NotFound` while
+/// `[server.bare_v1]` is off.
+pub(crate) async fn handle_bare_models(
+    State(state): State<AppState>,
+    meta: RequestMeta,
+    req: axum::extract::Request,
+) -> Response<Body> {
+    if !state.app_config().server.bare_v1.enabled {
+        return route_error_response(ClientProtocol::OpenAiChat, &RouteError::NotFound);
+    }
+    match handle_bare_models_inner(&state, &meta.request_id.0, req).await {
+        Ok(response) => response,
+        Err(error) => {
+            warn!(error = %error, "bare /v1/models request failed");
+            route_error_response(ClientProtocol::OpenAiChat, &error)
+        }
+    }
+}
+
+async fn handle_bare_models_inner(
+    state: &AppState,
+    request_id: &str,
+    req: axum::extract::Request,
+) -> Result<Response<Body>, RouteError> {
+    let start = std::time::Instant::now();
+    let event_bus = Arc::clone(&state.event_bus);
+    let emit_failed = |target: Option<&str>, e: &RouteError| {
+        core_pipeline::emit_response_failed(
+            &event_bus,
+            request_id,
+            target,
+            None::<&ModelRef>,
+            e,
+            start,
+        );
+    };
+    let refresh_live = models_refresh_live(&req).inspect_err(|e| emit_failed(None, e))?;
+    let bare = &state.app_config().server.bare_v1;
+    let registry = state.providers();
+
+    let mut targets: Vec<&str> = bare.models.values().map(String::as_str).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    let mut catalogs: HashMap<&str, Vec<ModelCard>> = HashMap::new();
+    for target in targets.into_iter().chain(bare.default_target.as_deref()) {
+        if catalogs.contains_key(target) {
+            continue;
+        }
+        if !registry.contains_route(target) {
+            warn!(
+                target,
+                "a [server.bare_v1] target is no longer configured; it is not listed"
+            );
+            continue;
+        }
+        let cards = match catalog_cards(state, &registry, target, refresh_live).await {
+            Ok(cards) => cards,
+            Err(error) => {
+                emit_failed(Some(target), &error);
+                return Err(error);
+            }
+        };
+        catalogs.insert(target, cards);
+    }
+
+    Ok(models_response(bare_listing(bare, catalogs)))
+}
+
+/// The bare listing, in order: the mapped models by name, each with its
+/// target's card when that catalog lists it; then the default target's
+/// catalog, minus the mapped names. Every listed id resolves on a bare route
+/// to its `owned_by`.
+fn bare_listing(
+    bare: &BareV1Config,
+    mut catalogs: HashMap<&str, Vec<ModelCard>>,
+) -> Vec<ModelCard> {
+    let mut mapped: Vec<(&str, &str)> = bare
+        .models
+        .iter()
+        .map(|(model, target)| (model.as_str(), target.as_str()))
+        .collect();
+    mapped.sort_unstable();
+
+    let mut data: Vec<ModelCard> = Vec::new();
+    for (model, target) in mapped {
+        let Some(cards) = catalogs.get(target) else {
+            continue;
+        };
+        let card = cards
+            .iter()
+            .find(|card| card.id == model)
+            .cloned()
+            .unwrap_or_else(|| ModelCard::new(model, target));
+        data.push(card);
+    }
+    if let Some(default) = bare.default_target.as_deref()
+        && let Some(cards) = catalogs.remove(default)
+    {
+        data.extend(
+            cards
+                .into_iter()
+                .filter(|card| !bare.models.contains_key(&card.id)),
+        );
+    }
+    data
+}
+
+/// `?refresh=live` on a models listing; a query that does not parse is a 400.
+fn models_refresh_live(req: &axum::extract::Request) -> Result<bool, RouteError> {
+    Query::<ModelsQuery>::try_from_uri(req.uri())
+        .map(|query| query.0.refresh.as_deref() == Some("live"))
+        .map_err(|rejection| {
+            warn!(error = %rejection, "malformed query string on /v1/models");
+            RouteError::InvalidRequest("malformed query string".to_owned())
+        })
+}
+
+/// The cards of `target`'s catalog, each `owned_by` the target: a pool lists
+/// the union of its members' catalogs, the first listing of an id winning.
+/// `registry` is the caller's snapshot, so a reload mid-listing cannot split
+/// the view.
+async fn catalog_cards(
+    state: &AppState,
+    registry: &ProviderRegistry,
+    target: &str,
+    refresh_live: bool,
+) -> Result<Vec<ModelCard>, RouteError> {
+    let member_names: Vec<&str> = match registry.pool(target) {
+        Some(pool) => pool.members.iter().map(String::as_str).collect(),
+        None => vec![target],
     };
 
-    let mut entries = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
-    for member_name in &member_names {
-        let Some(provider) = live_providers.get(member_name) else {
+    let mut cards = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for member_name in member_names {
+        let Some(provider) = registry.get(member_name) else {
             continue;
         };
         let member_entries = state
             .model_catalogs()
             .catalog(provider, refresh_live)
             .await
-            .map_err(map_catalog_error)
-            .inspect_err(|e| {
-                core_pipeline::emit_response_failed(
-                    &event_bus,
-                    request_id,
-                    Some(provider_name),
-                    None::<&ModelRef>,
-                    e,
-                    start,
-                )
-            })?;
+            .map_err(map_catalog_error)?;
         for entry in member_entries {
             if seen_ids.insert(entry.id.clone()) {
-                entries.push(entry);
+                cards.push(card_of(entry, target));
             }
         }
     }
-    let first_id = entries.first().map(|m| m.id.clone());
-    let last_id = entries.last().map(|m| m.id.clone());
+    Ok(cards)
+}
 
-    let data: Vec<ModelCard> = entries
-        .into_iter()
-        .map(|entry| ModelCard {
-            id: entry.id,
-            object: "model",
-            created: 0,
-            owned_by: provider_name.to_owned(),
-            model_type: "model",
-            display_name: entry.display_name,
-            created_at: None,
-            supports: entry
-                .supports
-                .into_iter()
-                .map(|k| match k {
-                    llm_proxy_core::ProviderRouteKind::ChatCompletions => "chat_completions",
-                    llm_proxy_core::ProviderRouteKind::Messages => "messages",
-                    llm_proxy_core::ProviderRouteKind::Responses => "responses",
-                    llm_proxy_core::ProviderRouteKind::GenerateContent => "generate_content",
-                    llm_proxy_core::ProviderRouteKind::Embeddings => "embeddings",
-                    llm_proxy_core::ProviderRouteKind::Rerank => "rerank",
-                    llm_proxy_core::ProviderRouteKind::AudioTranscriptions => {
-                        "audio_transcriptions"
-                    }
-                    llm_proxy_core::ProviderRouteKind::AudioSpeech => "audio_speech",
-                    llm_proxy_core::ProviderRouteKind::ImagesGenerations => "images_generations",
-                    llm_proxy_core::ProviderRouteKind::Files => "files",
-                    llm_proxy_core::ProviderRouteKind::Batches => "batches",
-                    llm_proxy_core::ProviderRouteKind::Native => "native",
-                })
-                .collect(),
-            context_length: entry.context_length,
-        })
-        .collect();
+fn card_of(entry: StaticModelCatalogEntry, owner: &str) -> ModelCard {
+    let mut card = ModelCard::new(entry.id, owner);
+    card.display_name = entry.display_name;
+    card.supports = entry.supports.into_iter().map(support_name).collect();
+    card.context_length = entry.context_length;
+    card
+}
 
+fn support_name(kind: ProviderRouteKind) -> &'static str {
+    match kind {
+        ProviderRouteKind::ChatCompletions => "chat_completions",
+        ProviderRouteKind::Messages => "messages",
+        ProviderRouteKind::Responses => "responses",
+        ProviderRouteKind::GenerateContent => "generate_content",
+        ProviderRouteKind::Embeddings => "embeddings",
+        ProviderRouteKind::Rerank => "rerank",
+        ProviderRouteKind::AudioTranscriptions => "audio_transcriptions",
+        ProviderRouteKind::AudioSpeech => "audio_speech",
+        ProviderRouteKind::ImagesGenerations => "images_generations",
+        ProviderRouteKind::Files => "files",
+        ProviderRouteKind::Batches => "batches",
+        ProviderRouteKind::Native => "native",
+    }
+}
+
+fn models_response(data: Vec<ModelCard>) -> Response<Body> {
+    let first_id = data.first().map(|card| card.id.clone());
+    let last_id = data.last().map(|card| card.id.clone());
     let response = ModelsResponse {
         object: "list",
         data,
@@ -188,13 +294,13 @@ async fn handle_models_inner(
         last_id,
     };
 
-    let mut response = (axum::http::StatusCode::OK, axum::Json(response)).into_response();
+    let mut response = (StatusCode::OK, axum::Json(response)).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
 
-    Ok(response)
+    response
 }
 
 pub(super) fn map_catalog_error(error: ProviderError) -> RouteError {
@@ -242,11 +348,7 @@ pub(super) fn map_catalog_error(error: ProviderError) -> RouteError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use llm_proxy_core::{
-        AuthStyle, ProviderCatalogConfig, ProviderConfig, ProviderRouteKind, ProviderRoutesConfig,
-        StaticModelCatalogEntry,
-    };
-    use std::collections::HashMap;
+    use llm_proxy_core::{AuthStyle, ProviderCatalogConfig, ProviderConfig, ProviderRoutesConfig};
     fn models_request(query: &str) -> axum::extract::Request {
         let uri = if query.is_empty() {
             "/v1/models".to_owned()
