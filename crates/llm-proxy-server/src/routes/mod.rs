@@ -75,7 +75,8 @@ const NOT_FOUND_BODY_DRAIN_LIMIT: usize = 1024;
 /// Build the full HTTP router: `/health`, `/ready`, `/version`, provider API
 /// routes under `/providers/{provider}/v1/*`, the opt-in root Ollama API
 /// (`[server.ollama]`), and the 404/405 fallbacks. The admin `/usage`
-/// surface merges in only under the `admin_on_main_listener` opt-in.
+/// queries merge in only under the `admin_on_main_listener` opt-in, without
+/// the route that writes.
 pub fn router(state: AppState) -> Router {
     let id_gen = Arc::clone(&state.request_id_gen);
     let trace = TraceLayer::new_for_http().make_span_with(make_request_span);
@@ -97,7 +98,7 @@ pub fn router(state: AppState) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed);
     let usage_on_main = match (
-        crate::admin_router(&state),
+        crate::read_only_admin_router(&state),
         state.app_config.server.admin_on_main_listener,
     ) {
         (Some(usage), true) => Some(usage),

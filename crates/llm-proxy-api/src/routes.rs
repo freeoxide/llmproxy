@@ -35,11 +35,13 @@ pub(crate) struct UsageState {
 
 /// Admin-authenticated `/usage` surface over the usage ledger, behind the
 /// admin bearer token, and no response carries request bodies. The queries
-/// are `GET`s; the one route that writes is `POST /usage/requests`, which
+/// are `GET`s. The one route that writes is `POST /usage/requests`, which
 /// takes usage an app reports for calls it made straight to a vendor (ids,
-/// counts and costs only). With metrics attached, the same surface also
-/// serves `/metrics` (Prometheus exposition, plan 07 step 7) behind the same
-/// token; with a cooldown store attached, `/usage/cooldowns`.
+/// counts and costs only); only [`UsageApi::router_with_ingest`] serves it,
+/// and [`UsageApi::read_only_router`] leaves it out. With metrics attached,
+/// the same surface also serves `/metrics` (Prometheus exposition, plan 07
+/// step 7) behind the same token; with a cooldown store attached,
+/// `/usage/cooldowns`.
 #[derive(Debug)]
 pub struct UsageApi {
     state: UsageState,
@@ -77,20 +79,36 @@ impl UsageApi {
         self
     }
 
-    /// The `/usage` router with state applied, ready to serve or merge; admin
-    /// middleware and `nosniff`/`no-store`/panic-catch/trace layers are
-    /// already applied.
+    /// The `/usage` router with state applied: the queries only, every route
+    /// a `GET`, for a listener that must stay read-only. Admin middleware
+    /// and `nosniff`/`no-store`/panic-catch/trace layers are already applied.
     #[must_use = "the Router must be used with a server or merged into one"]
-    pub fn router(self) -> axum::Router {
+    pub fn read_only_router(self) -> axum::Router {
+        self.built_router(false)
+    }
+
+    /// [`Self::read_only_router`] plus `POST /usage/requests`, the one route
+    /// that writes. It belongs on the dedicated admin listener: a mount that
+    /// reaches a wider network than that listener should take the read-only
+    /// router.
+    #[must_use = "the Router must be used with a server or merged into one"]
+    pub fn router_with_ingest(self) -> axum::Router {
+        self.built_router(true)
+    }
+
+    fn built_router(self, with_ingest: bool) -> axum::Router {
         let state = self.state;
+        let requests = get(requests);
+        let requests = if with_ingest {
+            requests
+                .post(ingest)
+                .layer(DefaultBodyLimit::max(MAX_REPORTED_BODY_BYTES))
+        } else {
+            requests
+        };
         let mut routes = axum::Router::new()
             .route("/usage/summary", get(summary))
-            .route(
-                "/usage/requests",
-                get(requests)
-                    .post(ingest)
-                    .layer(DefaultBodyLimit::max(MAX_REPORTED_BODY_BYTES)),
-            )
+            .route("/usage/requests", requests)
             .route("/usage/keys", get(keys));
         if state.metrics.is_some() {
             routes = routes.route("/metrics", get(prometheus_metrics));

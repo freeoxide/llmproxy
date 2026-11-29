@@ -36,7 +36,22 @@ pub fn build_router(state: AppState) -> Router {
     routes::router(state)
 }
 
-/// Build the admin `/usage` router behind the `[auth.admin]` token.
+/// The `/usage` surface behind the `[auth.admin]` token, or `None` when no
+/// `[auth.admin]` token or `[storage]` is configured.
+#[cfg(feature = "admin")]
+fn usage_api(state: &AppState) -> Option<llm_proxy_api::UsageApi> {
+    use secrecy::ExposeSecret as _;
+    let admin = state.app_config().auth.admin.as_ref()?;
+    let storage = state.app_config().storage.as_ref()?;
+    Some(
+        llm_proxy_api::UsageApi::new(storage.path.clone(), admin.token.expose_secret())
+            .with_metrics(std::sync::Arc::clone(state.metrics()))
+            .with_cooldowns(std::sync::Arc::clone(state.cooldowns())),
+    )
+}
+
+/// Build the `/usage` router for the dedicated admin listener, behind the
+/// `[auth.admin]` token.
 ///
 /// Returns `None` when no `[auth.admin]` token or `[storage]` is configured
 /// or the `admin` cargo feature is off. The queries are `GET`s; the one
@@ -46,22 +61,32 @@ pub fn build_router(state: AppState) -> Router {
 /// 7) behind the same token. `/usage/cooldowns` lists what the state's
 /// cooldown store is resting, why, and until when.
 #[must_use = "the Router must be used with a server"]
-pub fn admin_router(state: &AppState) -> Option<Router> {
+pub fn admin_router_with_ingest(_state: &AppState) -> Option<Router> {
     #[cfg(feature = "admin")]
     {
-        use secrecy::ExposeSecret as _;
-        let admin = state.app_config().auth.admin.as_ref()?;
-        let storage = state.app_config().storage.as_ref()?;
-        Some(
-            llm_proxy_api::UsageApi::new(storage.path.clone(), admin.token.expose_secret())
-                .with_metrics(std::sync::Arc::clone(state.metrics()))
-                .with_cooldowns(std::sync::Arc::clone(state.cooldowns()))
-                .router(),
-        )
+        usage_api(_state).map(llm_proxy_api::UsageApi::router_with_ingest)
     }
     #[cfg(not(feature = "admin"))]
     {
-        let _ = state;
+        None
+    }
+}
+
+/// Build the `/usage` router that `admin_on_main_listener` mounts on the
+/// main listener: the same queries as [`admin_router_with_ingest`] and no
+/// route that writes. `POST /usage/requests` is served on the dedicated
+/// admin listener alone, because the main listener is the one that can
+/// face a wider network than the operator's own.
+///
+/// Returns `None` under the same conditions as [`admin_router_with_ingest`].
+#[must_use = "the Router must be used with a server"]
+pub fn read_only_admin_router(_state: &AppState) -> Option<Router> {
+    #[cfg(feature = "admin")]
+    {
+        usage_api(_state).map(llm_proxy_api::UsageApi::read_only_router)
+    }
+    #[cfg(not(feature = "admin"))]
+    {
         None
     }
 }

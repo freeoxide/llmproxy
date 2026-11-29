@@ -6,7 +6,7 @@ use axum::serve::{Listener, ListenerExt};
 use llm_proxy_adapters::ProviderAdapterRegistry;
 use llm_proxy_core::LogFormat;
 #[cfg(not(feature = "admin-ui"))]
-use llm_proxy_server::admin_router;
+use llm_proxy_server::admin_router_with_ingest;
 use llm_proxy_server::{build_router, shutdown_signal};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -206,6 +206,38 @@ pub async fn cmd_serve(
     }
 }
 
+/// The router the dedicated admin listener serves: the full admin surface
+/// (plan 09 steps 2-3: key management, usage and config views, the web UI
+/// and MCP tools) with the `admin-ui` feature, the `/usage` API alone
+/// without it. Both take the reported-usage ingest, which the main
+/// listener never does.
+fn admin_listener_router(state: &llm_proxy_server::AppState) -> Result<axum::Router> {
+    #[cfg(feature = "admin-ui")]
+    {
+        use llm_proxy_admin::AdminSurface;
+        use secrecy::ExposeSecret;
+        let Some(admin) = state.app_config().auth.admin.as_ref() else {
+            bail!("admin posture enabled but [auth.admin] is not configured");
+        };
+        let mut surface = AdminSurface::new(admin.token.expose_secret());
+        if let Some(keys) = crate::state::managed_key_store_for_serve(state.app_config()) {
+            surface = surface.keys(keys);
+        }
+        if let Some(storage) = state.app_config().storage.as_ref() {
+            surface = surface.usage(llm_proxy_storage::UsageReader::new(storage.path.clone()));
+        }
+        Ok(surface
+            .cooldowns(std::sync::Arc::clone(state.cooldowns()))
+            .config(std::sync::Arc::clone(&state.app_config_arc()))
+            .router())
+    }
+    #[cfg(not(feature = "admin-ui"))]
+    {
+        admin_router_with_ingest(state)
+            .ok_or_else(|| anyhow::anyhow!("admin API enabled but no /usage router could be built"))
+    }
+}
+
 /// Serves a side listener of the daemon, when it was bound, until
 /// `shutdown`; a failure is logged under `what`.
 async fn serve_side(
@@ -368,32 +400,7 @@ async fn bind_admin_listener(
     let Some(addr) = state.app_config().server.effective_admin_bind() else {
         bail!("admin API enabled but no admin bind could be derived");
     };
-    // The full admin surface (plan 09 steps 2-3) when the feature is on:
-    // key management, usage and config views, the web UI and MCP tools.
-    // Otherwise the /usage API alone stands.
-    #[cfg(feature = "admin-ui")]
-    let router = {
-        use llm_proxy_admin::AdminSurface;
-        use secrecy::ExposeSecret;
-        let Some(admin) = state.app_config().auth.admin.as_ref() else {
-            bail!("admin posture enabled but [auth.admin] is not configured");
-        };
-        let mut surface = AdminSurface::new(admin.token.expose_secret());
-        if let Some(keys) = crate::state::managed_key_store_for_serve(state.app_config()) {
-            surface = surface.keys(keys);
-        }
-        if let Some(storage) = state.app_config().storage.as_ref() {
-            surface = surface.usage(llm_proxy_storage::UsageReader::new(storage.path.clone()));
-        }
-        surface
-            .cooldowns(std::sync::Arc::clone(state.cooldowns()))
-            .config(std::sync::Arc::clone(&state.app_config_arc()))
-            .router()
-    };
-    #[cfg(not(feature = "admin-ui"))]
-    let Some(router) = admin_router(state) else {
-        bail!("admin API enabled but no /usage router could be built");
-    };
+    let router = admin_listener_router(state)?;
     let listener = bind_listener(
         addr,
         #[cfg(feature = "tls")]
@@ -605,6 +612,145 @@ mod tests {
     use std::time::Duration;
 
     use super::drain_within_deadline;
+
+    /// The router the daemon binds for the admin listener in this build
+    /// takes the reported-usage ingest, and the main listener's router does
+    /// not, with the admin token on both.
+    #[cfg(feature = "admin-ui")]
+    mod admin_listener {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use llm_proxy_core::{AppConfig, AuthConfig, AuthMode, ServerConfig, StorageConfig};
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        const ADMIN_TOKEN: &str = "admin-listener-test-token";
+        const REPORTED: &str = r#"{"records":[{"request_id":"rep-1","provider":"anthropic","model":"claude-3","received_at":"2026-11-01T10:00:00Z","completed_at":"2026-11-01T10:00:01Z","tokens":{"input_tokens":10,"output_tokens":2}}]}"#;
+
+        fn state_with_admin_and_ledger(path: std::path::PathBuf) -> llm_proxy_server::AppState {
+            let config = AppConfig {
+                server: ServerConfig {
+                    bind: "127.0.0.1:3456".parse().expect("socket address"),
+                    request_timeout: Duration::from_secs(300),
+                    shutdown_timeout: Duration::from_secs(30),
+                    log_level: "info".to_owned(),
+                    hot_reload: false,
+                    allowed_origins: None,
+                    server_name: "admin-listener-test".to_owned(),
+                    rate_limit_rpm: 100,
+                    trust_forwarded_headers: false,
+                    cache: Default::default(),
+                    idempotency: Default::default(),
+                    metrics: Default::default(),
+                    log_format: Default::default(),
+                    admin_bind: None,
+                    admin_on_main_listener: true,
+                    endpoint_families: Default::default(),
+                    upstream_timeouts: Default::default(),
+                    bare_v1: Default::default(),
+                    ollama: Default::default(),
+                    tls: None,
+                    preflight: Default::default(),
+                    semantic_cache: Default::default(),
+                },
+                auth: AuthConfig {
+                    mode: AuthMode::None,
+                    clients: std::collections::HashMap::new(),
+                    admin: Some(llm_proxy_core::AdminAuthConfig {
+                        token: secrecy::SecretString::from(ADMIN_TOKEN),
+                        key_store: None,
+                    }),
+                },
+                storage: Some(StorageConfig {
+                    path,
+                    max_age: None,
+                    max_rows: None,
+                    prune_interval: Duration::from_secs(3600),
+                }),
+                replica: None,
+                mcp: None,
+            };
+            llm_proxy_server::AppState::new(
+                config,
+                llm_proxy_core::ProviderRegistry::from_providers(vec![]).expect("empty registry"),
+                llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+                llm_proxy_transport::ProxyClient::new(),
+                llm_proxy_server::BuildInfo {
+                    name: "test",
+                    version: "0.0.0",
+                    target: "test",
+                    git_sha: "test",
+                },
+            )
+        }
+
+        async fn post(app: axum::Router, token: Option<&str>, body: &str) -> (StatusCode, String) {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/usage/requests")
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(token) = token {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
+            let response = app
+                .oneshot(
+                    builder
+                        .body(Body::from(body.to_owned()))
+                        .expect("request builds"),
+                )
+                .await
+                .expect("oneshot");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        async fn reported_rows(app: axum::Router) -> String {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/usage/requests?source=reported")
+                        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                        .body(Body::empty())
+                        .expect("request builds"),
+                )
+                .await
+                .expect("oneshot");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
+
+        #[tokio::test]
+        async fn the_admin_listener_takes_the_post_and_the_main_listener_does_not() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = state_with_admin_and_ledger(dir.path().join("usage.db"));
+            let admin = super::super::admin_listener_router(&state).expect("the admin router");
+            let (status, refused) = post(admin.clone(), None, REPORTED).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{refused}");
+
+            let main = llm_proxy_server::build_router(state.clone());
+            let (status, refused) = post(main.clone(), Some(ADMIN_TOKEN), REPORTED).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{refused}");
+
+            let (status, body) = post(admin.clone(), Some(ADMIN_TOKEN), REPORTED).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains(r#""status":"stored""#), "{body}");
+            let (_, replay) = post(admin.clone(), Some(ADMIN_TOKEN), REPORTED).await;
+            assert!(replay.contains(r#""status":"duplicate""#), "{replay}");
+
+            for (mount, app) in [("main", main), ("admin", admin)] {
+                let rows = reported_rows(app).await;
+                assert!(
+                    rows.contains("rep-1") && rows.matches("rep-1").count() == 1,
+                    "{mount}: it lists the one row the admin listener stored: {rows}"
+                );
+            }
+        }
+    }
 
     async fn finishes_after(delay: Duration) -> u8 {
         tokio::time::sleep(delay).await;

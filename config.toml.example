@@ -29,7 +29,8 @@ server_name = "llm-proxy"
 # `bind` (loopback-only); set it explicitly to point at a tunnel interface
 # or a different port. Must differ from `bind`.
 # admin_bind = "127.0.0.1:3457"
-# Also serve /usage on the main listener behind the same admin token.
+# Also serve /usage on the main listener behind the same admin token: the
+# queries only, since `POST /usage/requests` lives on the admin listener.
 # Off by default; enabling it names a distinct security posture
 # ("admin-on-main-listener") that startup warns about loudly: the admin
 # surface then reaches every network the main listener does. With no

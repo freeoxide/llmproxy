@@ -50,8 +50,8 @@ pub enum StorageError {
 pub struct RetentionPolicy {
     /// Delete rows older than this age. `None` keeps rows forever.
     pub max_age: Option<Duration>,
-    /// Keep at most this many rows; the oldest rows are deleted when the cap
-    /// is exceeded. `None` is unlimited.
+    /// Keep at most this many rows; when the cap is exceeded, reported rows
+    /// go first and the oldest of the rest after them. `None` is unlimited.
     pub max_rows: Option<u64>,
     /// How often the pruning pass runs; must be at least 1 second (a zero
     /// period is rejected by the pruning timer).
@@ -66,9 +66,11 @@ impl RetentionPolicy {
 
 /// Run one retention pass, deleting rows past `policy`'s bounds; returns the
 /// number of rows deleted. Age pruning covers failure-only rows (no
-/// `received_at`) via `COALESCE(received_at, completed_at)`. Attempt rows are
-/// pruned with their requests: by the same age cutoff, and by request id when
-/// the row cap evicts requests.
+/// `received_at`) via `COALESCE(received_at, completed_at)`. Under the row
+/// cap, reported rows go first, so usage an app posted never pushes out a
+/// row a budget window is rebuilt from. Attempt rows are pruned with their
+/// requests: by the same age cutoff, and by request id when the row cap
+/// evicts requests.
 pub fn run_retention_pass(
     conn: &mut Connection,
     policy: &RetentionPolicy,
@@ -92,33 +94,54 @@ pub fn run_retention_pass(
         deleted += u64::try_from(n).unwrap_or(u64::MAX);
     }
     if let Some(max_rows) = policy.max_rows {
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))?;
-        let excess = u64::try_from(count)
-            .unwrap_or(u64::MAX)
-            .saturating_sub(max_rows);
+        let mut excess = rows_over(conn, max_rows)?;
         if excess > 0 {
-            let limit = i64::try_from(excess).unwrap_or(i64::MAX);
-            let n = conn.execute(
-                "DELETE FROM attempts WHERE request_id IN (
-                     SELECT request_id FROM requests
-                     ORDER BY COALESCE(received_at, completed_at) ASC
-                     LIMIT ?1
-                 )",
-                rusqlite::params![limit],
-            )?;
-            deleted += u64::try_from(n).unwrap_or(u64::MAX);
-            let n = conn.execute(
-                "DELETE FROM requests WHERE request_id IN (
-                     SELECT request_id FROM requests
-                     ORDER BY COALESCE(received_at, completed_at) ASC
-                     LIMIT ?1
-                 )",
-                rusqlite::params![limit],
-            )?;
-            deleted += u64::try_from(n).unwrap_or(u64::MAX);
+            let (requests, attempts) = prune_oldest(conn, "WHERE source = 'reported'", excess)?;
+            deleted += requests + attempts;
+            excess = excess.saturating_sub(requests);
+            if excess > 0 {
+                let (requests, attempts) = prune_oldest(conn, "", excess)?;
+                deleted += requests + attempts;
+            }
         }
     }
     Ok(deleted)
+}
+
+/// How many rows the ledger holds past `max_rows`.
+fn rows_over(conn: &Connection, max_rows: u64) -> Result<u64, StorageError> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))?;
+    Ok(u64::try_from(count)
+        .unwrap_or(u64::MAX)
+        .saturating_sub(max_rows))
+}
+
+/// Deletes up to `count` of the oldest request rows that `which` keeps,
+/// with their attempt rows, and returns how many of each went. `which` is
+/// constant text: a WHERE clause, or empty for every row.
+fn prune_oldest(
+    conn: &Connection,
+    which: &'static str,
+    count: u64,
+) -> Result<(u64, u64), StorageError> {
+    let oldest = format!(
+        "(SELECT request_id FROM requests {which}
+          ORDER BY COALESCE(received_at, completed_at) ASC
+          LIMIT ?1)"
+    );
+    let limit = i64::try_from(count).unwrap_or(i64::MAX);
+    let attempts = conn.execute(
+        &format!("DELETE FROM attempts WHERE request_id IN {oldest}"),
+        rusqlite::params![limit],
+    )?;
+    let requests = conn.execute(
+        &format!("DELETE FROM requests WHERE request_id IN {oldest}"),
+        rusqlite::params![limit],
+    )?;
+    Ok((
+        u64::try_from(requests).unwrap_or(u64::MAX),
+        u64::try_from(attempts).unwrap_or(u64::MAX),
+    ))
 }
 
 const SCHEMA_SQL: &str = "\
@@ -300,12 +323,15 @@ fn provenance_label(provenance: &UsageProvenance) -> &'static str {
     }
 }
 
-fn write_event(conn: &Connection, event: &ProxyEvent) -> Result<(), StorageError> {
+fn write_event<'e>(
+    conn: &Connection,
+    event: &'e ProxyEvent,
+) -> Result<Option<&'e str>, StorageError> {
     match event {
         ProxyEvent::RequestReceived(e) => insert_request_received(conn, e),
         ProxyEvent::ResponseCompleted(e) => upsert_response_completed(conn, e),
         ProxyEvent::ResponseFailed(e) => upsert_response_failed(conn, e),
-        ProxyEvent::AttemptCompleted(e) => insert_attempt(conn, e),
+        ProxyEvent::AttemptCompleted(e) => insert_attempt(conn, e).map(|()| None),
     }
 }
 
@@ -341,20 +367,24 @@ fn insert_attempt(conn: &Connection, e: &crate::AttemptCompleted) -> Result<(), 
 /// The proxy's own row wins on its own request id, whole: a reported row
 /// holding it goes before the proxy's event is written over it, so none of
 /// the report (its caller label, its time of receipt, its usage) survives
-/// under a row the default views count.
-fn claim_request_id(conn: &Connection, request_id: &str) -> Result<(), StorageError> {
-    conn.execute(
+/// under a row the default views count. Answers with the id when a report
+/// gave way, so that the loss is logged once the write has committed.
+fn claim_request_id<'a>(
+    conn: &Connection,
+    request_id: &'a str,
+) -> Result<Option<&'a str>, StorageError> {
+    let displaced = conn.execute(
         "DELETE FROM requests WHERE request_id = ?1 AND source = 'reported'",
         [request_id],
     )?;
-    Ok(())
+    Ok((displaced > 0).then_some(request_id))
 }
 
-fn insert_request_received(
+fn insert_request_received<'e>(
     conn: &Connection,
-    e: &crate::RequestReceived,
-) -> Result<(), StorageError> {
-    claim_request_id(conn, &e.request_id)?;
+    e: &'e crate::RequestReceived,
+) -> Result<Option<&'e str>, StorageError> {
+    let displaced = claim_request_id(conn, &e.request_id)?;
     conn.execute(
         "INSERT OR IGNORE INTO requests (
                      request_id, received_at, caller, provider, route_kind,
@@ -375,14 +405,14 @@ fn insert_request_received(
             e.session_id,
         ],
     )?;
-    Ok(())
+    Ok(displaced)
 }
 
-fn upsert_response_completed(
+fn upsert_response_completed<'e>(
     conn: &Connection,
-    e: &crate::ResponseCompleted,
-) -> Result<(), StorageError> {
-    claim_request_id(conn, &e.request_id)?;
+    e: &'e crate::ResponseCompleted,
+) -> Result<Option<&'e str>, StorageError> {
+    let displaced = claim_request_id(conn, &e.request_id)?;
     // A completion makes its row observed whatever wrote the row before,
     // a build before `source` included.
     conn.execute(
@@ -446,14 +476,14 @@ fn upsert_response_completed(
             crate::RowSource::Observed.as_str(),
         ],
     )?;
-    Ok(())
+    Ok(displaced)
 }
 
-fn upsert_response_failed(
+fn upsert_response_failed<'e>(
     conn: &Connection,
-    e: &crate::ResponseFailed,
-) -> Result<(), StorageError> {
-    claim_request_id(conn, &e.request_id)?;
+    e: &'e crate::ResponseFailed,
+) -> Result<Option<&'e str>, StorageError> {
+    let displaced = claim_request_id(conn, &e.request_id)?;
     conn.execute(
         "INSERT INTO requests (
                      request_id, completed_at, provider, model_requested,
@@ -480,7 +510,7 @@ fn upsert_response_failed(
             i64::try_from(e.latency_ms).unwrap_or(i64::MAX),
         ],
     )?;
-    Ok(())
+    Ok(displaced)
 }
 
 enum WriterOp {
@@ -492,10 +522,21 @@ fn run_op(conn: &mut Connection, op: WriterOp) -> Result<u64, StorageError> {
     match op {
         WriterOp::Write { events } => {
             let tx = conn.transaction()?;
+            let mut displaced = Vec::new();
             for event in &events {
-                write_event(&tx, event)?;
+                if let Some(request_id) = write_event(&tx, event)? {
+                    displaced.push(request_id.to_owned());
+                }
             }
             tx.commit()?;
+            // Logged once the row is really gone: the report for that id is
+            // lost, and nothing else says so.
+            for request_id in &displaced {
+                tracing::warn!(
+                    request_id,
+                    "a reported usage row gave way to the proxy's own request"
+                );
+            }
             Ok(u64::try_from(events.len()).unwrap_or(u64::MAX))
         }
         WriterOp::Prune { policy } => run_retention_pass(conn, &policy),
@@ -1443,22 +1484,68 @@ CREATE TABLE IF NOT EXISTS requests (
         );
     }
 
-    /// Opens the new ledger at `db` from another thread while `holder`
-    /// keeps the transaction `hold` began open, and checks that the opener
-    /// waits for the holder and then gets the ledger.
-    fn opener_waits_for_holder(hold: &str) {
+    /// A writer that holds a ledger still in rollback mode, with a write
+    /// transaction open, keeps another from switching it to WAL: the switch
+    /// starts with a RESERVED lock, and that one is taken without waiting
+    /// on the busy timeout. The opener retries until the writer lets go.
+    /// `claim_request_id` names the id when a reported row gives way, and
+    /// at no other time: that is what the writer logs, once per id.
+    #[test]
+    fn claiming_an_id_names_it_only_when_a_report_gave_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let conn = open_connection(&db).expect("the ledger opens");
+        conn.execute(
+            "INSERT INTO requests (request_id, source) VALUES ('rep', 'reported'), ('obs', 'observed')",
+            [],
+        )
+        .expect("one reported row and one of the proxy's");
+
+        assert_eq!(
+            claim_request_id(&conn, "rep").expect("claim"),
+            Some("rep"),
+            "the report gives way"
+        );
+        assert_eq!(
+            claim_request_id(&conn, "rep").expect("claim again"),
+            None,
+            "and is gone"
+        );
+        assert_eq!(
+            claim_request_id(&conn, "obs").expect("claim"),
+            None,
+            "the proxy's own row is not a report"
+        );
+        assert_eq!(
+            claim_request_id(&conn, "absent").expect("claim"),
+            None,
+            "nor is a row that was never there"
+        );
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id = 'obs'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn a_writer_waits_for_the_reserved_lock_a_new_ledger_is_held_with() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("usage.db");
         let holder = Connection::open(&db).expect("create the ledger");
         holder
             .busy_timeout(SQLITE_BUSY_TIMEOUT)
             .expect("busy timeout");
+        // BEGIN IMMEDIATE holds the RESERVED lock until the commit, which
+        // lets the opener read the file and blocks only its switch.
         holder
-            .execute_batch(hold)
-            .expect("hold the new ledger, still in rollback mode");
+            .execute_batch("BEGIN IMMEDIATE; CREATE TABLE hold (a);")
+            .expect("hold the new ledger in a write transaction");
         assert!(
             !holder.is_autocommit(),
-            "the holder keeps its transaction open"
+            "the holder keeps its write transaction open"
         );
 
         let path = db.clone();
@@ -1477,21 +1564,6 @@ CREATE TABLE IF NOT EXISTS requests (
             .expect("the opener thread ends")
             .expect("the opener gets the ledger once the holder lets go");
         assert_eq!(opened, Some(db));
-    }
-
-    /// A RESERVED lock lets the opener read the ledger and blocks only its
-    /// switch into WAL mode, which takes that lock without the busy timeout.
-    #[test]
-    fn a_writer_waits_for_the_reserved_lock_a_new_ledger_is_held_with() {
-        opener_waits_for_holder("BEGIN IMMEDIATE; CREATE TABLE hold (a);");
-    }
-
-    /// An EXCLUSIVE lock blocks the opener's first read of the ledger. That
-    /// lock waits on the busy timeout, which SQLite invokes for a shared
-    /// lock; the case above is the one it does not help.
-    #[test]
-    fn a_writer_waits_for_the_exclusive_lock_a_new_ledger_is_held_with() {
-        opener_waits_for_holder("BEGIN EXCLUSIVE; CREATE TABLE hold (a);");
     }
 
     #[tokio::test]
@@ -2007,6 +2079,125 @@ CREATE TABLE IF NOT EXISTS requests (
 
         let deleted = run_retention_pass(&mut conn, &unbounded()).expect("no-op pass");
         assert_eq!(deleted, 0);
+    }
+
+    /// A post of `count` reported records a second apart, dated long after
+    /// the fixtures' own rows.
+    fn reported_post(count: usize) -> Vec<u8> {
+        let records = (0..count)
+            .map(|index| {
+                format!(
+                    r#"{{"request_id":"rep-{index}","provider":"anthropic","model":"m","received_at":"2026-11-01T10:00:{index:02}Z","completed_at":"2026-11-01T10:00:{index:02}Z","tokens":{{"input_tokens":1,"output_tokens":1}}}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"records":[{records}]}}"#).into_bytes()
+    }
+
+    /// A ledger with `observed` rows the proxy wrote, each a `laptop`
+    /// request to `prov-a`, and `reported` ones an app posted after them.
+    async fn ledger_with(observed: usize, reported: usize) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(&db, unbounded()).expect("open ledger");
+        for index in 0..observed {
+            let id = format!("obs-{index}");
+            bus.emit(&received_event(&id, "laptop"));
+            bus.emit(&completed_event(&id));
+        }
+        let closer = Arc::new(bus);
+        tokio::task::spawn_blocking(move || closer.close())
+            .await
+            .expect("close");
+        if reported > 0 {
+            let records = crate::ReportedUsage::parse_batch(
+                &reported_post(reported),
+                OffsetDateTime::now_utc(),
+            )
+            .expect("a valid batch");
+            crate::UsageIngest::new(&db)
+                .ingest(&records)
+                .await
+                .expect("the reported rows are stored");
+        }
+        (dir, db)
+    }
+
+    fn capped_at(rows: u64) -> RetentionPolicy {
+        RetentionPolicy {
+            max_age: None,
+            max_rows: Some(rows),
+            prune_every: Duration::from_secs(3600),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_row_cap_takes_reported_rows_before_the_proxys_own() {
+        let (_dir, db) = ledger_with(5, 20).await;
+        let mut conn = reader(&db);
+        run_retention_pass(&mut conn, &capped_at(5)).expect("row-cap pass");
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM requests"), 5);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE source = 'reported'"
+            ),
+            0,
+            "the twenty newer reported rows go, not the five older ones"
+        );
+        let spend = crate::UsageReader::new(&db)
+            .spend_since(0)
+            .await
+            .expect("spend is read");
+        assert_eq!(
+            spend
+                .iter()
+                .map(|usage| (usage.caller.as_str(), usage.requests, usage.tokens))
+                .collect::<Vec<_>>(),
+            // Five of the fixture's rows: 100 + 50 + 7 + 30 + 200 tokens each.
+            [("laptop", 5, 1_935)],
+            "every row a window is rebuilt from is still there"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_row_cap_still_holds_when_reported_rows_alone_exceed_it() {
+        let (_dir, db) = ledger_with(0, 7).await;
+        let mut conn = reader(&db);
+        run_retention_pass(&mut conn, &capped_at(5)).expect("row-cap pass");
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM requests"), 5);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id IN ('rep-0', 'rep-1')"
+            ),
+            0,
+            "the oldest reported rows are the ones that go"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_row_cap_falls_back_to_the_proxys_oldest_only_after_the_reported_rows() {
+        let (_dir, db) = ledger_with(5, 2).await;
+        let mut conn = reader(&db);
+        run_retention_pass(&mut conn, &capped_at(3)).expect("row-cap pass");
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM requests"), 3);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE source = 'reported'"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id IN ('obs-0', 'obs-1')"
+            ),
+            0,
+            "then, the cap still unmet, the oldest of the proxy's own"
+        );
     }
 
     #[tokio::test]

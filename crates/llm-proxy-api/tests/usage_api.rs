@@ -189,7 +189,7 @@ mod tests {
     }
 
     pub(super) fn app_for(path: &std::path::Path) -> axum::Router {
-        llm_proxy_api::UsageApi::new(path.to_owned(), ADMIN_TOKEN).router()
+        llm_proxy_api::UsageApi::new(path.to_owned(), ADMIN_TOKEN).router_with_ingest()
     }
 
     /// Seeds a ledger with one priced completion and two served copies of it
@@ -860,7 +860,7 @@ mod metrics_route {
         metrics.record_success("prov-a", "gpt-4o", Duration::from_millis(5));
         let app = llm_proxy_api::UsageApi::new(ledger.path.clone(), ADMIN_TOKEN)
             .with_metrics(Arc::clone(&metrics))
-            .router();
+            .read_only_router();
 
         // No or wrong token: the same 401 as every other admin route.
         for token in [None, Some("wrong-token")] {
@@ -916,7 +916,7 @@ mod metrics_route {
     #[tokio::test]
     async fn without_metrics_attached_the_route_does_not_exist() {
         let ledger = super::tests::seed().await;
-        let app = llm_proxy_api::UsageApi::new(ledger.path, ADMIN_TOKEN).router();
+        let app = llm_proxy_api::UsageApi::new(ledger.path, ADMIN_TOKEN).read_only_router();
         let response = app
             .oneshot(
                 Request::builder()
@@ -1240,6 +1240,11 @@ mod reported_ingest {
         let groups_before = get(app.clone(), "/usage/summary?group_by=provider").await;
         let (status, body) = post_json(app.clone(), &[recent("rep-1"), recent("rep-2")]).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            get(app.clone(), "/usage/summary?group_by=provider").await["groups"],
+            groups_before["groups"],
+            "the default summary is what it was, with the reported rows inside its window"
+        );
         let rows_before = ids(&get(app.clone(), ALL).await);
 
         let groups = &get(
@@ -1268,6 +1273,37 @@ mod reported_ingest {
             ids(&get(app, ALL).await),
             rows_before,
             "a replay adds no row"
+        );
+    }
+
+    /// The read-only router serves the queries and does not take the post:
+    /// the main listener mounts it, and the ingest belongs to the admin
+    /// listener alone.
+    #[tokio::test]
+    async fn the_read_only_router_serves_the_queries_and_refuses_the_post() {
+        let ledger = seed().await;
+        let app = llm_proxy_api::UsageApi::new(ledger.path.clone(), ADMIN_TOKEN).read_only_router();
+        let rows_before = get(app.clone(), ALL).await;
+        let (status, summary) = send(app.clone(), admin_get("/usage/summary")).await;
+        assert_eq!(
+            (status.as_u16(), summary["group_by"].as_str()),
+            (200, Some("provider"))
+        );
+
+        let request = post(Some("application/json"), post_body(&[record("rep-1")]));
+        let response = app.clone().oneshot(request).await.expect("oneshot");
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let refused = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert!(
+            !refused.windows(5).any(|window| window == b"rep-1"),
+            "the refusal carries nothing of the post"
+        );
+        assert_eq!(
+            get(app, ALL).await,
+            rows_before,
+            "and nothing of the refused post is in the ledger"
         );
     }
 
@@ -1331,6 +1367,9 @@ mod reported_ingest {
         float_cost["cost"]["total"] = json!(0.0076);
         let mut short_total = record("bad");
         short_total["cost"]["total"] = json!("0.0075");
+        // Long enough to overflow a 2 MiB stack if it reached the parser.
+        let mut long_zero = record("bad");
+        long_zero["cost"]["input"] = json!("0".repeat(200_000));
         let mut early = record("bad");
         early["completed_at"] = json!("2026-11-01T09:59:59Z");
         let mut over = record("bad");
@@ -1346,6 +1385,10 @@ mod reported_ingest {
             (
                 vec![record("good"), short_total],
                 "records[1].cost.total: must equal the sum of the cost's parts",
+            ),
+            (
+                vec![record("good"), long_zero],
+                "records[1].cost.input: must be a non-negative decimal string",
             ),
             (
                 vec![record("good"), early],
@@ -1438,7 +1481,7 @@ mod cooldowns_route {
     fn app_for_cooldowns(path: &std::path::Path, store: Arc<CooldownStore>) -> axum::Router {
         llm_proxy_api::UsageApi::new(path.to_owned(), ADMIN_TOKEN)
             .with_cooldowns(store)
-            .router()
+            .read_only_router()
     }
 
     async fn get(app: axum::Router, token: Option<&str>) -> (StatusCode, HeaderMap, Value) {

@@ -31,6 +31,15 @@ const MAX_COUNT: i64 = 2_147_483_647;
 const FUTURE_SLACK_MS: i64 = 5 * 60 * 1000;
 /// The places at which a reported cost's parts must add up to its total.
 const COST_PLACES: u32 = 6;
+/// The most digits a cost part may have before its point. No call costs a
+/// trillion dollars, and a summary's sum of rows stays far from what a
+/// `Decimal` overflows at.
+const MAX_COST_WHOLE_DIGITS: usize = 12;
+/// The places a `Decimal` holds after its point.
+const DECIMAL_PLACES: usize = 28;
+/// The most bytes a cost part may be written in: its whole digits, the
+/// point, and its places.
+const MAX_COST_TEXT_BYTES: usize = MAX_COST_WHOLE_DIGITS + 1 + DECIMAL_PLACES;
 
 const RECORD_FIELDS: &[&str] = &[
     "request_id",
@@ -114,9 +123,11 @@ impl fmt::Display for Fault {
             ),
             Self::NotWholeNumber => f.write_str("must be a whole number from 0, written as one"),
             Self::OverCount => write!(f, "must be at most {MAX_COUNT}"),
-            Self::NotADecimal => {
-                f.write_str("must be a non-negative decimal string like \"0.0123\"")
-            }
+            Self::NotADecimal => write!(
+                f,
+                "must be a non-negative decimal string with at most \
+                 {MAX_COST_WHOLE_DIGITS} digits before the point, like \"0.0123\""
+            ),
             Self::NotATimestamp => {
                 f.write_str("must be an RFC 3339 timestamp like 2026-01-02T03:04:05Z")
             }
@@ -250,8 +261,9 @@ pub enum IngestOutcome {
         /// The row the ledger already holds.
         existing: RequestRow,
     },
-    /// A row the proxy wrote already held the id, and still does. This is
-    /// it: the proxy's own row wins on its own request id.
+    /// The id belongs to a row the proxy wrote: a collision, not a replay.
+    /// Nothing is written and the row stays as it is. This is it, since the
+    /// proxy owns its request ids.
     Conflict {
         /// The record's request id.
         request_id: String,
@@ -348,17 +360,28 @@ fn required_count(
 }
 
 /// A decimal written as digits with at most one point: no sign, no
-/// exponent, and nothing a float's formatter would print.
+/// exponent, and nothing a float's formatter would print, no longer than
+/// [`MAX_COST_TEXT_BYTES`] and below [`cost_part_over_bound`]. The length
+/// is checked first: `Decimal`'s parser recurses once per byte, so a cost
+/// as long as the body would take the stack down with it.
 fn decimal_text(text: &str) -> Option<Decimal> {
-    let plain = text
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    let plain = text.len() <= MAX_COST_TEXT_BYTES
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
         && text.bytes().filter(|byte| *byte == b'.').count() <= 1
         && text.bytes().any(|byte| byte.is_ascii_digit());
     if !plain {
         return None;
     }
-    Decimal::from_str_exact(text).ok()
+    let value = Decimal::from_str_exact(text).ok()?;
+    (value < cost_part_over_bound()).then_some(value)
+}
+
+/// The first value over the bound on a cost part: a one followed by
+/// [`MAX_COST_WHOLE_DIGITS`] zeros.
+fn cost_part_over_bound() -> Decimal {
+    Decimal::from(1_000_000_000_000_i64)
 }
 
 fn required_decimal(
@@ -577,12 +600,6 @@ impl UsageIngest {
         Self { path: path.into() }
     }
 
-    /// Path of the backing database file.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     /// Writes `records` in one transaction and says, for each, what its
     /// write came to, in the order they were given. A record whose id the
     /// ledger already holds changes nothing, and answers with the row that
@@ -698,7 +715,8 @@ mod tests {
     const ID_RULE: &str = "must be 1 to 128 printable ASCII characters without spaces";
     const NAME_RULE: &str = "must be 1 to 256 characters without control characters";
     const CALLER_RULE: &str = "must be 1 to 128 characters without control characters";
-    const DECIMAL_RULE: &str = "must be a non-negative decimal string like \"0.0123\"";
+    const DECIMAL_RULE: &str = "must be a non-negative decimal string with at most 12 digits before the point, like \
+         \"0.0123\"";
     const WHOLE_RULE: &str = "must be a whole number from 0, written as one";
     const UNKNOWN_KEY: &str = "has a key that is not one of its fields";
     const NOT_A_SUM: &str = "must equal the sum of the cost's parts at six decimal places";
@@ -998,35 +1016,66 @@ mod tests {
         assert_eq!(ids_of(&rows(&db, SourceFilter::All).await), ["r-1"]);
     }
 
+    /// The ledger's rows as the read API serves them, without the two
+    /// fields measured at query time.
+    async fn served_rows(db: &Path) -> Vec<Value> {
+        let page = rows(db, SourceFilter::All).await;
+        page.iter()
+            .map(|row| {
+                let mut row = serde_json::to_value(row).expect("the row serializes");
+                let object = row.as_object_mut().expect("an object");
+                object.remove("elapsed_ms");
+                row
+            })
+            .collect()
+    }
+
+    /// A post for an id that belongs to a row the proxy wrote is a
+    /// collision, not a replay: that record answers `conflict` with the
+    /// observed row, nothing is written to the row, and the rest of the
+    /// batch is stored.
     #[tokio::test]
     async fn an_id_the_proxy_wrote_answers_conflict_and_leaves_its_row_alone() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("usage.db");
-        observed(&db, "laptop", &["obs-1"], &["in-flight"]).await;
+        observed(&db, "laptop", &["obs-1", "obs-2"], &[]).await;
+        let before = served_rows(&db).await;
 
-        let outcomes = posted(&db, &[record("obs-1"), record("in-flight")]).await;
-        assert_eq!(statuses(&outcomes), ["conflict", "conflict"]);
-        for outcome in &outcomes {
-            assert_eq!(outcome["existing"]["source"], "observed");
-            assert_eq!(outcome["existing"]["provider"], "prov-a");
-        }
-        assert_eq!(outcomes[0]["existing"]["cost"]["total"], "0.5");
-        assert_eq!(outcomes[0]["existing"]["tokens"]["input"], 100);
-        assert_eq!(outcomes[1]["existing"]["state"], "in_flight");
+        let outcomes = posted(&db, &[record("obs-1"), record("new-1")]).await;
         assert_eq!(
-            outcomes[1]["existing"]["tokens"],
-            Value::Null,
-            "a request only received has no usage"
+            statuses(&outcomes),
+            ["conflict", "stored"],
+            "one record collides, the other is stored: the collision is not a replay, and refuses its record alone"
+        );
+        let collision = &outcomes[0];
+        assert_eq!(collision["request_id"], "obs-1");
+        assert_eq!(
+            (
+                collision["existing"]["source"].clone(),
+                collision["existing"]["provider"].clone()
+            ),
+            (json!("observed"), json!("prov-a"))
+        );
+        assert_eq!(
+            (
+                collision["existing"]["tokens"]["input"].clone(),
+                collision["existing"]["cost"]["total"].clone()
+            ),
+            (json!(100), json!("0.5")),
+            "it carries the proxy's usage, not a report's"
         );
 
-        let rows = rows(&db, SourceFilter::All).await;
-        assert_eq!(ids_of(&rows), ["obs-1", "in-flight"], "nothing was added");
-        assert!(rows.iter().all(|row| row.source == RowSource::Observed));
+        let mut after = served_rows(&db).await;
+        let new = after.pop().expect("the new row");
         assert_eq!(
-            rows[0].cost.as_ref().map(|cost| cost.total.as_str()),
-            Some("0.5")
+            new["request_id"], "new-1",
+            "reported, and the oldest: {after:?}"
         );
-        assert_eq!(rows[1].state, "in_flight", "and nothing was changed");
+        assert_eq!(new["source"], "reported");
+        assert_eq!(
+            after, before,
+            "the observed rows are exactly what they were, column for column"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1067,119 +1116,152 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn the_proxys_own_request_takes_its_row_back_from_a_report_all_of_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = dir.path().join("usage.db");
-        posted(&db, &[record("taken")]).await;
-        assert_eq!(
-            rows(&db, SourceFilter::Reported).await.len(),
-            1,
-            "the row is reported first"
-        );
+    /// The id every takeover fixture reports, then takes over.
+    const TAKEN: &str = "taken";
 
-        observed(&db, "laptop", &["taken"], &[]).await;
-        let after = rows(&db, SourceFilter::All).await;
-        assert_eq!(ids_of(&after), ["taken"], "one id, one row");
-        let row = &after[0];
-        assert_eq!(row.source, RowSource::Observed);
-        assert_eq!(row.provider.as_deref(), Some("prov-a"));
-        assert_eq!(
-            row.cost.as_ref().map(|cost| cost.total.as_str()),
-            Some("0.5"),
-            "the proxy's usage replaced the reported one"
-        );
-        assert_eq!(
-            (
-                row.route_kind.as_deref(),
-                row.caller.as_deref(),
-                row.streaming,
-            ),
-            (Some("messages"), Some("laptop"), Some(false)),
-            "nothing of the report outlives it: the proxy's own request owns the row"
-        );
-        assert_ne!(
-            row.received_at_ms,
-            Some(millis(RECEIVED)),
-            "least of all the reported time of receipt, which a budget window is read from"
-        );
-        assert!(rows(&db, SourceFilter::Reported).await.is_empty());
-    }
-
-    /// A terminal event of the proxy's own for `id`, written with no
-    /// receipt before it: a failure, or a completion.
-    async fn settled_without_receipt(db: &Path, id: &str, failed: bool) {
-        let bus = SqliteEventBus::open(db, unbounded()).expect("the ledger opens");
-        let event = if failed {
-            crate::ProxyEvent::ResponseFailed(crate::ResponseFailed {
-                request_id: id.to_owned(),
-                timestamp: OffsetDateTime::now_utc(),
-                provider: Some("prov-a".to_owned()),
-                model: None,
-                error_kind: "UpstreamError".to_owned(),
-                message: "sanitized failure text".to_owned(),
-                http_status: 502,
-                latency_ms: 9,
-            })
-        } else {
-            crate::ProxyEvent::ResponseCompleted(completed(id, "prov-a"))
-        };
-        bus.emit(&event);
-        tokio::task::spawn_blocking(move || bus.close())
-            .await
-            .expect("the writer closes");
-    }
-
-    /// The proxy's own terminal event for an id, written before any receipt
-    /// of the request, takes a reported row back the same way: nothing of
-    /// the report is left under the failure or the completion.
-    #[tokio::test]
-    async fn a_terminal_event_written_before_any_receipt_takes_its_row_back_too() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        for (id, failed, state, has_usage) in [
-            ("orphan", true, "failed", false),
-            ("unreceived", false, "completed", true),
-        ] {
-            let db = dir.path().join(format!("{id}.db"));
-            posted(&db, &[record(id)]).await;
-            settled_without_receipt(&db, id, failed).await;
-
-            let after = rows(&db, SourceFilter::All).await;
-            assert_eq!(ids_of(&after), [id], "one id, one row");
-            let row = &after[0];
-            assert_eq!(
-                (row.source, row.state.as_str()),
-                (RowSource::Observed, state)
-            );
-            assert_eq!(
-                (row.caller.as_deref(), row.route_kind.as_deref()),
-                (None, None),
-                "the reported caller label and route are gone with it"
-            );
-            assert_eq!(
-                row.cost.as_ref().map(|cost| cost.total.as_str()),
-                has_usage.then_some("0.5"),
-                "only the proxy's own usage is on the row, if it wrote one"
-            );
-            assert!(rows(&db, SourceFilter::Reported).await.is_empty());
+    /// The failure the proxy writes for a request it never took a receipt
+    /// for.
+    fn failed(id: &str) -> crate::ResponseFailed {
+        crate::ResponseFailed {
+            request_id: id.to_owned(),
+            timestamp: OffsetDateTime::now_utc(),
+            provider: Some("prov-a".to_owned()),
+            model: None,
+            error_kind: "UpstreamError".to_owned(),
+            message: "sanitized failure text".to_owned(),
+            http_status: 502,
+            latency_ms: 9,
         }
     }
 
-    /// While the proxy's request is still running, its row is already its
-    /// own: a reported row does not hide an in-flight request from the
-    /// default view until the request completes.
-    #[tokio::test]
-    async fn a_reported_row_gives_way_as_soon_as_the_proxy_receives_the_id() {
+    /// The ledger row the proxy's `events` for [`TAKEN`] leave behind, as
+    /// the read API serves it, with a report for that id posted first when
+    /// `over_a_report` is. The caller builds `events` once, so that two
+    /// ledgers get the same timestamps.
+    async fn row_after(events: &[crate::ProxyEvent], over_a_report: bool) -> Value {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = dir.path().join("usage.db");
-        posted(&db, &[record("taken")]).await;
-        observed(&db, "laptop", &[], &["taken"]).await;
-        let after = rows(&db, SourceFilter::default()).await;
-        assert_eq!(ids_of(&after), ["taken"], "the default view lists it");
-        assert_eq!(after[0].state, "in_flight");
-        assert_eq!(after[0].route_kind.as_deref(), Some("messages"));
-        assert!(after[0].tokens.is_none(), "the reported usage is gone");
-        assert!(rows(&db, SourceFilter::Reported).await.is_empty());
+        if over_a_report {
+            posted(&db, &[record(TAKEN)]).await;
+        }
+        let bus = SqliteEventBus::open(&db, unbounded()).expect("the ledger opens");
+        for event in events {
+            bus.emit(event);
+        }
+        tokio::task::spawn_blocking(move || bus.close())
+            .await
+            .expect("the writer closes");
+        assert!(
+            rows(&db, SourceFilter::Reported).await.is_empty(),
+            "no reported row is left"
+        );
+        let rows = rows(&db, SourceFilter::All).await;
+        let mut row = serde_json::to_value(&rows[0]).expect("the row serializes");
+        // Measured at query time, so not the same from one ledger to the next.
+        row.as_object_mut().expect("an object").remove("elapsed_ms");
+        row
+    }
+
+    /// The row the proxy's `events` leave over a report for [`TAKEN`],
+    /// after checking that it is the proxy's own, whole: equal to what the
+    /// same events leave on a ledger that never held a report, and carrying
+    /// none of the report's caller, route, streaming flag or time.
+    async fn row_wholly_the_proxys(events: &[crate::ProxyEvent]) -> Value {
+        let events = events.to_vec();
+        let over = row_after(&events, true).await;
+        assert_eq!(
+            over,
+            row_after(&events, false).await,
+            "nothing of the report is left under the row"
+        );
+        assert_eq!(over["source"], "observed");
+        assert_ne!(over["received_at_ms"], millis(RECEIVED));
+        assert_ne!(over["caller"], "my-app");
+        assert_ne!(over["route_kind"], "reported");
+        over
+    }
+
+    fn receipt_fields(row: &Value) -> (Value, Value, Value) {
+        (
+            row["caller"].clone(),
+            row["route_kind"].clone(),
+            row["streaming"].clone(),
+        )
+    }
+
+    /// While the request still runs, its row is already the proxy's own.
+    #[tokio::test]
+    async fn a_reported_row_gives_way_as_soon_as_the_proxy_receives_the_id() {
+        let events = [crate::ProxyEvent::RequestReceived(received(
+            TAKEN, "laptop", "prov-a",
+        ))];
+        let over = row_wholly_the_proxys(&events).await;
+        assert_eq!(
+            receipt_fields(&over),
+            (json!("laptop"), json!("messages"), json!(false))
+        );
+        assert_eq!(over["state"], "in_flight");
+        assert_eq!(
+            (over["tokens"].clone(), over["cost"].clone()),
+            (Value::Null, Value::Null),
+            "the reported usage is gone before the request completes"
+        );
+    }
+
+    /// Receipt, then completion: the usage on the row is the proxy's.
+    #[tokio::test]
+    async fn the_proxys_own_request_takes_its_row_back_from_a_report_all_of_it() {
+        let events = [
+            crate::ProxyEvent::RequestReceived(received(TAKEN, "laptop", "prov-a")),
+            crate::ProxyEvent::ResponseCompleted(completed(TAKEN, "prov-a")),
+        ];
+        let over = row_wholly_the_proxys(&events).await;
+        assert_eq!(
+            receipt_fields(&over),
+            (json!("laptop"), json!("messages"), json!(false))
+        );
+        assert_eq!(
+            (
+                over["state"].clone(),
+                over["tokens"]["input"].clone(),
+                over["cost"]["total"].clone(),
+                over["latency_ms"].clone(),
+            ),
+            (json!("completed"), json!(100), json!("0.5"), json!(4_000))
+        );
+    }
+
+    /// A failure, or a completion, that the proxy writes with no receipt
+    /// before it: the report's caller, route, streaming flag and time of
+    /// receipt go with it, and only the proxy's own usage is left, if it
+    /// wrote any.
+    #[tokio::test]
+    async fn a_terminal_event_written_before_any_receipt_takes_its_row_back_too() {
+        for (event, state, has_usage) in [
+            (
+                crate::ProxyEvent::ResponseFailed(failed(TAKEN)),
+                "failed",
+                false,
+            ),
+            (
+                crate::ProxyEvent::ResponseCompleted(completed(TAKEN, "prov-a")),
+                "completed",
+                true,
+            ),
+        ] {
+            let over = row_wholly_the_proxys(&[event]).await;
+            assert_eq!(
+                (receipt_fields(&over), over["received_at_ms"].clone(),),
+                ((Value::Null, Value::Null, Value::Null), Value::Null),
+                "{state}: the proxy wrote no receipt, so nothing of the report's stays"
+            );
+            assert_eq!(over["state"], state);
+            assert_eq!(
+                !over["tokens"].is_null(),
+                has_usage,
+                "{state}: the proxy's own usage, if it wrote one"
+            );
+        }
     }
 
     /// Each provider group's name, requests, input tokens and total cost.
@@ -1316,6 +1398,32 @@ mod tests {
         assert!(
             edge.caller.is_none() && edge.model_upstream.is_none() && edge.streaming.is_none(),
             "a value left out, or null, is stored empty"
+        );
+    }
+
+    /// A cost part is taken up to a trillion and not one whole digit more,
+    /// and a summary over a row at the bound adds up without trouble.
+    #[tokio::test]
+    async fn a_cost_part_is_taken_up_to_a_trillion_and_no_digit_further() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("usage.db");
+        let at_bound = "999999999999.99999999";
+        let (first, over) = (
+            {
+                let mut at = record("at-bound");
+                at["cost"] = json!({ "input": at_bound, "total": at_bound });
+                at
+            },
+            costing(&[("input", "1000000000000")], "1000000000000"),
+        );
+        assert_eq!(statuses(&posted(&db, &[first]).await), ["stored"]);
+        assert_eq!(
+            refusal(&json!({ "records": [over] })),
+            format!("records[0].cost.input: {DECIMAL_RULE}")
+        );
+        assert_eq!(
+            group_totals(&db, SourceFilter::Reported).await,
+            [("anthropic".to_owned(), 1, 1200, at_bound.to_owned())]
         );
     }
 
@@ -1534,6 +1642,26 @@ mod tests {
             (
                 costing(&[("input", "0.0000003"), ("output", "0.0000003")], "0"),
                 format!("records[1].cost.total: {NOT_A_SUM}"),
+            ),
+            // Long enough to overflow a 2 MiB stack one frame per byte.
+            (
+                within("cost", "input", json!("0".repeat(200_000))),
+                format!("records[1].cost.input: {DECIMAL_RULE}"),
+            ),
+            (
+                within("cost", "input", json!("0".repeat(42))),
+                format!("records[1].cost.input: {DECIMAL_RULE}"),
+            ),
+            (
+                costing(&[("input", "1000000000000")], "1000000000000"),
+                format!("records[1].cost.input: {DECIMAL_RULE}"),
+            ),
+            (
+                costing(
+                    &[("input", "999999999999"), ("output", "999999999999")],
+                    "1999999999998",
+                ),
+                format!("records[1].cost.total: {DECIMAL_RULE}"),
             ),
         ];
         for (bad, expected) in cases {

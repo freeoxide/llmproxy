@@ -18,7 +18,9 @@ mod tests {
         AdminAuthConfig, AppConfig, AuthMode, AuthStyle, ProviderAdapterConfig, ProviderConfig,
         ProviderRegistry, ProviderRoutesConfig, ServerConfig, StorageConfig,
     };
-    use llm_proxy_server::{AppState, BuildInfo, ClientAuth, admin_router, build_router};
+    use llm_proxy_server::{
+        AppState, BuildInfo, ClientAuth, admin_router_with_ingest, build_router,
+    };
     use llm_proxy_storage::{EventBus, ProxyEvent, RecordingBus, SqliteEventBus};
     use llm_proxy_transport::ProxyClient;
     use tower::ServiceExt;
@@ -688,7 +690,8 @@ mod tests {
             .with_client_auth(Arc::new(auth))
             .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
         let main_app = build_router(state.clone());
-        let dedicated = admin_router(&state).expect("admin router for the dedicated mount");
+        let dedicated =
+            admin_router_with_ingest(&state).expect("admin router for the dedicated mount");
 
         let body = marked_body(BODY_MARKER);
         let digest = hex_sha256(body.as_bytes());
@@ -775,7 +778,10 @@ mod tests {
         let state = base_state("http://127.0.0.1:9", Some(db), Some(admin_config()), true)
             .with_client_auth(Arc::new(auth));
         let mounts = [
-            ("dedicated", admin_router(&state).expect("admin router")),
+            (
+                "dedicated",
+                admin_router_with_ingest(&state).expect("admin router"),
+            ),
             ("main-opt-in", build_router(state)),
         ];
 
@@ -917,7 +923,7 @@ mod tests {
         assert_free_of_secrets("response under the loopback exemption", &response);
 
         close_ledger(Arc::clone(&bus)).await;
-        let admin = admin_router(&state).expect("admin router");
+        let admin = admin_router_with_ingest(&state).expect("admin router");
         let (status, keys, _) =
             send(admin.clone(), get_usage("/usage/keys", Some(ADMIN_TOKEN))).await;
         assert_eq!(status, StatusCode::OK);

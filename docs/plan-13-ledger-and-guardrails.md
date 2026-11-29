@@ -102,7 +102,7 @@ credential the cooldown store is resting, why, and when it recovers.
   attached. It answers `{"now_ms", "resting": [{"provider", "credential_id",
   "until_ms", "remaining_ms", "reason"}]}` in unix milliseconds, like the
   ledger routes. A provider's own cooldown carries `credential_id: null`.
-  Both surfaces serve it: the read-only `/usage` API and the `admin-ui`
+  Both surfaces serve it: the `/usage` API and the `admin-ui`
   surface's router.
 - `AppState` holds the cooldown store and passes it to every engine it
   builds. A single node's cooldowns now survive a hot reload; before this
@@ -177,8 +177,12 @@ a vendor into the ledger, beside the proxy's own rows and marked reported.
 
 ### Scope
 
-- `POST /usage/requests` sits on both `/usage` surfaces (the api crate's
-  router and the `admin-ui` surface's) behind the admin token. It takes one
+- `POST /usage/requests` sits on the dedicated admin listener behind the
+  admin token, in every build: the api crate's router there without
+  `admin-ui`, the admin surface's with it. The main listener serves the
+  `/usage` queries only, under `admin_on_main_listener`; so that posture
+  with no `admin_bind`, which has no dedicated socket, has no ingest. The
+  route takes one
   JSON object, `{"records": [...]}`, of 1 to 500 records in a body of at
   most 1 MiB, and answers 200 with `{"results": [...]}`: one entry per
   record, in order. A new id answers `{"request_id", "status": "stored"}`.
@@ -194,8 +198,12 @@ a vendor into the ledger, beside the proxy's own rows and marked reported.
   `cache_creation_tokens` and `cache_creation_1h_tokens` optional; each an
   integer up to 2147483647) and an optional `cost`, whose parts are decimal
   strings and whose `total` is required and must equal their sum at six
-  decimal places. A key that the post, a record, `tokens` or `cost` does not
-  take refuses the post, and so does a value of the wrong type. A name is
+  decimal places. A cost part is at most 41 bytes and below a trillion:
+  `Decimal`'s parser recurses once per byte, so an unbounded cost would
+  take the stack down with it, and a trillion keeps a summary's sum of rows
+  far from what a `Decimal` overflows at. A key that the post, a record,
+  `tokens` or `cost` does not take refuses the post, and so does a value of
+  the wrong type. A name is
   taken as sent within its bound. What keeps content out is that every other
   field is a number, a time or a bounded label, and that anything else is
   refused.
@@ -207,12 +215,24 @@ a vendor into the ledger, beside the proxy's own rows and marked reported.
   CONFLICT(request_id) DO NOTHING` per record, so two posts of one new id
   store it once and the later answers `duplicate`. A row that already holds
   an id is never overwritten, and a reported row is never changed.
-- The proxy's own row wins on its own request id, whole. Before the proxy
-  writes a receipt, a completion or a failure for an id, a reported row
-  holding it is removed and the event is written as before. A reported
-  caller label or time of receipt never ends up on a row the default views
-  and the budget windows count. `upsert_response_completed` also stamps
-  `source = 'observed'`, for a row a build before the column wrote.
+- The proxy owns its request ids, and its own row wins on one, whole. Before
+  the proxy writes a receipt, a completion or a failure for an id, a
+  reported row holding it is removed, the event is written as before, and
+  once the write has committed the writer logs one warning that names the
+  id and says a report was displaced, and nothing else from the row. A
+  reported caller label or time of receipt never ends up on a row the
+  default views and the budget windows count. `upsert_response_completed`
+  also stamps `source = 'observed'`, for a row a build before the column
+  wrote.
+- The mirror case, at the ingest: a record whose id belongs to a row the
+  proxy wrote answers `conflict`, the per-row status the batch already has,
+  with that row as `existing`; it is not a replay, nothing is written to
+  the row, and the other records of the batch are stored. The insert keeps
+  `ON CONFLICT DO NOTHING`, so a report never displaces an observed row.
+- Under `[storage] max_rows`, reported rows are pruned first, the oldest of
+  them, and the proxy's own only once they are gone. The cap still holds at
+  `max_rows`, and a volume of reported usage cannot evict the rows a budget
+  window is rebuilt from. Age pruning takes rows of either source.
 - The `requests` table gains `source` (`reported` or `observed`; NULL on a
   row from before the column, or one the proxy has only received or failed,
   which reads as observed). A reported row has `route_kind` `reported`, no
@@ -224,8 +244,15 @@ a vendor into the ledger, beside the proxy's own rows and marked reported.
   for `?source=reported` or `?source=all`, and every `/usage/requests` row
   carries `source`. `/usage/keys` takes no parameter and lists the proxy's
   callers: a reported caller is a label an app chose, not a key. The
-  `admin-ui` surface's `/usage/requests` takes the same `source`; its
-  summary and the MCP tool `usage_summary` stay observed-only.
+  `admin-ui` surface's `/usage/requests` and `/usage/summary` take the same
+  `source`. The MCP tool `usage_summary` has no argument for it and stays
+  observed-only.
+- The two routers are two constructors at each level, each reachable once:
+  `UsageApi::read_only_router` and `UsageApi::router_with_ingest` in the api
+  crate, and `read_only_admin_router` and `admin_router_with_ingest` in the
+  server crate, which replace `UsageApi::router` and `admin_router`. The
+  main listener takes the read-only pair, the dedicated admin listener the
+  other. One ingest handler serves both surfaces' routes.
 - A ledger is opened read-write by more than the event bus now. Switching a
   file into WAL mode starts with a RESERVED lock, which SQLite takes
   without the busy timeout, so `open_connection` reads the mode first and
@@ -247,37 +274,59 @@ a vendor into the ledger, beside the proxy's own rows and marked reported.
   `an_id_the_proxy_wrote_answers_conflict_and_leaves_its_row_alone`).
 - Eight posts of the same two new ids at once store each once
   (`posts_of_one_new_id_at_the_same_time_store_it_once`), and a writer
-  opening a new ledger while another holds it waits instead of failing
+  opening a new ledger while another holds a write transaction on it waits
+  instead of failing
   (`a_writer_waits_for_the_reserved_lock_a_new_ledger_is_held_with`).
-- The proxy's own request takes a reported row back whole: on receipt
-  already, and nothing of the report is left under the completed row or a
-  failure written before any receipt
-  (`a_reported_row_gives_way_as_soon_as_the_proxy_receives_the_id`,
-  `the_proxys_own_request_takes_its_row_back_from_a_report_all_of_it`,
-  `a_terminal_event_written_before_any_receipt_takes_its_row_back_too`).
-  A ledger
-  from before `source` is upgraded by the first post, and its old rows read
-  as observed
+- The proxy's own request takes a reported row back whole, on every one of
+  the three paths: each test writes the same proxy events over a report and
+  onto a ledger that never held one, and the two rows served are equal
+  column for column, so no caller, route, streaming flag, time or usage of
+  the report is left (`a_reported_row_gives_way_as_soon_as_the_proxy_receives_the_id`
+  for the receipt, `the_proxys_own_request_takes_its_row_back_from_a_report_all_of_it`
+  for the completion, `a_terminal_event_written_before_any_receipt_takes_its_row_back_too`
+  for a failure and for a completion written with no receipt). The
+  displacement is logged once, by the id, with nothing else from the report
+  (`a_displaced_report_is_logged_once_by_its_id_and_nothing_else`), and
+  the writer is told which id gave way only when a report did
+  (`claiming_an_id_names_it_only_when_a_report_gave_way`).
+- A post for an id the proxy wrote answers `conflict` with the observed
+  row, the observed rows are served afterwards exactly as before, and the
+  new record beside it in the batch is stored
+  (`an_id_the_proxy_wrote_answers_conflict_and_leaves_its_row_alone`).
+  A ledger from before `source` is upgraded by the first post, and its old
+  rows read as observed
   (`the_first_reported_post_upgrades_a_ledger_from_before_the_source_column`).
 - Reported rows are left out of the default listing, the default summary,
   `/usage/keys` and the budget-window rebuild, and listed by
   `source=reported` and `source=all`
   (`reported_rows_stay_out_of_the_default_views_and_the_budget_rebuild`,
   `a_reported_call_is_stored_and_the_default_views_answer_as_they_did`,
-  `the_summary_takes_a_source_and_a_replay_answers_duplicate`).
+  `the_summary_takes_a_source_and_a_replay_answers_duplicate`, which posts
+  rows inside the default window before it reads the default summary).
 - Every refusal names the record and its field and repeats nothing from the
   body: an unknown key at each of the four levels, a missing field, a count
   that is not a whole number or is too large, a cost that is not a decimal
-  string or does not add up, a timestamp before 1970, ahead of the clock or
-  before its receipt, and the body itself
+  string or does not add up, a cost 200,000 zeros long, a cost part of a
+  trillion or more, a timestamp before 1970, ahead of the clock or before
+  its receipt, and the body itself
   (`a_bad_record_is_refused_by_its_position_and_field_and_takes_the_post_with_it`,
   `counts_and_costs_are_refused_by_their_field`,
-  `the_body_itself_is_refused_by_a_fixed_message`). The bounds are inclusive
-  and a field left out is stored empty
+  `the_body_itself_is_refused_by_a_fixed_message`). A cost part just under
+  a trillion is stored and sums
+  (`a_cost_part_is_taken_up_to_a_trillion_and_no_digit_further`). The other
+  bounds are inclusive and a field left out is stored empty
   (`the_bounds_are_inclusive_and_what_an_app_leaves_out_is_stored_empty`).
+- Under the row cap, twenty reported rows newer than five of the proxy's go
+  and the five stay, with every token a window is rebuilt from
+  (`the_row_cap_takes_reported_rows_before_the_proxys_own`). The cap still
+  holds when the reported rows alone exceed it, and the proxy's oldest go
+  only once the reported rows are gone
+  (`the_row_cap_still_holds_when_reported_rows_alone_exceed_it`,
+  `the_row_cap_falls_back_to_the_proxys_oldest_only_after_the_reported_rows`).
 - Over HTTP: 401 without and with a wrong token; 415, 413 and 400 before
-  anything is parsed or written; one bad record stores nothing from its
-  post; two posts of one id answer one `stored` and one `duplicate`
+  anything is parsed or written; one bad record, a 200,000-zero cost among
+  them, stores nothing from its post; two posts of one id answer one
+  `stored` and one `duplicate`
   (`a_post_that_is_not_json_or_too_big_is_refused_before_it_is_read`,
   `one_bad_record_refuses_the_whole_post_and_nothing_is_stored`,
   `two_posts_of_one_new_id_at_the_same_time_store_it_once`,
@@ -286,11 +335,24 @@ a vendor into the ledger, beside the proxy's own rows and marked reported.
   belongs is refused, and the content is in neither the ledger file nor the
   tracing output
   (`a_post_leaves_nothing_a_record_may_not_hold_in_the_ledger_the_answer_or_the_log`).
-- The `admin-ui` surface answers the same JSON
+- The `admin-ui` surface answers the same JSON, its summary takes `source`
+  as the `/usage` API's does, and its MCP tool lists the proxy's rows only
   (`usage_ingest_stores_a_reported_call_and_lists_it_only_when_asked`,
-  `usage_ingest_refuses_what_the_usage_api_refuses`), and a post on the
-  main-listener mount reaches the ledger the dedicated mount reads
-  (`a_reported_call_posted_on_one_mount_reaches_the_ledger_both_read`).
+  `usage_ingest_refuses_what_the_usage_api_refuses`,
+  `usage_summary_takes_a_source_and_by_default_leaves_reported_rows_out`).
+  A post on the admin listener reaches the ledger both mounts read; the
+  main-listener mount answers the post with 405 and writes nothing
+  (`a_reported_call_posted_on_the_admin_listener_reaches_the_ledger_both_mounts_read`,
+  `the_main_listener_serves_the_usage_queries_and_refuses_the_post`,
+  `the_read_only_router_serves_the_queries_and_refuses_the_post`), the admin
+  listener stores a post once, refuses one without the token, and rejects an
+  invalid or an oversized one
+  (`the_dedicated_admin_listener_takes_the_post`); with the flag off,
+  `/usage` is not served on the main listener, the post included
+  (`main_listener_has_no_usage_surface_by_default`); and in the `admin-ui`
+  build the daemon's own admin-listener router does the same
+  (`commands::serve::tests::admin_listener::the_admin_listener_takes_the_post_and_the_main_listener_does_not`
+  in `apps/llm-proxy`).
 
 ### Not verified
 
@@ -302,19 +364,30 @@ a vendor into the ledger, beside the proxy's own rows and marked reported.
 - The bundle asked that `insert_request_received` be left as it is, with
   the completion upsert turning a reported row observed. That left the
   report's caller label, time of receipt, route and streaming flag on a row
-  the default views then counted, which the three takeover tests showed.
-  The proxy's ids are `req-{unix seconds}-{counter}`, so an app can report
-  one the proxy will use later. Those tests go through the event bus; none
+  the default views then counted. The proxy's ids are
+  `req-{unix seconds}-{counter}`, so an app can report one the proxy will
+  use later; a report is removed, not merged, when the proxy's own request
+  takes its id. The run owner ratified that on review. The takeover tests
+  go through the event bus and the log test through the real writer; none
   drives it through a running server.
-- The exclusive-lock case beside the RESERVED one
-  (`a_writer_waits_for_the_exclusive_lock_a_new_ledger_is_held_with`)
-  passes on the code before this section too: SQLite invokes the busy
-  timeout for a shared lock, and rusqlite sets one of five seconds on every
-  open. It is there to tell the two locks apart. Setting the timeout before
-  the mode is read changes nothing today, for the same reason.
+- The ingest takes the one `[auth.admin]` token. On the `admin-ui` surface
+  and over MCP, the same token lists, creates and revokes client keys, so
+  every app that reports usage holds that credential. A token scoped to
+  reporting would close that; none is built.
+- The cost bound of a trillion is a judgement: no call costs it, and
+  nothing in the ledger or the vendors' price tables asks for more.
+- The busy timeout is set before the journal mode is read. That changes
+  nothing today, because SQLite invokes the busy timeout for a shared lock
+  and rusqlite sets one of five seconds on every open. The lock that needed
+  the retry is the RESERVED one, which the remaining test pins.
 - The api crate gained no dependency: the record is read in the storage
   crate, which had `serde_json` as a dev-dependency and now takes it
   through its `sqlite` feature. The `admin` crate gained `tempfile` as a
   dev-dependency for its test. `Cargo.lock` changed by that one line.
-- The full workspace test suite was not run as part of this section; the
-  crates it changed were run on their own.
+- `UsageApi::router` and `admin_router` no longer exist: an embedder names
+  the router it mounts, read-only or with the ingest.
+- Run for this section: `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
+  `cargo shear`, and the tests of the storage, api, admin, server, app, sdk
+  and bridge crates. The full workspace suite was not run as part of this
+  section; the run's own checks run it.

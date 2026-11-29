@@ -144,15 +144,6 @@ impl SourceFilter {
         }
     }
 
-    /// The query-parameter spelling of this filter.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Observed => "observed",
-            Self::Reported => "reported",
-            Self::All => "all",
-        }
-    }
-
     /// The SQL that keeps the rows this filter covers, or `None` for every
     /// row. Constant text, so it binds no parameter.
     pub(crate) fn predicate(self) -> Option<&'static str> {

@@ -227,11 +227,13 @@ async fn get_config(State(state): State<AdminState>) -> Response {
 }
 
 /// The usage summary over a humantime window, grouped by provider, model
-/// or caller — the shape the REST route and the MCP tool share.
+/// or caller, over the rows `source` covers: the shape the REST route and
+/// the MCP tool share.
 pub(crate) async fn usage_summary_json(
     surface: &AdminSurface,
     window: &str,
     group_by: &str,
+    source: SourceFilter,
 ) -> Result<Value, AdminActionError> {
     use llm_proxy_storage::{GroupBy, now_unix_millis};
     let reader = surface.usage_ref().ok_or_else(|| {
@@ -255,7 +257,7 @@ pub(crate) async fn usage_summary_json(
     let until_ms = now_unix_millis();
     let since_ms = until_ms.saturating_sub(i64::try_from(parsed.as_millis()).unwrap_or(i64::MAX));
     let groups = reader
-        .summary(since_ms, group, SourceFilter::Observed)
+        .summary(since_ms, group, source)
         .await
         .map_err(|error| {
             AdminActionError::internal(format!("the usage ledger query failed: {error}"))
@@ -273,16 +275,35 @@ pub(crate) async fn usage_summary_json(
 struct SummaryParams {
     window: Option<String>,
     group_by: Option<String>,
+    source: Option<String>,
+}
+
+/// The `source` query parameter of the usage views: the proxy's rows only
+/// unless it names another source.
+fn source_param(raw: Option<&str>) -> Result<SourceFilter, AdminActionError> {
+    match raw {
+        None => Ok(SourceFilter::Observed),
+        Some(raw) => SourceFilter::parse(raw).ok_or_else(|| {
+            AdminActionError::invalid(format!(
+                "source must be one of observed, reported, all; got {raw:?}"
+            ))
+        }),
+    }
 }
 
 async fn usage_summary(
     State(state): State<AdminState>,
     Query(params): Query<SummaryParams>,
 ) -> Response {
+    let source = match source_param(params.source.as_deref()) {
+        Ok(source) => source,
+        Err(error) => return action_error(error),
+    };
     match usage_summary_json(
         &state.surface,
         params.window.as_deref().unwrap_or("24h"),
         params.group_by.as_deref().unwrap_or("provider"),
+        source,
     )
     .await
     {
@@ -311,16 +332,9 @@ async fn usage_requests(
     }
     // Observed rows only unless asked otherwise: a reported caller is a
     // label an app chose, not a key.
-    let source = match params.get("source") {
-        None => SourceFilter::Observed,
-        Some(raw) => match SourceFilter::parse(raw) {
-            Some(source) => source,
-            None => {
-                return action_error(AdminActionError::invalid(format!(
-                    "source must be one of observed, reported, all; got {raw:?}"
-                )));
-            }
-        },
+    let source = match source_param(params.get("source").map(String::as_str)) {
+        Ok(source) => source,
+        Err(error) => return action_error(error),
     };
     let page = reader
         .requests(RequestFilter {

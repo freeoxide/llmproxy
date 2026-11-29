@@ -53,7 +53,7 @@ mod tests {
     }
 
     fn usage_app(path: &Path) -> Router {
-        llm_proxy_api::UsageApi::new(path.to_owned(), ADMIN_TOKEN).router()
+        llm_proxy_api::UsageApi::new(path.to_owned(), ADMIN_TOKEN).router_with_ingest()
     }
 
     fn get(uri: &str, token: Option<&str>) -> Request<Body> {
@@ -226,6 +226,83 @@ mod tests {
             assert!(
                 !captured.contains(secret),
                 "credential {secret} leaked into tracing output: {captured}"
+            );
+        }
+    }
+
+    /// When the proxy's own request takes an id a report held, the ledger
+    /// writer says so once, naming the id and nothing else from the report.
+    #[tokio::test]
+    async fn a_displaced_report_is_logged_once_by_its_id_and_nothing_else() {
+        const ID: &str = "displaced-7f3a9c";
+        const PROVIDER: &str = "displaced-provider-5c1d";
+        const MODEL: &str = "displaced-model-9e2b";
+        const CALLER: &str = "displaced-caller-c4a8";
+        const TOTAL: &str = "0.123451";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("usage.db");
+        let capture = TraceCapture::install();
+        let body = serde_json::json!({ "records": [{
+            "request_id": ID,
+            "provider": PROVIDER,
+            "model": MODEL,
+            "caller": CALLER,
+            "received_at": "2026-11-01T10:00:00Z",
+            "completed_at": "2026-11-01T10:00:01Z",
+            "tokens": { "input_tokens": 10, "output_tokens": 2 },
+            "cost": { "input": TOTAL, "total": TOTAL },
+        }] })
+        .to_string();
+        let (status, stored) = send(usage_app(&path), post(Some(ADMIN_TOKEN), &body)).await;
+        assert_eq!(status, StatusCode::OK, "{stored}");
+        assert!(stored.contains(r#""status":"stored""#), "{stored}");
+
+        // The proxy's own request, under the id the report holds.
+        let bus = SqliteEventBus::open(
+            &path,
+            llm_proxy_storage::RetentionPolicy {
+                max_age: None,
+                max_rows: None,
+                prune_every: Duration::from_secs(3600),
+            },
+        )
+        .expect("ledger opens");
+        bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
+            request_id: ID.to_owned(),
+            timestamp: time::OffsetDateTime::now_utc(),
+            caller: "laptop".to_owned(),
+            provider: "prov-a".to_owned(),
+            route_kind: "messages".to_owned(),
+            client_protocol: "anthropic".to_owned(),
+            model: llm_proxy_protocol::core::ModelRef {
+                requested: "claude-3".to_owned(),
+                upstream: None,
+            },
+            streaming: false,
+            body_hash: "sha256-digest-only".to_owned(),
+            session_id: None,
+        }));
+        let closer = Arc::new(bus);
+        tokio::task::spawn_blocking(move || closer.close())
+            .await
+            .expect("close joins");
+
+        let captured = capture.text();
+        let lines: Vec<&str> = captured.lines().filter(|line| line.contains(ID)).collect();
+        assert!(
+            !lines.is_empty(),
+            "control: the displacement is logged, got: {captured}"
+        );
+        assert_eq!(lines.len(), 1, "once for the id: {lines:?}");
+        assert!(
+            lines[0].contains("a reported usage row gave way to the proxy's own request"),
+            "{}",
+            lines[0]
+        );
+        for text in [PROVIDER, MODEL, CALLER, TOTAL] {
+            assert!(
+                !captured.contains(text),
+                "the report's {text} reached the log"
             );
         }
     }

@@ -304,6 +304,86 @@ async fn usage_ingest_stores_a_reported_call_and_lists_it_only_when_asked() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// A reported call from ten minutes ago, inside a default summary window.
+fn recent_reported() -> String {
+    let rfc3339 = time::format_description::well_known::Rfc3339;
+    let received = OffsetDateTime::now_utc() - Duration::from_secs(600);
+    format!(
+        r#"{{"records":[{{"request_id":"rep-1","provider":"anthropic","model":"claude-3","received_at":"{}","completed_at":"{}","tokens":{{"input_tokens":10,"output_tokens":2}}}}]}}"#,
+        received.format(&rfc3339).expect("RFC 3339"),
+        (received + Duration::from_secs(1))
+            .format(&rfc3339)
+            .expect("RFC 3339")
+    )
+}
+
+async fn provider_keys(app: Router, uri: &str) -> Vec<String> {
+    let (status, body) = body_of(app, get(uri)).await;
+    assert_eq!(status, StatusCode::OK, "GET {uri}: {body}");
+    body["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .map(|group| group["key"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// `/usage/summary` on this surface takes `source` as the `/usage` API's
+/// does, and without it leaves out what an app reported. The MCP tool
+/// `usage_summary` has no argument for it and never lists a reported row.
+#[tokio::test]
+async fn usage_summary_takes_a_source_and_by_default_leaves_reported_rows_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = surface_over(&dir);
+    let (_, stored) = body_of(
+        app.clone(),
+        post("/usage/requests", Some(recent_reported())),
+    )
+    .await;
+    assert_eq!(stored["results"][0]["status"], "stored", "{stored}");
+
+    let default = provider_keys(app.clone(), "/usage/summary?group_by=provider").await;
+    assert!(
+        default.is_empty(),
+        "nothing of the proxy's own was written here: {default:?}"
+    );
+    for uri in [
+        "/usage/summary?group_by=provider&source=reported",
+        "/usage/summary?group_by=provider&source=all",
+    ] {
+        assert_eq!(
+            provider_keys(app.clone(), uri).await,
+            ["anthropic"],
+            "{uri}"
+        );
+    }
+    let (status, body) = body_of(app, get("/usage/summary?source=both")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("source")
+    );
+
+    let called = surface_over(&dir)
+        .oneshot(mcp_post(
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"usage_summary","arguments":{"window":"24h","group_by":"provider","source":"reported"}}}"#.to_owned(),
+            Some("tools/call"),
+            Some("usage_summary"),
+        ))
+        .await
+        .expect("response");
+    let body = json_body(called).await;
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !text.contains("anthropic"),
+        "the tool lists the proxy's rows only: {text}"
+    );
+}
+
 /// A post that is not JSON, too large or carrying a bad record is refused
 /// with the admin error shape, and the refusal names the record and its
 /// field and nothing the app sent.
