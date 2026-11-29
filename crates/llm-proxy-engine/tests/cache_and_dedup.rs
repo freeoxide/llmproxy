@@ -112,6 +112,7 @@ fn test_config() -> AppConfig {
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
             ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
             cache: Default::default(),

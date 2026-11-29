@@ -278,6 +278,12 @@ pub struct ServerConfig {
     /// listener ONLY — no dedicated socket is attempted.
     #[serde(default)]
     pub admin_on_main_listener: bool,
+    /// TLS on every socket the standalone daemon binds (the main listener,
+    /// the dedicated admin listener and the MCP gateway). `None` (the
+    /// default) is plain TCP. Needs the daemon's `tls` feature: with the
+    /// feature off the section is refused at startup.
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
     /// Per-endpoint-family overrides (audit conflict 16): a chat family and
     /// an audio/file family do not share one body limit or one timeout. Keys
     /// are family names (`"messages"`, `"chat_completions"`, `"models"`,
@@ -318,6 +324,19 @@ pub struct ServerConfig {
     /// `docs/data-class-policy.md`.
     #[serde(default)]
     pub semantic_cache: SemanticCacheConfig,
+}
+
+/// Listener TLS (`[server.tls]`): one certificate and key for every socket
+/// the standalone daemon binds. Both files are PEM; the certificate chain
+/// lists its leaf first. The paths are used as given, like
+/// [`StorageConfig::path`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// PEM file holding the certificate chain, leaf first.
+    pub cert: PathBuf,
+    /// PEM file holding the leaf certificate's private key.
+    pub key: PathBuf,
 }
 
 /// Semantic cache settings (`[server.semantic_cache]`, plan 09 step 5):

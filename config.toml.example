@@ -37,6 +37,15 @@ server_name = "llm-proxy"
 # only (no dedicated socket) — the option for setups where a second port
 # is not available.
 # admin_on_main_listener = false
+# TLS on every socket the daemon binds: the main listener, the dedicated
+# admin listener and the MCP gateway. Both files are PEM, the certificate
+# chain leaf first; the paths are as given. Needs the tls feature
+# (cargo build --features tls); a build without it refuses to start when
+# the section is set. Off by default: plain TCP. The certificate is read
+# once at startup, so a change here needs a restart.
+# [server.tls]
+# cert = "certs/localhost.crt"
+# key = "certs/localhost.key"
 
 # Context-window preflight. "warn" (default) logs when the request may
 # not fit; "enforce" also rejects (400), but only when the estimated

@@ -149,6 +149,7 @@ fn app_config(bare: BareV1Config) -> AppConfig {
             upstream_timeouts: Default::default(),
             bare_v1: bare,
             ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
         },

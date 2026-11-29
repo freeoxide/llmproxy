@@ -68,6 +68,9 @@ crate's tests with `-- --ignored`.
 cargo build --release
 ~~~
 
+Listener TLS is not in that build: `cargo build --release --features tls`
+serves `[server.tls]` on every socket the daemon binds.
+
 ## Run
 
 ~~~

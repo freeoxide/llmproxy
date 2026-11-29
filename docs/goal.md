@@ -50,6 +50,8 @@ source-guard tests stay in place until pools are built.
 - Storage, limits and cache sit behind traits, so one instance and many use the
   same pipeline.
 - Replicas are enabled by optional Postgres and Redis crates.
+- Listener TLS is the daemon's `tls` feature, off by default: `[server.tls]`
+  serves every socket the daemon binds over TLS.
 - Multi-tenant hosting comes after replicas work.
 
 ### Features

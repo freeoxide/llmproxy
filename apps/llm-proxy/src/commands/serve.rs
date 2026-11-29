@@ -16,6 +16,15 @@ use crate::config_validation::validate_toml_extension;
 use crate::paths::{config_dir, resolve_config};
 use crate::pid::{is_process_running, read_pid, remove_pid, write_pid, write_pid_value};
 use crate::state::init_tracing;
+#[cfg(feature = "tls")]
+use crate::tls::TlsAcceptor;
+
+/// What each socket of the daemon binds as: with the `tls` feature, TLS
+/// when `[server.tls]` is set and plain TCP otherwise.
+#[cfg(not(feature = "tls"))]
+type DaemonListener = TcpListener;
+#[cfg(feature = "tls")]
+use crate::tls::DaemonListener;
 
 /// Hot reload (plan 07 step 11): the SIGHUP listener needs the state
 /// before the router takes it.
@@ -88,8 +97,26 @@ pub async fn cmd_serve(
 
     let state = load_serve_state(&path, port_override).await?;
 
-    let admin = bind_admin_listener(&state).await?;
-    let mcp = bind_mcp_gateway(&state).await?;
+    // A certificate that cannot be loaded fails here, before any socket is
+    // bound and before the PID file is claimed.
+    #[cfg(feature = "tls")]
+    let tls = match state.app_config().server.tls.as_ref() {
+        Some(tls) => Some(crate::tls::tls_acceptor(tls).context("loading [server.tls]")?),
+        None => None,
+    };
+
+    let admin = bind_admin_listener(
+        &state,
+        #[cfg(feature = "tls")]
+        tls.as_ref(),
+    )
+    .await?;
+    let mcp = bind_mcp_gateway(
+        &state,
+        #[cfg(feature = "tls")]
+        tls.as_ref(),
+    )
+    .await?;
 
     claim_pid_file()?;
 
@@ -109,51 +136,41 @@ pub async fn cmd_serve(
     // before the router takes it.
     start_hot_reload(&state, path.clone(), port_override);
 
+    let tls_enabled = state.app_config().server.tls.is_some();
     let app = build_router(state);
 
+    #[cfg(not(feature = "tls"))]
     let listener = bind_listener(bind_addr).await?.tap_io(|tcp_stream| {
         if let Err(error) = tcp_stream.set_nodelay(true) {
             tracing::trace!(%error, "failed to set TCP_NODELAY on accepted connection");
         }
     });
+    // The listener sets TCP_NODELAY itself; the tap is what lets the router
+    // read each connection's address as `ConnectInfo<SocketAddr>`.
+    #[cfg(feature = "tls")]
+    let listener = bind_listener(bind_addr, tls.as_ref()).await?.tap_io(|_| {});
     info!(
         addr = %listener.local_addr()?,
+        tls = tls_enabled,
         version = env!("CARGO_PKG_VERSION"),
         "llm-proxy listening"
     );
 
     let shutdown = spawn_shutdown_listener();
 
-    let serve = axum::serve(
+    let main = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(wait_for_shutdown(shutdown.clone()));
 
-    let admin_serve = async {
-        if let Some((listener, router)) = admin {
-            if let Err(error) = axum::serve(listener, router.into_make_service())
-                .with_graceful_shutdown(wait_for_shutdown(shutdown.clone()))
-                .await
-            {
-                tracing::error!(%error, "admin surface listener failed");
-            }
-        }
-    };
-    let mcp_serve = async {
-        if let Some((listener, router)) = mcp {
-            if let Err(error) = axum::serve(listener, router.into_make_service())
-                .with_graceful_shutdown(wait_for_shutdown(shutdown.clone()))
-                .await
-            {
-                tracing::error!(%error, "MCP gateway listener failed");
-            }
-        }
-    };
-
     let servers = async {
-        let (main, (), ()) = tokio::join!(serve.into_future(), admin_serve, mcp_serve);
-        main
+        let (result, (), ()) = tokio::join!(
+            main.into_future(),
+            serve_side(admin, shutdown.clone(), "admin surface listener failed"),
+            serve_side(mcp, shutdown.clone(), "MCP gateway listener failed"),
+        );
+        result
     };
     let Some(result) = drain_within_deadline(
         servers,
@@ -185,6 +202,23 @@ pub async fn cmd_serve(
         Err(e) => {
             tracing::error!(error = %e, "server error");
             Err(anyhow::anyhow!("server error: {}", e))
+        }
+    }
+}
+
+/// Serves a side listener of the daemon, when it was bound, until
+/// `shutdown`; a failure is logged under `what`.
+async fn serve_side(
+    side: Option<(DaemonListener, axum::Router)>,
+    shutdown: watch::Receiver<bool>,
+    what: &str,
+) {
+    if let Some((listener, router)) = side {
+        if let Err(error) = axum::serve(listener, router.into_make_service())
+            .with_graceful_shutdown(wait_for_shutdown(shutdown))
+            .await
+        {
+            tracing::error!(%error, "{what}");
         }
     }
 }
@@ -319,7 +353,8 @@ fn force_exit_after_deadline(deadline: Duration) -> ! {
 
 async fn bind_admin_listener(
     state: &llm_proxy_server::AppState,
-) -> Result<Option<(TcpListener, axum::Router)>> {
+    #[cfg(feature = "tls")] tls: Option<&TlsAcceptor>,
+) -> Result<Option<(DaemonListener, axum::Router)>> {
     let Some(posture) = state.app_config().admin_posture() else {
         return Ok(None);
     };
@@ -358,7 +393,12 @@ async fn bind_admin_listener(
     let Some(router) = admin_router(state) else {
         bail!("admin API enabled but no /usage router could be built");
     };
-    let listener = bind_listener(addr).await?;
+    let listener = bind_listener(
+        addr,
+        #[cfg(feature = "tls")]
+        tls,
+    )
+    .await?;
     info!(
         addr = %addr,
         posture = posture.name(),
@@ -372,7 +412,8 @@ async fn bind_admin_listener(
 #[cfg(feature = "mcp-gateway")]
 async fn bind_mcp_gateway(
     state: &llm_proxy_server::AppState,
-) -> Result<Option<(TcpListener, axum::Router)>> {
+    #[cfg(feature = "tls")] tls: Option<&TlsAcceptor>,
+) -> Result<Option<(DaemonListener, axum::Router)>> {
     use std::sync::Arc;
     let Some(config) = state.app_config().mcp.clone() else {
         return Ok(None);
@@ -392,7 +433,12 @@ async fn bind_mcp_gateway(
     );
     let addr = gateway.bind();
     let router = gateway.router();
-    let listener = bind_listener(addr).await?;
+    let listener = bind_listener(
+        addr,
+        #[cfg(feature = "tls")]
+        tls,
+    )
+    .await?;
     info!(
         addr = %addr,
         upstreams = config.upstreams.len(),
@@ -404,7 +450,8 @@ async fn bind_mcp_gateway(
 #[cfg(not(feature = "mcp-gateway"))]
 async fn bind_mcp_gateway(
     state: &llm_proxy_server::AppState,
-) -> Result<Option<(TcpListener, axum::Router)>> {
+    #[cfg(feature = "tls")] _tls: Option<&TlsAcceptor>,
+) -> Result<Option<(DaemonListener, axum::Router)>> {
     if state.app_config().mcp.is_some() {
         bail!(
             "[mcp] is configured but this build lacks the mcp-gateway feature; \
@@ -414,9 +461,15 @@ async fn bind_mcp_gateway(
     Ok(None)
 }
 
-async fn bind_listener(bind_addr: std::net::SocketAddr) -> Result<TcpListener> {
+/// Binds one socket of the daemon. Every socket it binds goes through here,
+/// so with the `tls` feature none of them answers plain TCP while
+/// `[server.tls]` is set.
+async fn bind_listener(
+    bind_addr: std::net::SocketAddr,
+    #[cfg(feature = "tls")] tls: Option<&TlsAcceptor>,
+) -> Result<DaemonListener> {
     #[cfg(unix)]
-    {
+    let tcp = {
         use socket2::{Domain, Protocol, Socket, TcpKeepalive};
         let domain = Domain::for_address(bind_addr);
         let socket = Socket::new(domain, socket2::Type::STREAM, Some(Protocol::TCP))
@@ -438,13 +491,19 @@ async fn bind_listener(bind_addr: std::net::SocketAddr) -> Result<TcpListener> {
             .set_nonblocking(true)
             .with_context(|| "setting nonblocking on listener")?;
         let std_listener = std::net::TcpListener::from(socket);
-        Ok(TcpListener::from_std(std_listener)?)
-    }
+        TcpListener::from_std(std_listener)?
+    };
     #[cfg(not(unix))]
+    let tcp = TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("binding to {bind_addr}"))?;
+    #[cfg(not(feature = "tls"))]
     {
-        TcpListener::bind(bind_addr)
-            .await
-            .with_context(|| format!("binding to {bind_addr}"))
+        Ok(tcp)
+    }
+    #[cfg(feature = "tls")]
+    {
+        Ok(DaemonListener::new(tcp, tls))
     }
 }
 

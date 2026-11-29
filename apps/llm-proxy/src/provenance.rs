@@ -210,6 +210,22 @@ fn server_rows(
             render_endpoint_families(server),
             source_of(table, &["server", "endpoint_families"]),
         ),
+        line(
+            "server.tls.cert",
+            server.tls.as_ref().map_or_else(
+                || "disabled".to_owned(),
+                |tls| tls.cert.display().to_string(),
+            ),
+            source_of(table, &["server", "tls", "cert"]),
+        ),
+        line(
+            "server.tls.key",
+            server.tls.as_ref().map_or_else(
+                || "disabled".to_owned(),
+                |tls| tls.key.display().to_string(),
+            ),
+            source_of(table, &["server", "tls", "key"]),
+        ),
     ]
 }
 
@@ -648,6 +664,10 @@ target = "local"
 max_body_bytes = 2048
 request_timeout = "60s"
 
+[server.tls]
+cert = "certs/localhost.crt"
+key = "certs/localhost.key"
+
 [storage]
 path = "usage.db"
 max_age = "30d"
@@ -678,6 +698,8 @@ prune_interval = "2h"
                 "server.endpoint_families",
                 "messages: max_body_bytes=2048, request_timeout=60s",
             ),
+            ("server.tls.cert", "certs/localhost.crt"),
+            ("server.tls.key", "certs/localhost.key"),
             ("storage.max_age", "2592000s"),
             ("storage.max_rows", "1000"),
             ("storage.prune_interval", "7200s"),
@@ -723,6 +745,8 @@ server_name = "t"
             "server.ollama.enabled",
             "server.ollama.target",
             "server.endpoint_families",
+            "server.tls.cert",
+            "server.tls.key",
             "auth.admin",
             "storage.max_age",
             "storage.max_rows",
@@ -739,6 +763,8 @@ server_name = "t"
         assert_eq!(find(&rows, "auth.admin").value, "absent");
         assert_eq!(find(&rows, "server.ollama.enabled").value, "false");
         assert_eq!(find(&rows, "server.ollama.target").value, "none");
+        assert_eq!(find(&rows, "server.tls.cert").value, "disabled");
+        assert_eq!(find(&rows, "server.tls.key").value, "disabled");
         assert_eq!(
             find(&rows, "server.metrics.otlp.endpoint").value,
             "disabled"

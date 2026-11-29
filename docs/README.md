@@ -60,6 +60,7 @@ Plan headers point to the [research audit](research/audit-2026-11-05/REPORT.md):
 
 ## Completed
 
+- [16. Listener TLS](completed/16-tls-listener.md)
 - [15. Bare model listing and Responses](completed/15-bare-model-listing.md)
 - [14. Native passthrough](completed/14-native-passthrough.md)
 - [13. Ollama server API](completed/13-ollama-server.md)

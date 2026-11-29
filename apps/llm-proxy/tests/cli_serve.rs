@@ -502,3 +502,397 @@ mode = "none"
         addr
     }
 }
+
+/// `[server.tls]` against the real binary: the socket the daemon binds
+/// answers TLS with the configured certificate and never plaintext.
+#[cfg(test)]
+#[cfg(all(unix, feature = "tls"))]
+mod tls_listener {
+    use std::cell::Cell;
+    use std::io;
+    use std::net::{SocketAddr, TcpListener};
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_rustls::TlsConnector;
+    use tokio_rustls::rustls::ClientConfig;
+    use tokio_rustls::rustls::RootCertStore;
+    use tokio_rustls::rustls::crypto::ring::default_provider;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+
+    const WAIT_LIMIT: Duration = Duration::from_secs(15);
+    /// How many ports the daemon may find taken by another test's daemon
+    /// before the test gives up.
+    const BIND_ATTEMPTS: usize = 5;
+    const ADMIN_TOKEN: &str = "tls-test-admin-token";
+
+    /// A running daemon with `[server.tls]`, its main address and the
+    /// certificate a client may trust for it.
+    struct TlsDaemon {
+        child: Child,
+        addr: SocketAddr,
+        cert: CertificateDer<'static>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Why a daemon is not serving.
+    enum NotServing {
+        /// Another test's daemon bound a port of this one first.
+        PortTaken,
+        /// What the daemon logged before it exited, or before the wait ran
+        /// out.
+        Failed(String),
+    }
+
+    impl TlsDaemon {
+        /// Waits until the daemon logs that it listens, and returns that
+        /// line.
+        fn listening_line(&mut self, log: &Path) -> Result<String, NotServing> {
+            let started = Instant::now();
+            loop {
+                let written = std::fs::read_to_string(log).unwrap_or_default();
+                let line = written
+                    .lines()
+                    .find(|line| line.contains("llm-proxy listening"));
+                if let Some(line) = line {
+                    return Ok(line.to_owned());
+                }
+                match self.child.try_wait() {
+                    Err(error) => {
+                        return Err(NotServing::Failed(format!(
+                            "the daemon's state cannot be read: {error}"
+                        )));
+                    }
+                    Ok(Some(_)) if written.contains("Address already in use") => {
+                        return Err(NotServing::PortTaken);
+                    }
+                    Ok(Some(status)) => {
+                        return Err(NotServing::Failed(format!(
+                            "server exited during startup ({status}): {written}"
+                        )));
+                    }
+                    Ok(None) => {}
+                }
+                if started.elapsed() >= WAIT_LIMIT {
+                    return Err(NotServing::Failed(format!(
+                        "server never logged that it listens: {written}"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for TlsDaemon {
+        fn drop(&mut self) {
+            // A daemon that already exited, on a port it could not bind,
+            // has nothing to stop.
+            if self.child.try_wait().expect("child state").is_some() {
+                return;
+            }
+            if let Err(error) = self.child.kill().and_then(|()| self.child.wait().map(drop)) {
+                eprintln!("failed to stop the TLS test server: {error}");
+            }
+        }
+    }
+
+    /// Starts the daemon with `[server.tls]` over a self-signed certificate
+    /// and `extra` after it in the config, on the port `port` names, and
+    /// returns once it logs that it listens. A port another test's daemon
+    /// bound first is retried on a new one.
+    fn start(port: impl Fn() -> SocketAddr, extra: &str) -> TlsDaemon {
+        for attempt in 0..BIND_ATTEMPTS {
+            let bind = port();
+            let dir = tempfile::tempdir().expect("tempdir");
+            let key = rcgen::KeyPair::generate().expect("key pair");
+            let cert =
+                rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+                    .expect("certificate parameters")
+                    .self_signed(&key)
+                    .expect("certificate");
+            let cert_path = dir.path().join("cert.pem");
+            let key_path = dir.path().join("key.pem");
+            std::fs::write(&cert_path, cert.pem()).expect("certificate file");
+            std::fs::write(&key_path, key.serialize_pem()).expect("key file");
+            let config = dir.path().join("config.toml");
+            std::fs::write(
+                &config,
+                format!(
+                    r#"[server]
+bind = "{bind}"
+request_timeout = "60s"
+shutdown_timeout = "1s"
+log_level = "warn"
+hot_reload = false
+server_name = "tls-test"
+
+[server.tls]
+cert = "{}"
+key = "{}"
+
+{extra}"#,
+                    cert_path.display(),
+                    key_path.display(),
+                ),
+            )
+            .expect("config file");
+
+            // Both streams go to one file: the listening line is the
+            // readiness signal, and the rest says why a daemon that never
+            // listens exited.
+            let log = dir.path().join("daemon.log");
+            let output = std::fs::File::create(&log).expect("log file");
+            let child = Command::new(env!("CARGO_BIN_EXE_llm-proxy"))
+                .args(["serve", "--config"])
+                .arg(&config)
+                .env("HOME", dir.path())
+                .env("NO_PROXY", "127.0.0.1")
+                .env("RUST_LOG", "info")
+                .env_remove("RUST_LOG_FORMAT")
+                .stdout(Stdio::from(output.try_clone().expect("log handle")))
+                .stderr(Stdio::from(output))
+                .spawn()
+                .expect("server starts");
+            let mut daemon = TlsDaemon {
+                child,
+                addr: bind,
+                cert: cert.der().clone(),
+                _dir: dir,
+            };
+            let last = attempt + 1 == BIND_ATTEMPTS;
+            match daemon.listening_line(&log) {
+                Ok(line) => {
+                    assert!(
+                        line.contains("tls=true"),
+                        "the listening line names TLS: {line}"
+                    );
+                    return daemon;
+                }
+                Err(NotServing::PortTaken) if !last => {}
+                Err(NotServing::PortTaken) => panic!(
+                    "{BIND_ATTEMPTS} ports in a row were taken before the daemon could bind them"
+                ),
+                Err(NotServing::Failed(log)) => panic!("{log}"),
+            }
+        }
+        panic!("no attempt was made");
+    }
+
+    /// A free loopback port for `bind`.
+    fn any_port() -> SocketAddr {
+        let probe = TcpListener::bind("127.0.0.1:0").expect("probe bind");
+        probe.local_addr().expect("probe address")
+    }
+
+    /// Two consecutive free loopback ports, for `bind` and the admin
+    /// listener the daemon derives from it.
+    fn consecutive_ports() -> (SocketAddr, SocketAddr) {
+        for _ in 0..64 {
+            let main = TcpListener::bind("127.0.0.1:0").expect("probe bind");
+            let port = main.local_addr().expect("probe address").port();
+            if let Some(next) = port.checked_add(1) {
+                if let Ok(admin) = TcpListener::bind(("127.0.0.1", next)) {
+                    let admin = admin.local_addr().expect("probe address");
+                    return (main.local_addr().expect("probe address"), admin);
+                }
+            }
+        }
+        panic!("no two consecutive loopback ports were free");
+    }
+
+    /// A TLS client configuration that trusts `roots` and nothing else.
+    fn trusting(roots: Vec<CertificateDer<'static>>) -> Arc<ClientConfig> {
+        let mut store = RootCertStore::empty();
+        for der in roots {
+            store.add(der).expect("trust anchor");
+        }
+        Arc::new(
+            ClientConfig::builder_with_provider(Arc::new(default_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("protocol versions")
+                .with_root_certificates(store)
+                .with_no_client_auth(),
+        )
+    }
+
+    /// `GET target` over TLS on a fresh connection to `addr`, with the
+    /// bearer `token` when there is one. `Err` when the handshake fails.
+    async fn https_get(
+        addr: SocketAddr,
+        client: &Arc<ClientConfig>,
+        target: &str,
+        token: Option<&str>,
+    ) -> io::Result<String> {
+        let tcp = TcpStream::connect(addr).await?;
+        let server = ServerName::try_from("localhost").expect("a server name");
+        let mut tls = TlsConnector::from(Arc::clone(client))
+            .connect(server, tcp)
+            .await?;
+        let authorization = token.map_or(String::new(), |token| {
+            format!("Authorization: Bearer {token}\r\n")
+        });
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: {addr}\r\n{authorization}Connection: close\r\n\r\n"
+        );
+        tls.write_all(request.as_bytes()).await?;
+        let mut reply = String::new();
+        match tls.read_to_string(&mut reply).await {
+            // The daemon closes the connection after its answer without a
+            // close_notify alert.
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            other => {
+                other?;
+            }
+        }
+        Ok(reply)
+    }
+
+    #[tokio::test]
+    async fn health_answers_a_client_trusting_the_certificate_and_no_other() {
+        let daemon = start(any_port, "");
+
+        let client = trusting(vec![daemon.cert.clone()]);
+        let reply = https_get(daemon.addr, &client, "/health", None)
+            .await
+            .expect("a client trusting the certificate completes the handshake");
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.contains(r#""status":"ok""#), "{reply}");
+
+        let refused = https_get(daemon.addr, &trusting(Vec::new()), "/health", None).await;
+        assert!(
+            refused.is_err(),
+            "a client trusting nothing must not complete the handshake: {refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_request_on_the_tls_listener_gets_no_http_answer() {
+        let daemon = start(any_port, "");
+
+        let mut plain = TcpStream::connect(daemon.addr).await.expect("TCP connect");
+        plain
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("plaintext request");
+        let mut bytes = Vec::new();
+        tokio::time::timeout(WAIT_LIMIT, plain.read_to_end(&mut bytes))
+            .await
+            .expect("the daemon closes a connection that sends no ClientHello")
+            .expect("read to end");
+        assert!(
+            !bytes.windows(5).any(|window| window == b"HTTP/"),
+            "a plaintext request is refused, never answered: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dedicated_admin_listener_answers_usage_over_tls_behind_the_token() {
+        let ledger = tempfile::tempdir().expect("tempdir");
+        let extra = format!(
+            "[auth.admin]\ntoken = \"{ADMIN_TOKEN}\"\n\n[storage]\npath = \"{}\"\n",
+            ledger.path().join("usage.db").display()
+        );
+        let admin_port = Cell::new(None);
+        let daemon = start(
+            || {
+                let (main, admin) = consecutive_ports();
+                admin_port.set(Some(admin));
+                main
+            },
+            &extra,
+        );
+        let admin = admin_port.get().expect("the admin listener's address");
+
+        let client = trusting(vec![daemon.cert.clone()]);
+        let refused = https_get(admin, &client, "/usage/keys", None)
+            .await
+            .expect("the admin listener answers TLS");
+        assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+        let allowed = https_get(admin, &client, "/usage/keys", Some(ADMIN_TOKEN))
+            .await
+            .expect("the admin listener answers TLS");
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+    }
+}
+
+/// `[server.tls]` that this binary cannot serve stops the daemon before it
+/// claims a PID file or binds anything.
+#[cfg(test)]
+#[cfg(unix)]
+mod tls_startup {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const WAIT_LIMIT: Duration = Duration::from_secs(15);
+
+    #[test]
+    fn a_tls_section_the_daemon_cannot_serve_stops_startup_naming_the_cause() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert = dir.path().join("absent-cert.pem");
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[server]\nbind = \"127.0.0.1:3456\"\nrequest_timeout = \"60s\"\n\
+                 log_level = \"warn\"\nhot_reload = false\nserver_name = \"tls-refusal\"\n\n\
+                 [server.tls]\ncert = \"{}\"\nkey = \"{}\"\n",
+                cert.display(),
+                dir.path().join("absent-key.pem").display()
+            ),
+        )
+        .expect("config file");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_llm-proxy"))
+            .args(["serve", "--config"])
+            .arg(&config)
+            .env("HOME", dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the daemon starts");
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("child state") {
+                break status;
+            }
+            if started.elapsed() >= WAIT_LIMIT {
+                if let Err(error) = child.kill().and_then(|()| child.wait().map(drop)) {
+                    eprintln!("failed to stop the daemon that should not have started: {error}");
+                }
+                panic!("the daemon kept running with a [server.tls] it cannot serve");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            !status.success(),
+            "a daemon that cannot serve [server.tls] must not start"
+        );
+        let stderr = String::from_utf8_lossy(
+            &child
+                .wait_with_output()
+                .expect("the daemon's output")
+                .stderr,
+        )
+        .into_owned();
+        // Without the feature the section is refused by name, with it the
+        // certificate that is not there is.
+        #[cfg(not(feature = "tls"))]
+        assert!(
+            stderr.contains("[server.tls]") && stderr.contains("--features tls"),
+            "the refusal names the section and the feature: {stderr}"
+        );
+        #[cfg(feature = "tls")]
+        assert!(
+            stderr.contains(&cert.display().to_string()),
+            "the refusal names the certificate file: {stderr}"
+        );
+        assert!(
+            !dir.path().join(".config/llm-proxy/llm-proxy.pid").exists(),
+            "no PID file is claimed before [server.tls] is checked: {stderr}"
+        );
+    }
+}

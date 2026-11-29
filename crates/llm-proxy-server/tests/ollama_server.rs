@@ -274,6 +274,7 @@ mod tests {
                     enabled: target.is_some(),
                     target: target.map(str::to_owned),
                 },
+                tls: None,
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
             },

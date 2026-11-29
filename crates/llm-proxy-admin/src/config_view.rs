@@ -13,6 +13,7 @@ use serde_json::Value;
 const SECRET_KEYS: &[&str] = &[
     "api_key",
     "api_keys",
+    "key",
     "token",
     "tokens",
     "verifier",
@@ -81,6 +82,10 @@ mod tests {
                 upstream_timeouts: Default::default(),
                 bare_v1: Default::default(),
                 ollama: Default::default(),
+                tls: Some(llm_proxy_core::TlsConfig {
+                    cert: "certs/localhost.crt".into(),
+                    key: "key-path-sentinel.pem".into(),
+                }),
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
                 cache: Default::default(),
@@ -133,6 +138,7 @@ mod tests {
             "password-sentinel",
             "mcp-sentinel-token",
             "upstream-sentinel",
+            "key-path-sentinel",
         ] {
             assert!(
                 !json.contains(sentinel),
@@ -147,5 +153,6 @@ mod tests {
         assert!(json.contains("sanitize-test"));
         assert!(json.contains("fleet"));
         assert!(json.contains("8080"));
+        assert!(json.contains("certs/localhost.crt"));
     }
 }

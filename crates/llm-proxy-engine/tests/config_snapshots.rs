@@ -47,6 +47,7 @@ fn config_with_preflight(mode: PreflightMode) -> AppConfig {
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
             ollama: Default::default(),
+            tls: None,
             preflight: PreflightConfig {
                 mode,
                 margin_tokens: 0,

@@ -41,9 +41,9 @@ pub use provider_config::{
     ProviderConfig, ProviderDiscoveryConfig, ProviderDiscoveryKind, ProviderEgressConfig,
     ProviderFile, ProviderRouteKind, ProviderRoutesConfig, ReplicaBackend, ReplicaConfig,
     ResponseCacheConfig, RetryConfig, SemanticCacheConfig, ServerConfig, StaticModelCatalogEntry,
-    StorageConfig, UnestimatableCostPolicy, UpstreamTimeoutsConfig, WindowMetric, WindowPeriod,
-    bare_v1_target_problems, family_max_body_bytes, family_request_timeout, load_app_config,
-    load_provider_config, ollama_target_problems, restart_required_changes,
+    StorageConfig, TlsConfig, UnestimatableCostPolicy, UpstreamTimeoutsConfig, WindowMetric,
+    WindowPeriod, bare_v1_target_problems, family_max_body_bytes, family_request_timeout,
+    load_app_config, load_provider_config, ollama_target_problems, restart_required_changes,
     validate_metrics_config, validate_passthrough_auth_combination, validate_pool_config,
     validate_provider_config, validate_upstream_timeouts,
 };

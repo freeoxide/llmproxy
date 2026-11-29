@@ -145,6 +145,10 @@ pub async fn load_toml_state_from_config(
         );
     }
 
+    // [server.tls] with the feature off is a startup error too.
+    #[cfg(not(feature = "tls"))]
+    refuse_tls_without_the_feature(&app_config)?;
+
     // [auth.admin] key_store with the feature off is a startup error,
     // never a silent skip (the same posture as [replica] and
     // semantic-cache).
@@ -370,6 +374,18 @@ fn refuse_key_store_without_admin_ui(app_config: &AppConfig) -> Result<()> {
         anyhow::bail!(
             "[auth.admin] key_store is configured but this build lacks the admin-ui \
              feature; rebuild with --features admin-ui or remove key_store"
+        );
+    }
+    Ok(())
+}
+
+/// `[server.tls]` with the feature off is a startup error, never a silent
+/// skip: its sockets would then be served in plain TCP.
+#[cfg(not(feature = "tls"))]
+fn refuse_tls_without_the_feature(app_config: &AppConfig) -> Result<()> {
+    if app_config.server.tls.is_some() {
+        anyhow::bail!(
+            "[server.tls] is set but this build lacks the tls feature; rebuild with --features tls"
         );
     }
     Ok(())
@@ -1922,6 +1938,7 @@ path = "usage.db"
                 upstream_timeouts: Default::default(),
                 bare_v1: Default::default(),
                 ollama: Default::default(),
+                tls: None,
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
             },
@@ -2264,6 +2281,49 @@ enabled = true
                 );
             }
             Ok(_) => panic!("[server.semantic_cache] must never be silently skipped"),
+        }
+    }
+
+    /// `[server.tls]` asks for sockets the daemon must never serve in plain
+    /// TCP instead: with the feature the section loads, without it startup
+    /// refuses.
+    #[tokio::test]
+    async fn server_tls_loads_with_the_feature_and_refuses_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[server]
+bind = "127.0.0.1:3459"
+request_timeout = "300s"
+log_level = "info"
+server_name = "tls-refusal"
+
+[server.tls]
+cert = "certs/localhost.crt"
+key = "certs/localhost.key"
+"#,
+        )
+        .unwrap();
+        let result = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await;
+        #[cfg(feature = "tls")]
+        assert!(result.is_ok(), "with the feature the section loads");
+        #[cfg(not(feature = "tls"))]
+        match result {
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("[server.tls]") && message.contains("--features tls"),
+                    "the refusal names the section and the feature, got: {message}"
+                );
+            }
+            Ok(_) => panic!("[server.tls] must never fall back to plain TCP"),
         }
     }
 
