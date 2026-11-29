@@ -38,8 +38,8 @@ use chat::{handle_bare_chat_completions, handle_chat_completions};
 #[cfg(feature = "endpoint-families")]
 use families::{
     FAMILY_AUDIO_SPEECH, FAMILY_AUDIO_TRANSCRIPTIONS, FAMILY_BATCHES, FAMILY_EMBEDDINGS,
-    FAMILY_FILES, FAMILY_IMAGES_GENERATIONS, FAMILY_RERANK, FamilySpec, handle_family,
-    handle_family_resource,
+    FAMILY_FILES, FAMILY_IMAGES_GENERATIONS, FAMILY_NATIVE, FAMILY_RERANK, FamilySpec,
+    handle_family, handle_family_resource,
 };
 use gemini_generate::handle_generate_content;
 use health::{health, ready, version};
@@ -219,36 +219,37 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
     #[cfg(feature = "endpoint-families")]
     {
         use axum::routing::{MethodFilter, on};
+        use families::FamilyBody;
         use llm_proxy_core::ProviderRouteKind as Kind;
         let create = MethodFilter::POST;
         let list_or_create = MethodFilter::GET.or(MethodFilter::POST);
-        // (path, route kind, JSON request body, family name, methods)
-        for (path, kind, json, family_name, methods) in [
+        // (path, route kind, request body treatment, family name, methods)
+        for (path, kind, body, family_name, methods) in [
             (
                 "/providers/{provider}/v1/embeddings",
                 Kind::Embeddings,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_EMBEDDINGS,
                 create,
             ),
             (
                 "/providers/{provider}/v1/rerank",
                 Kind::Rerank,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_RERANK,
                 create,
             ),
             (
                 "/providers/{provider}/v1/images/generations",
                 Kind::ImagesGenerations,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_IMAGES_GENERATIONS,
                 create,
             ),
             (
                 "/providers/{provider}/v1/audio/transcriptions",
                 Kind::AudioTranscriptions,
-                false,
+                FamilyBody::Verbatim,
                 FAMILY_AUDIO_TRANSCRIPTIONS,
                 create,
             ),
@@ -256,7 +257,7 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
             (
                 "/providers/{provider}/v1/audio/speech",
                 Kind::AudioSpeech,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_AUDIO_SPEECH,
                 create,
             ),
@@ -264,14 +265,14 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
             (
                 "/providers/{provider}/v1/files",
                 Kind::Files,
-                false,
+                FamilyBody::Verbatim,
                 FAMILY_FILES,
                 list_or_create,
             ),
             (
                 "/providers/{provider}/v1/files/{*resource}",
                 Kind::Files,
-                false,
+                FamilyBody::Verbatim,
                 FAMILY_FILES,
                 MethodFilter::GET.or(MethodFilter::DELETE),
             ),
@@ -279,14 +280,14 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
             (
                 "/providers/{provider}/v1/batches",
                 Kind::Batches,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_BATCHES,
                 list_or_create,
             ),
             (
                 "/providers/{provider}/v1/batches/{*resource}",
                 Kind::Batches,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_BATCHES,
                 list_or_create,
             ),
@@ -299,10 +300,33 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
             api = api.merge(
                 Router::new()
                     .route(path, route)
-                    .route_layer(family(FamilySpec { kind, json }))
+                    .route_layer(family(FamilySpec { kind, body }))
                     .layer(admission(family_name)),
             );
         }
+
+        // The native route (plan 14): a provider's own API, below the base
+        // URL of the adapter its `native` route maps. Mounted once like the
+        // families; a provider that does not map it answers 404.
+        api = api.merge(
+            Router::new()
+                .route(
+                    "/providers/{provider}/native/{*resource}",
+                    on(
+                        MethodFilter::GET
+                            .or(MethodFilter::POST)
+                            .or(MethodFilter::PUT)
+                            .or(MethodFilter::PATCH)
+                            .or(MethodFilter::DELETE),
+                        handle_family_resource,
+                    ),
+                )
+                .route_layer(family(FamilySpec {
+                    kind: Kind::Native,
+                    body: FamilyBody::VerbatimWithModel,
+                }))
+                .layer(admission(FAMILY_NATIVE)),
+        );
     }
 
     // Bare `/v1/*` is off by default (plan 04 step 11): with it off, those
@@ -497,7 +521,8 @@ async fn normalize_error_responses(
     rewritten
 }
 /// Path prefixes of the non-chat endpoint families (plan 09 step 7): all
-/// of them are OpenAI-dialect APIs.
+/// of them are OpenAI-dialect APIs, and the native route's handler renders
+/// its errors in the OpenAI shape.
 const OPENAI_FAMILY_PATHS: &[&str] = &[
     "/v1/embeddings",
     "/v1/rerank",
@@ -505,6 +530,7 @@ const OPENAI_FAMILY_PATHS: &[&str] = &[
     "/v1/images/",
     "/v1/files",
     "/v1/batches",
+    "/native/",
 ];
 
 fn protocol_for_path(path: &str) -> error_response::ClientProtocol {

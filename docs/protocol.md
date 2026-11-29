@@ -47,6 +47,21 @@ POST /api/chat
 POST /api/generate
 ```
 
+A provider whose `[provider.routes]` maps `native` to an adapter also
+serves its own API under the same feature as the endpoint families:
+
+```text
+GET | POST | PUT | PATCH | DELETE /providers/{provider}/native/{path}
+```
+
+The path after `native/` is appended to that adapter's `endpoint`, used as
+a base URL, and the request goes with the provider's credential and the
+client's method, query and body as sent. A path is identifier segments
+(`[A-Za-z0-9._~-]`, no `.` or `..` segment, no empty segment), so a
+Gemini-style `:generateContent` path is not reachable. A provider that does
+not map `native` answers 404. An answer is not streamed: the proxy reads all
+of it before it sends any. The route is behind `endpoint-families`.
+
 The Responses and Gemini-native routes resolve through the provider's
 `routes.responses` and `routes.generate_content` adapter entries; the Ollama
 routes resolve through `routes.chat_completions`. Ollama is a client dialect

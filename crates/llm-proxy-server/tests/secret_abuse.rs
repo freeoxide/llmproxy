@@ -11,7 +11,7 @@ mod tests {
 
     use axum::Router;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode, header};
+    use axum::http::{Request, StatusCode, Uri, header};
     use axum::routing::post;
     use llm_proxy_adapters::ProviderAdapterRegistry;
     use llm_proxy_core::{
@@ -29,6 +29,8 @@ mod tests {
     const WRONG_TOKEN: &str = "prx6-attacker-guess-00000011";
     const STRAY_TOKEN: &str = "prx6-stray-bearer-under-noauth-77c1";
     const PROVIDER_KEY: &str = "prx6-provider-upstream-key-6b8f2e45";
+    /// How a vendor masks the key it refuses: not the key, and not for the client either.
+    const KEY_HINT: &str = "prx6-prov*****2e45";
     const BODY_MARKER: &str = "PRX6-BODY-MARKER-never-persist-me";
     const SECRETS: &[&str] = &[
         LAPTOP_TOKEN,
@@ -92,13 +94,13 @@ mod tests {
         }
     }
 
-    fn base_state(
-        mock_endpoint: &str,
-        storage_path: Option<PathBuf>,
-        admin: Option<AdminAuthConfig>,
-        on_main: bool,
-    ) -> AppState {
-        let provider = ProviderConfig {
+    /// One provider whose only adapter, `main`, speaks `protocol` at `endpoint`.
+    fn provider_with_routes(
+        protocol: &str,
+        endpoint: &str,
+        routes: ProviderRoutesConfig,
+    ) -> ProviderConfig {
+        ProviderConfig {
             name: "mock-provider".to_owned(),
             api_key: secrecy::SecretString::from(PROVIDER_KEY),
             auth_style: AuthStyle::Bearer,
@@ -106,25 +108,17 @@ mod tests {
             api_keys: None,
             retry: None,
             egress: None,
-            adapters: {
-                let mut adapters = HashMap::new();
-                adapters.insert(
-                    "main".to_owned(),
-                    ProviderAdapterConfig {
-                        protocol: "anthropic_messages".to_owned(),
-                        endpoint: mock_endpoint.to_owned(),
-                        headers: Arc::new(HashMap::new()),
-                        forward_inbound_headers: None,
-                        lossy: false,
-                    },
-                );
-                adapters
-            },
-            routes: ProviderRoutesConfig {
-                messages: Some("main".to_owned()),
-                chat_completions: None,
-                ..Default::default()
-            },
+            adapters: HashMap::from([(
+                "main".to_owned(),
+                ProviderAdapterConfig {
+                    protocol: protocol.to_owned(),
+                    endpoint: endpoint.to_owned(),
+                    headers: Arc::new(HashMap::new()),
+                    forward_inbound_headers: None,
+                    lossy: false,
+                },
+            )]),
+            routes,
             model_aliases: HashMap::new(),
             discovery: None,
             catalog: None,
@@ -132,8 +126,16 @@ mod tests {
             concurrency: None,
             pricing_sync: None,
             prompt_cache: None,
-        };
+        }
+    }
 
+    /// A single-node state serving `provider`.
+    fn state_for(
+        provider: ProviderConfig,
+        storage_path: Option<PathBuf>,
+        admin: Option<AdminAuthConfig>,
+        on_main: bool,
+    ) -> AppState {
         AppState::new(
             AppConfig {
                 server: ServerConfig {
@@ -183,6 +185,26 @@ mod tests {
                 git_sha: "test",
             },
         )
+    }
+
+    /// The state behind most tests: the mock speaks Anthropic Messages at
+    /// `mock_endpoint` and serves `messages`.
+    fn base_state(
+        mock_endpoint: &str,
+        storage_path: Option<PathBuf>,
+        admin: Option<AdminAuthConfig>,
+        on_main: bool,
+    ) -> AppState {
+        let provider = provider_with_routes(
+            "anthropic_messages",
+            mock_endpoint,
+            ProviderRoutesConfig {
+                messages: Some("main".to_owned()),
+                chat_completions: None,
+                ..Default::default()
+            },
+        );
+        state_for(provider, storage_path, admin, on_main)
     }
 
     fn marked_body(marker: &str) -> String {
@@ -356,6 +378,43 @@ mod tests {
         format!("http://{addr}/providers/mock-provider/v1/messages")
     }
 
+    /// A vendor's own API at its root: a POST answers with usage, and a
+    /// path naming `denied` is the vendor refusing the key.
+    #[cfg(feature = "endpoint-families")]
+    async fn spawn_native_mock() -> String {
+        let app = Router::new().route(
+            "/{*path}",
+            post(|uri: Uri| async move {
+                if uri.path().contains("denied") {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        format!(
+                            r#"{{"error":{{"message":"Incorrect API key provided: {KEY_HINT}"}}}}"#
+                        ),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"resp_1","model":"m","usage":{"input_tokens":3,"output_tokens":2}}"#
+                        .to_owned(),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock binds");
+        let addr = listener.local_addr().expect("mock address");
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                eprintln!("mock upstream serve error: {error}");
+            }
+        });
+        wait_ready(addr).await;
+        format!("http://{addr}")
+    }
+
     struct TraceCapture {
         buffer: Arc<Mutex<Vec<u8>>>,
     }
@@ -495,6 +554,72 @@ mod tests {
                 "AppState Debug leaked a verifier: {state_debug}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "endpoint-families")]
+    async fn a_native_exchange_leaks_neither_key_nor_body() {
+        let root = spawn_native_mock().await;
+        let (auth, _phcs) = client_auth(&[(KEY_ID_LAPTOP, LAPTOP_TOKEN)]);
+        let bus = Arc::new(RecordingBus::new());
+        let provider = provider_with_routes(
+            "openai_chat_completions",
+            &root,
+            ProviderRoutesConfig {
+                native: Some("main".to_owned()),
+                ..Default::default()
+            },
+        );
+        let state = state_for(provider, None, None, false)
+            .with_client_auth(Arc::new(auth))
+            .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
+        let app = build_router(state);
+
+        let capture = TraceCapture::install();
+        let body = format!(r#"{{"model":"m","input":"hello {BODY_MARKER}"}}"#);
+        let native = |path: &str| {
+            request_with_token(
+                "POST",
+                &format!("/providers/mock-provider/native/{path}"),
+                Some(LAPTOP_TOKEN),
+                &body,
+            )
+        };
+        let (ok_status, ok_body, _) = send(app.clone(), native("v1/answers")).await;
+        assert_eq!(ok_status, StatusCode::OK, "{ok_body}");
+        let (denied_status, denied_body, _) = send(app.clone(), native("v1/denied")).await;
+        assert_eq!(
+            denied_status,
+            StatusCode::BAD_GATEWAY,
+            "the vendor's refusal is the proxy's fault; its text stays with the proxy"
+        );
+
+        for (what, text) in [("the answer", &ok_body), ("the refusal", &denied_body)] {
+            assert_free_of_secrets(what, text);
+            assert!(
+                !text.contains(KEY_HINT),
+                "{what} carries the vendor's key hint: {text}"
+            );
+        }
+
+        let digest = hex_sha256(body.as_bytes());
+        let mut carried_digest = false;
+        for event in bus.snapshot() {
+            let json = serde_json::to_string(&event).expect("event serializes");
+            assert_free_of_secrets("recorded event", &json);
+            carried_digest |= json.contains(&digest);
+        }
+        assert!(
+            carried_digest,
+            "control: the request row carries the body's digest, so the scan read the row that saw the body"
+        );
+
+        let captured = capture.text();
+        assert!(
+            captured.contains("/providers/mock-provider/native/"),
+            "control: the native traffic must land in the capture, got: {captured}"
+        );
+        assert_free_of_secrets("tracing output", &captured);
     }
 
     #[tokio::test]

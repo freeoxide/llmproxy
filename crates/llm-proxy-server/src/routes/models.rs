@@ -173,6 +173,7 @@ async fn handle_models_inner(
                     llm_proxy_core::ProviderRouteKind::ImagesGenerations => "images_generations",
                     llm_proxy_core::ProviderRouteKind::Files => "files",
                     llm_proxy_core::ProviderRouteKind::Batches => "batches",
+                    llm_proxy_core::ProviderRouteKind::Native => "native",
                 })
                 .collect(),
             context_length: entry.context_length,

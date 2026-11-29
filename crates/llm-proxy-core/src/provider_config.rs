@@ -1806,11 +1806,15 @@ pub enum ProviderRouteKind {
     Files,
     /// `/v1/batches` and `/v1/batches/{id}` (plan 09 step 7).
     Batches,
+    /// A provider's own API under `/native/{...}` (plan 14): the adapter's
+    /// endpoint is a base URL and the path after `/native/` is appended to
+    /// it as sent.
+    Native,
 }
 
 impl ProviderRouteKind {
     /// Every route kind, in `[provider.routes]` declaration order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::ChatCompletions,
         Self::Messages,
         Self::Responses,
@@ -1822,6 +1826,7 @@ impl ProviderRouteKind {
         Self::ImagesGenerations,
         Self::Files,
         Self::Batches,
+        Self::Native,
     ];
 
     /// This kind's key in `[provider.routes]`.
@@ -1839,6 +1844,7 @@ impl ProviderRouteKind {
             Self::ImagesGenerations => "images_generations",
             Self::Files => "files",
             Self::Batches => "batches",
+            Self::Native => "native",
         }
     }
 }
@@ -1892,6 +1898,12 @@ pub struct ProviderRoutesConfig {
     /// Route kind: adapter name for the `batches` family.
     #[serde(default)]
     pub batches: Option<String>,
+    /// Route kind: adapter name for the `native` family (plan 14; requires
+    /// the server's `endpoint-families` feature). The adapter's endpoint is
+    /// a base URL: every path under `/providers/{provider}/native/` is
+    /// forwarded below it with the provider's credential.
+    #[serde(default)]
+    pub native: Option<String>,
 }
 
 impl ProviderRoutesConfig {
@@ -1909,6 +1921,7 @@ impl ProviderRoutesConfig {
             ProviderRouteKind::ImagesGenerations => self.images_generations.as_deref(),
             ProviderRouteKind::Files => self.files.as_deref(),
             ProviderRouteKind::Batches => self.batches.as_deref(),
+            ProviderRouteKind::Native => self.native.as_deref(),
         }
     }
 }

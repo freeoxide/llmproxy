@@ -23,12 +23,14 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use llm_proxy_adapters::ProviderAdapterRegistry;
 use llm_proxy_core::{
-    AppConfig, AuthMode, AuthStyle, ClientKeySpec, KeyWindowLimits, ProviderAdapterConfig,
-    ProviderConfig, ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, ServerConfig,
+    AppConfig, AuthMode, AuthStyle, ClientKeySpec, KeyBudgetConfig, KeyWindowLimits, ModelId,
+    ModelPricing, ProviderAdapterConfig, ProviderConfig, ProviderRegistry, ProviderRouteKind,
+    ProviderRoutesConfig, ServerConfig, UnestimatableCostPolicy,
 };
 use llm_proxy_server::{AppState, BuildInfo, build_router};
 use llm_proxy_storage::{ProxyEvent, RecordingBus};
 use llm_proxy_transport::ProxyClient;
+use rust_decimal::Decimal;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
@@ -40,6 +42,8 @@ struct Seen {
     query: Option<String>,
     auth: String,
     content_types: Vec<String>,
+    /// Every header, lowercased name and value.
+    headers: Vec<(String, String)>,
     body: Bytes,
 }
 
@@ -113,6 +117,20 @@ fn answer(path: &str) -> Response {
     if path.contains("notthere") {
         return json(StatusCode::NOT_FOUND, r#"{"detail":"Not Found"}"#);
     }
+    if path.contains("created") {
+        return json(StatusCode::CREATED, r#"{"id":"thing_1","object":"thing"}"#);
+    }
+    if path.contains("gone") {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if path.contains("stream") {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n",
+        )
+            .into_response();
+    }
     json(
         StatusCode::OK,
         r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,0.2]}],"model":"text-embedding-3-small","usage":{"prompt_tokens":5,"total_tokens":5}}"#,
@@ -149,6 +167,15 @@ async fn spawn_upstream() -> (String, Capture) {
                             .iter()
                             .filter_map(|value| value.to_str().ok().map(str::to_owned))
                             .collect(),
+                        headers: headers
+                            .iter()
+                            .filter_map(|(name, value)| {
+                                value
+                                    .to_str()
+                                    .ok()
+                                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                            })
+                            .collect(),
                         body: body.clone(),
                     });
                     answer(&path)
@@ -165,11 +192,11 @@ async fn spawn_upstream() -> (String, Capture) {
             tracing::trace!(%error, "fake upstream stopped");
         }
     });
-    (format!("http://{addr}/v1"), captured)
+    (format!("http://{addr}"), captured)
 }
 
 /// Each family at its own endpoint under `base`, as a real provider
-/// lays them out.
+/// lays them out, and the native route over `base` itself.
 fn provider_config(base: &str) -> ProviderConfig {
     let mut adapters: HashMap<String, ProviderAdapterConfig> = HashMap::new();
     for (family, path) in [
@@ -188,13 +215,23 @@ fn provider_config(base: &str) -> ProviderConfig {
             format!("{family:?}"),
             ProviderAdapterConfig {
                 protocol: "openai_chat_completions".to_owned(),
-                endpoint: format!("{base}/{path}"),
+                endpoint: format!("{base}/v1/{path}"),
                 headers: Arc::new(HashMap::new()),
                 forward_inbound_headers: None,
                 lossy: false,
             },
         );
     }
+    adapters.insert(
+        "Native".to_owned(),
+        ProviderAdapterConfig {
+            protocol: "openai_chat_completions".to_owned(),
+            endpoint: base.to_owned(),
+            headers: Arc::new(HashMap::new()),
+            forward_inbound_headers: None,
+            lossy: false,
+        },
+    );
     let mut model_aliases = HashMap::new();
     model_aliases.insert(
         "embed-small".to_owned(),
@@ -222,6 +259,7 @@ fn provider_config(base: &str) -> ProviderConfig {
             images_generations: Some("ImagesGenerations".to_owned()),
             files: Some("Files".to_owned()),
             batches: Some("Batches".to_owned()),
+            native: Some("Native".to_owned()),
         },
         model_aliases,
         discovery: None,
@@ -848,7 +886,7 @@ async fn a_provider_with_egress_sends_its_family_traffic_through_its_proxy() {
         }
     });
 
-    let config = provider_config("http://egress-upstream.invalid/v1");
+    let config = provider_config("http://egress-upstream.invalid");
     let registry = ProviderRegistry::from_providers(vec![config]).expect("registry builds");
     let egress = ProxyClient::try_with_egress_proxy(&format!("http://{proxy_addr}"))
         .expect("egress client builds");
@@ -998,4 +1036,659 @@ async fn an_unconfigured_family_is_refused_with_its_route_named() {
              row then a failure row, got {other:?}"
         ),
     }
+}
+
+/// A native POST whose JSON body names `model`, signed with `token`.
+fn native_post(uri: &str, token: &str, model: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(format!(
+            r#"{{"model":"{model}","prompt":"hi"}}"#
+        )))
+        .expect("request")
+}
+
+/// A native POST of a JSON body to `path` under the base, unsigned.
+async fn native_call(app: &Router, path: &str) -> Response {
+    let uri = format!("/providers/fake/native/v1/{path}");
+    call(
+        app,
+        "POST",
+        &uri,
+        Some("application/json"),
+        br#"{"model":"embed-small"}"#,
+    )
+    .await
+}
+
+/// A bodiless native GET signed with `token`.
+fn native_get(uri: &str, token: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .expect("request")
+}
+
+#[tokio::test]
+async fn native_forwards_the_path_query_and_body_to_the_base_with_the_providers_key() {
+    let (app, captured, _bus) = fixture().await;
+    // `embed-small` is an alias on this provider. The native body is not
+    // rewritten, so the upstream must see the name the client wrote.
+    let completions = br#"{"model":"embed-small","prompt":"hi","vendor_extra":{"nested":[1,2]}}"#;
+    let edited = br#"{"model":"embed-small","name":"x"}"#;
+    let exchanges = [
+        (
+            "POST",
+            "/providers/fake/native/v1/completions?api-version=1",
+            Some("application/json"),
+            completions.as_slice(),
+        ),
+        ("GET", "/providers/fake/native/v1/models?limit=2", None, b""),
+        (
+            "DELETE",
+            "/providers/fake/native/v1/files/file-abc",
+            None,
+            b"",
+        ),
+        (
+            "PUT",
+            "/providers/fake/native/v1/things/thing_1",
+            Some("application/json"),
+            edited,
+        ),
+        (
+            "PATCH",
+            "/providers/fake/native/v1/things/thing_1",
+            Some("application/json"),
+            edited,
+        ),
+    ];
+    for (method, uri, content_type, body) in exchanges {
+        let response = call(&app, method, uri, content_type, body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{method} {uri}");
+    }
+
+    // What the upstream saw, in order: (method, path, query, body, content types).
+    let expected: [(Method, &str, Option<&str>, &[u8], Vec<&str>); 5] = [
+        (
+            Method::POST,
+            "v1/completions",
+            Some("api-version=1"),
+            completions,
+            vec!["application/json"],
+        ),
+        (Method::GET, "v1/models", Some("limit=2"), b"", vec![]),
+        (Method::DELETE, "v1/files/file-abc", None, b"", vec![]),
+        (
+            Method::PUT,
+            "v1/things/thing_1",
+            None,
+            edited,
+            vec!["application/json"],
+        ),
+        (
+            Method::PATCH,
+            "v1/things/thing_1",
+            None,
+            edited,
+            vec!["application/json"],
+        ),
+    ];
+    let requests = captured.lock().await;
+    assert_eq!(
+        requests.len(),
+        expected.len(),
+        "one upstream call per request"
+    );
+    for (seen, (method, path, query, body, content_types)) in requests.iter().zip(expected) {
+        assert_eq!(seen.method, method);
+        assert_eq!(
+            (seen.path.as_str(), seen.query.as_deref()),
+            (path, query),
+            "the path after /native/ and the client's query, on the base"
+        );
+        assert_eq!(
+            seen.body.as_ref(),
+            body,
+            "{method}: the body goes upstream byte for byte, no alias and nothing dropped"
+        );
+        assert_eq!(seen.auth, "Bearer sk-upstream-key", "the provider's key");
+        let content_types_seen: Vec<&str> = seen.content_types.iter().map(String::as_str).collect();
+        assert_eq!(content_types_seen, content_types, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn a_native_call_writes_the_ledger_rows_with_the_bodys_model() {
+    let (app, _captured, bus) = fixture().await;
+    let response = call(
+        &app,
+        "POST",
+        "/providers/fake/native/v1/completions",
+        Some("application/json"),
+        br#"{"model":"embed-small","prompt":"hi"}"#,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    // A bodiless call names no model.
+    let response = call(&app, "GET", "/providers/fake/native/v1/models", None, b"").await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let events = bus.snapshot();
+    let received: Vec<(&str, &str, &str)> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProxyEvent::RequestReceived(row) => Some((
+                row.route_kind.as_str(),
+                row.client_protocol.as_str(),
+                row.model.requested.as_str(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        received,
+        vec![
+            ("native", "native", "embed-small"),
+            ("native", "native", "")
+        ]
+    );
+    let completed: Vec<(String, i32, Option<Decimal>)> = events
+        .iter()
+        .filter_map(|event| match event {
+            ProxyEvent::ResponseCompleted(row) => Some((
+                row.model.requested.clone(),
+                row.usage.input_tokens,
+                row.cost.as_ref().map(|cost| cost.total),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        completed,
+        // The answer's top-level usage object on both rows; the fixture's
+        // provider prices nothing, so no cost.
+        vec![
+            ("embed-small".to_owned(), 5, None),
+            (String::new(), 5, None)
+        ],
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_forwards_only_the_allowlisted_inbound_headers() {
+    let (base, captured) = spawn_upstream().await;
+    let mut config = provider_config(&base);
+    let native = config
+        .adapters
+        .get_mut("Native")
+        .expect("the native adapter");
+    native.headers = Arc::new(HashMap::from([(
+        "x-static".to_owned(),
+        "set-by-config".to_owned(),
+    )]));
+    // A registry built in code never passes the load-time check that
+    // refuses these names, so the forward step has to drop them itself.
+    native.forward_inbound_headers = Some(
+        [
+            "x-trace-id",
+            "authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "cookie",
+            "origin",
+            "x-request-id",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    );
+    let (app, _bus) = app_over(config);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/providers/fake/native/v1/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer sk-client-credential")
+                .header("x-api-key", "sk-client-credential")
+                .header("x-goog-api-key", "sk-client-credential")
+                .header(header::COOKIE, "session=sk-client-credential")
+                .header(header::ORIGIN, "https://caller.example")
+                .header("x-request-id", "client-request-id")
+                .header("x-trace-id", "trace-42")
+                .header("x-extra", "not-listed")
+                .body(Body::from(br#"{"model":"embed-small"}"#.to_vec()))
+                .expect("request"),
+        )
+        .await
+        .expect("served");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let requests = captured.lock().await;
+    let seen = &requests[0];
+    let mut names: Vec<&str> = seen.headers.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "accept",
+            "authorization",
+            "content-length",
+            "content-type",
+            "host",
+            "x-llm-proxy-hop",
+            "x-static",
+            "x-trace-id",
+        ],
+        "the provider's key once, the static header, the allowlisted name and the \
+         content type; none of the client's credentials, cookie, origin or request id"
+    );
+    for (name, value) in [("x-static", "set-by-config"), ("x-trace-id", "trace-42")] {
+        assert!(
+            seen.headers.contains(&(name.to_owned(), value.to_owned())),
+            "{name} is forwarded: {:?}",
+            seen.headers
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_paths_that_could_leave_the_base_are_refused() {
+    let (app, captured, bus) = fixture().await;
+    for (method, uri) in [
+        ("GET", "/providers/fake/native/.."),
+        ("GET", "/providers/fake/native/%2e%2e"),
+        ("GET", "/providers/fake/native/a/../b"),
+        ("GET", "/providers/fake/native/a//b"),
+        ("GET", "/providers/fake/native/a/"),
+        ("GET", "/providers/fake/native/a%3Fb"),
+        ("GET", "/providers/fake/native/a%5Cb"),
+        ("GET", "/providers/fake/native/a%25"),
+        ("GET", "/providers/fake/native/a:b"),
+    ] {
+        let response = call(&app, method, uri, None, b"").await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+        let body: serde_json::Value =
+            serde_json::from_slice(&body_of(response).await).expect("json error");
+        assert_eq!(
+            body["error"]["type"].as_str(),
+            Some("invalid_request_error"),
+            "an OpenAI-shaped error: {body}"
+        );
+    }
+    assert!(
+        captured.lock().await.is_empty(),
+        "nothing outside the base reached the upstream"
+    );
+    let events = bus.snapshot();
+    let requests = events
+        .iter()
+        .filter(|event| matches!(event, ProxyEvent::RequestReceived(_)))
+        .count();
+    let failures = events
+        .iter()
+        .filter(|event| matches!(event, ProxyEvent::ResponseFailed(_)))
+        .count();
+    assert_eq!(requests, 9, "every refused call leaves a request row");
+    assert_eq!(failures, 9, "every refused call leaves a failure row");
+    assert_eq!(events.len(), 18, "nothing else: {events:?}");
+
+    // The path is checked after percent-decoding: an encoded slash is a
+    // separator, naming the same path under the base as one written plainly.
+    let encoded = call(&app, "GET", "/providers/fake/native/a%2Fb", None, b"").await;
+    assert_eq!(encoded.status(), StatusCode::OK);
+    let forwarded = captured.lock().await;
+    assert_eq!(forwarded.len(), 1);
+    assert_eq!(
+        (forwarded[0].path.as_str(), forwarded[0].query.as_deref()),
+        ("a/b", None)
+    );
+}
+
+#[tokio::test]
+async fn a_provider_that_does_not_map_native_answers_404_on_every_method() {
+    let (base, captured) = spawn_upstream().await;
+    let mut config = provider_config(&base);
+    config.routes.native = None;
+    let (app, bus) = app_over(config);
+
+    for (provider, method) in [
+        ("fake", "GET"),
+        ("fake", "POST"),
+        ("fake", "PUT"),
+        ("fake", "PATCH"),
+        ("fake", "DELETE"),
+        ("nobody", "GET"),
+    ] {
+        let uri = format!("/providers/{provider}/native/v1/models");
+        let response = call(&app, method, &uri, None, b"").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        assert_eq!(
+            header_of(&response, "x-should-retry".parse().expect("name")),
+            "false"
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&body_of(response).await).expect("json error");
+        assert_eq!(
+            body["error"]["type"].as_str(),
+            Some("invalid_request_error"),
+            "{body}"
+        );
+    }
+    assert!(captured.lock().await.is_empty(), "no upstream call");
+    // The refusal is accounted like any other: one attributed pair per call.
+    let events = bus.snapshot();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProxyEvent::RequestReceived(_)))
+            .count(),
+        6
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event, ProxyEvent::ResponseFailed(_)))
+            .count(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn native_upstream_failures_follow_the_one_client_status_policy() {
+    let (app, _captured, _bus) = fixture().await;
+
+    // The operator's credential failing is the proxy's problem: 502, and
+    // the upstream's key hint never reaches the client.
+    let denied = native_call(&app, "denied").await;
+    assert_eq!(denied.status(), StatusCode::BAD_GATEWAY);
+    let text = String::from_utf8_lossy(&body_of(denied).await).into_owned();
+    assert!(!text.contains("sk-ups"), "no key hint: {text}");
+
+    // A client-fixable 400 passes through, without the upstream's text.
+    let rejected = native_call(&app, "rejected").await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let text = String::from_utf8_lossy(&body_of(rejected).await).into_owned();
+    assert!(
+        !text.contains("upstream-private"),
+        "no upstream body: {text}"
+    );
+
+    // A rate limit passes through with the upstream's reset advice.
+    let throttled = native_call(&app, "throttled").await;
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(header_of(&throttled, header::RETRY_AFTER), "7");
+
+    // A 404 on a path that names a resource is that resource's absence.
+    let absent = native_call(&app, "notthere").await;
+    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        header_of(&absent, "x-should-retry".parse().expect("name")),
+        "false"
+    );
+}
+
+#[tokio::test]
+async fn a_native_answer_keeps_the_upstreams_status_and_content_type() {
+    let (app, _captured, _bus) = fixture().await;
+
+    let created = call(
+        &app,
+        "POST",
+        "/providers/fake/native/v1/created",
+        Some("application/json"),
+        br#"{"model":"embed-small","name":"x"}"#,
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert_eq!(
+        header_of(&created, header::CONTENT_TYPE),
+        "application/json"
+    );
+    assert_eq!(
+        body_of(created).await.as_ref(),
+        br#"{"id":"thing_1","object":"thing"}"#
+    );
+
+    let gone = call(
+        &app,
+        "DELETE",
+        "/providers/fake/native/v1/things/gone-1",
+        None,
+        b"",
+    )
+    .await;
+    assert_eq!(gone.status(), StatusCode::NO_CONTENT);
+    assert!(header_of(&gone, header::CONTENT_TYPE).is_empty());
+    assert!(body_of(gone).await.is_empty());
+
+    // A stream is not relayed as it arrives: it is one whole answer.
+    let streamed = call(
+        &app,
+        "POST",
+        "/providers/fake/native/v1/streamed",
+        Some("application/json"),
+        br#"{"model":"embed-small","stream":true}"#,
+    )
+    .await;
+    assert_eq!(streamed.status(), StatusCode::OK);
+    assert_eq!(
+        header_of(&streamed, header::CONTENT_TYPE),
+        "text/event-stream"
+    );
+    assert_eq!(
+        body_of(streamed).await.as_ref(),
+        &b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"[..]
+    );
+}
+
+/// The fixture's provider under client-key auth with one policy key
+/// (`id`, `secret`), and with `embed-small` priced at twice its alias
+/// target's rate when `priced`. The state builds the production
+/// PolicyAdmission from the config's key policies.
+fn keyed_app(
+    base: &str,
+    id: &str,
+    secret: &str,
+    allow_models: &[&str],
+    budget: Option<KeyBudgetConfig>,
+    priced: bool,
+) -> (Router, Arc<RecordingBus>) {
+    let mut config = base_config();
+    config.auth.mode = AuthMode::ClientKeys;
+    config.auth.clients.insert(
+        id.to_owned(),
+        ClientKeySpec::Policy {
+            verifier: phc_of(secret),
+            allow_models: allow_models.iter().map(|glob| (*glob).to_owned()).collect(),
+            allow_providers: vec![],
+            limits: None,
+            budget,
+            windows: Vec::new(),
+        },
+    );
+    let mut provider = provider_config(base);
+    if priced {
+        for (model, price) in [("embed-small", 2), ("text-embedding-3-small", 1)] {
+            provider.pricing.insert(
+                ModelId::new(model),
+                ModelPricing {
+                    input: Decimal::new(price, 6),
+                    output: Decimal::new(price, 6),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let registry = ProviderRegistry::from_providers(vec![provider]).expect("registry builds");
+    let bus = Arc::new(RecordingBus::new());
+    (build_router(state(config, registry, Arc::clone(&bus))), bus)
+}
+
+#[tokio::test]
+async fn native_admission_holds_a_key_to_the_model_the_body_names() {
+    let (base, _captured) = spawn_upstream().await;
+    let (app, bus) = keyed_app(
+        &base,
+        "cheaponly",
+        "cheap-secret",
+        &["cheap-*"],
+        None,
+        false,
+    );
+    let (completions, models) = (
+        "/providers/fake/native/v1/completions",
+        "/providers/fake/native/v1/models",
+    );
+
+    for (model, expected) in [
+        ("cheap-x", StatusCode::OK),
+        ("pricey", StatusCode::FORBIDDEN),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(native_post(completions, "cheaponly.cheap-secret", model))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), expected, "a body naming {model}");
+    }
+
+    let bodiless = app
+        .oneshot(native_get(models, "cheaponly.cheap-secret"))
+        .await
+        .expect("served");
+    assert_eq!(
+        bodiless.status(),
+        StatusCode::FORBIDDEN,
+        "a request naming no model fails closed for a key held to models"
+    );
+
+    // The one call that went through is settled with the answer's usage
+    // and, the model being unpriced, no cost.
+    let settled: Vec<(String, i32, Option<Decimal>)> = bus
+        .snapshot()
+        .iter()
+        .filter_map(|event| match event {
+            ProxyEvent::ResponseCompleted(row) => Some((
+                row.model.requested.clone(),
+                row.usage.input_tokens,
+                row.cost.as_ref().map(|cost| cost.total),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settled, vec![("cheap-x".to_owned(), 5, None)]);
+}
+
+#[tokio::test]
+async fn a_budgeted_key_pays_the_native_answers_usage_at_the_requested_names_price() {
+    let (base, _captured) = spawn_upstream().await;
+    let budget = KeyBudgetConfig {
+        usd_per_day: Decimal::new(1000, 2),
+        unestimatable: UnestimatableCostPolicy::Reject,
+        assumed_max_output_tokens: 4096,
+    };
+    let (app, bus) = keyed_app(&base, "budgeted", "budget-secret", &[], Some(budget), true);
+    let (completions, models) = (
+        "/providers/fake/native/v1/completions",
+        "/providers/fake/native/v1/models",
+    );
+
+    let priced = app
+        .clone()
+        .oneshot(native_post(
+            completions,
+            "budgeted.budget-secret",
+            "embed-small",
+        ))
+        .await
+        .expect("served");
+    assert_eq!(
+        priced.status(),
+        StatusCode::OK,
+        "a priced model under a budget"
+    );
+
+    let unestimated = app
+        .oneshot(native_get(models, "budgeted.budget-secret"))
+        .await
+        .expect("served");
+    assert_eq!(
+        unestimated.status(),
+        StatusCode::PAYMENT_REQUIRED,
+        "a call that names no priced model cannot be estimated: refused"
+    );
+
+    let settled: Vec<(String, i32, Option<Decimal>)> = bus
+        .snapshot()
+        .iter()
+        .filter_map(|event| match event {
+            ProxyEvent::ResponseCompleted(row) => Some((
+                row.model.requested.clone(),
+                row.usage.input_tokens,
+                row.cost.as_ref().map(|cost| cost.total),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        settled,
+        // 5 input tokens at the requested name's price, not the alias
+        // target's.
+        vec![("embed-small".to_owned(), 5, Some(Decimal::new(10, 6)))]
+    );
+}
+
+#[tokio::test]
+async fn native_layer_refusals_use_the_openai_error_shape() {
+    let (base, captured) = spawn_upstream().await;
+    let registry =
+        ProviderRegistry::from_providers(vec![provider_config(&base)]).expect("registry");
+    let mut config = base_config();
+    config.server.endpoint_families.insert(
+        "native".to_owned(),
+        llm_proxy_core::EndpointFamilyConfig {
+            max_body_bytes: 64,
+            request_timeout: Duration::from_secs(30),
+        },
+    );
+    let app = build_router(state(config, registry, Arc::new(RecordingBus::new())));
+
+    let too_large = call(
+        &app,
+        "POST",
+        "/providers/fake/native/v1/completions",
+        Some("application/json"),
+        &[b'x'; 1024],
+    )
+    .await;
+    let wrong_method = call(
+        &app,
+        "OPTIONS",
+        "/providers/fake/native/v1/models",
+        None,
+        b"",
+    )
+    .await;
+    for (response, status) in [
+        (too_large, StatusCode::PAYLOAD_TOO_LARGE),
+        (wrong_method, StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        assert_eq!(response.status(), status);
+        let body: serde_json::Value =
+            serde_json::from_slice(&body_of(response).await).expect("json error");
+        assert!(
+            body.get("type").is_none() && body["error"]["message"].is_string(),
+            "an OpenAI error body, not another dialect's: {body}"
+        );
+    }
+    assert!(captured.lock().await.is_empty());
 }

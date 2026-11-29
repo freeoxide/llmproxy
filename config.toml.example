@@ -100,6 +100,21 @@ margin_tokens = 512
 # enabled = true
 # target = "ollama-upstream"
 
+# A provider's own API (plan 14), for a feature no modelled route carries.
+# In the provider's file, map `native` to an adapter whose endpoint is a
+# base URL: every request under /providers/<name>/native/ then goes to that
+# base with the provider's key on GET, POST, PUT, PATCH and DELETE, its
+# body as sent. The proxy reads the whole answer before it sends any, so a
+# stream arrives in one piece. Startup warns and names the base: the key
+# reaches every path under it. Needs the endpoint-families feature.
+# [provider.adapters.native]
+# protocol = "openai_chat_completions"
+# endpoint = "https://api.openai.com/v1"
+# [provider.routes]
+# native = "native"
+# The route's body limit and timeout are [server.endpoint_families.native],
+# as for any endpoint family.
+
 # Client authentication for proxy routes.
 #
 # mode = "none" (default): no client authentication. Only permitted while

@@ -47,6 +47,12 @@ and batches) are a daemon feature too: build with
 `images_generations`, `files`, `batches`). A provider that routes a
 family in a build without the feature refuses to start.
 
+The same feature carries the `native` route: a provider whose
+`[provider.routes]` maps `native` to an adapter has every request under
+`/providers/{provider}/native/` forwarded to that adapter's `endpoint`, a
+base URL, with the provider's credential. The whole answer is read before
+any of it is sent, so a streamed answer arrives in one piece.
+
 Live integration suites for the replica stores, the MCP gateway and the
 endpoint families ship `#[ignore]`d so the default test run needs no
 servers; set `LLM_PROXY_TEST_REDIS`, `LLM_PROXY_TEST_POSTGRES`,

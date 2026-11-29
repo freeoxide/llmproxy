@@ -157,8 +157,9 @@ mod tests {
 
     #[test]
     fn validate_lists_every_configured_route_kind() {
-        // A provider routing a dialect route and two endpoint families:
-        // all three are listed (and counted), not only chat and messages.
+        // A provider routing a dialect route, two endpoint families and the
+        // native route: all four are listed (and counted), not only chat
+        // and messages.
         let provider: llm_proxy_core::ProviderConfig = toml::from_str::<toml::Table>(
             r#"[provider]
 name = "mixed"
@@ -174,6 +175,7 @@ endpoint = "http://127.0.0.1:9/v1/embeddings"
 responses = "resp"
 embeddings = "embed"
 batches = "embed"
+native = "embed"
 "#,
         )
         .ok()
@@ -185,7 +187,8 @@ batches = "embed"
             vec![
                 ("responses", "resp"),
                 ("embeddings", "embed"),
-                ("batches", "embed")
+                ("batches", "embed"),
+                ("native", "embed")
             ]
         );
     }

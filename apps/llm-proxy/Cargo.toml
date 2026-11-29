@@ -36,8 +36,8 @@ semantic-cache = ["llm-proxy-server/semantic-cache"]
 # listener with its own tokens.
 mcp-gateway = ["dep:llm-proxy-mcp"]
 # The non-chat endpoint families (plan 09 step 7): embeddings, rerank,
-# audio, images, files and batches. Provider routes naming a family
-# refuse to start without it.
+# audio, images, files and batches, and the native route (plan 14).
+# Provider routes naming a family refuse to start without it.
 endpoint-families = ["llm-proxy-server/endpoint-families"]
 
 [dependencies]

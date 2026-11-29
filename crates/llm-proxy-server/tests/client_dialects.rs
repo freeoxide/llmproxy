@@ -338,6 +338,7 @@ mod tests {
                 images_generations: None,
                 files: None,
                 batches: None,
+                native: None,
             },
             model_aliases: HashMap::new(),
             discovery: None,

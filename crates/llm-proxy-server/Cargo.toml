@@ -18,7 +18,8 @@ admin = ["dep:llm-proxy-api", "llm-proxy-storage/sqlite"]
 # [server.semantic_cache] into the engine.
 semantic-cache = ["dep:llm-proxy-semantic-cache"]
 # Non-chat endpoint families (plan 09 step 7): embeddings, rerank, audio,
-# images, files and batch routes.
+# images, files and batch routes. Also the native route (plan 14), a
+# provider's own API below the base URL of the adapter `native` maps.
 endpoint-families = []
 
 [lints]

@@ -82,6 +82,7 @@ pub(crate) fn route_kind_str(kind: ProviderRouteKind) -> &'static str {
         ProviderRouteKind::ImagesGenerations => "images_generations",
         ProviderRouteKind::Files => "files",
         ProviderRouteKind::Batches => "batches",
+        ProviderRouteKind::Native => "native",
     }
 }
 

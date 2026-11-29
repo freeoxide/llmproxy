@@ -60,6 +60,7 @@ Plan headers point to the [research audit](research/audit-2026-11-05/REPORT.md):
 
 ## Completed
 
+- [14. Native passthrough](completed/14-native-passthrough.md)
 - [13. Ollama server API](completed/13-ollama-server.md)
 - [11. Research corrections](completed/11-research-corrections.md)
 - [10. Language bindings](completed/10-bindings.md)

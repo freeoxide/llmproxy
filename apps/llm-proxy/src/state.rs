@@ -667,12 +667,14 @@ pub fn load_registry_with_checks(
         if !configured.is_empty() {
             anyhow::bail!(
                 "providers {} route a non-chat endpoint family (embeddings, rerank, audio, \
-                 images, files or batches) but this build lacks the endpoint-families \
-                 feature; rebuild with --features endpoint-families",
+                 images, files, batches or native) but this build lacks the \
+                 endpoint-families feature; rebuild with --features endpoint-families",
                 configured.join(", ")
             );
         }
     }
+
+    warn_native_routes(&registry);
 
     Ok(registry)
 }
@@ -681,7 +683,7 @@ pub fn load_registry_with_checks(
 #[cfg(not(feature = "endpoint-families"))]
 fn providers_with_family_routes(registry: &ProviderRegistry) -> Vec<String> {
     use llm_proxy_core::ProviderRouteKind as Kind;
-    const FAMILIES: [Kind; 7] = [
+    const FAMILIES: [Kind; 8] = [
         Kind::Embeddings,
         Kind::Rerank,
         Kind::AudioTranscriptions,
@@ -689,6 +691,7 @@ fn providers_with_family_routes(registry: &ProviderRegistry) -> Vec<String> {
         Kind::ImagesGenerations,
         Kind::Files,
         Kind::Batches,
+        Kind::Native,
     ];
     registry
         .iter()
@@ -699,6 +702,31 @@ fn providers_with_family_routes(registry: &ProviderRegistry) -> Vec<String> {
         })
         .map(|provider| provider.name.clone())
         .collect()
+}
+
+/// Emit one warning per provider that maps `native`: the route hands that
+/// provider's credential to every path under the mapped adapter's base
+/// URL. The base is named without its query, which can carry a key.
+pub fn warn_native_routes(registry: &ProviderRegistry) {
+    use llm_proxy_core::provider_config::endpoint_without_query;
+    for provider in registry.iter() {
+        let Some(native) = provider.routes.native.as_deref() else {
+            continue;
+        };
+        let base = provider
+            .adapters
+            .get(native)
+            .map_or("<no such adapter>", |adapter| {
+                endpoint_without_query(&adapter.endpoint)
+            });
+        tracing::warn!(
+            provider = %provider.name,
+            base,
+            "NATIVE ROUTE: every path under this base is forwarded with this provider's own \
+             credential; a vendor that serves account management under the same base exposes \
+             it to every caller that passes client auth"
+        );
+    }
 }
 
 /// Per-provider egress-proxy clients from `[provider.egress]` — also the
@@ -1964,6 +1992,62 @@ path = "usage.db"
             "a non-loopback admin listener must be called out: {captured}"
         );
     }
+
+    fn captured_native_warnings(registry: &ProviderRegistry) -> Vec<u8> {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let layer = build_log_layer(&LogFormat::Json, BufferWriter(std::sync::Arc::clone(&buf)));
+        use tracing_subscriber::layer::SubscriberExt;
+        let subscriber = tracing_subscriber::registry().with(layer);
+        {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            warn_native_routes(registry);
+        }
+        buf.lock().expect("buffer lock not poisoned").clone()
+    }
+
+    #[test]
+    fn a_native_route_is_warned_about_by_provider_and_base_without_its_query() {
+        let vendor = provider_config(
+            r#"[provider]
+name = "vendor"
+api_key = "k"
+auth_style = "bearer"
+[provider.adapters.native]
+protocol = "openai_chat_completions"
+endpoint = "https://api.example.com/v1?key=query-secret-0d1f"
+[provider.routes]
+native = "native"
+"#,
+        );
+        let quiet = provider_config(
+            r#"[provider]
+name = "quiet"
+api_key = "k"
+auth_style = "bearer"
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "https://quiet.example.com/v1/chat/completions"
+[provider.routes]
+chat_completions = "chat"
+"#,
+        );
+        let registry = ProviderRegistry::from_providers(vec![vendor, quiet]).expect("registry");
+        let captured = String::from_utf8(captured_native_warnings(&registry))
+            .expect("captured bytes are UTF-8");
+        assert_eq!(
+            captured.matches("NATIVE ROUTE").count(),
+            1,
+            "one line, for the one provider that maps native: {captured}"
+        );
+        assert!(
+            captured.contains("vendor") && captured.contains("https://api.example.com/v1"),
+            "the provider and its base are named: {captured}"
+        );
+        assert!(
+            !captured.contains("query-secret"),
+            "the base's query can carry a key and stays out: {captured}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2087,6 +2171,58 @@ server_name = "family-refusal"
                 );
             }
             Ok(_) => panic!("family routes must never be silently unserved"),
+        }
+    }
+
+    #[tokio::test]
+    async fn native_routes_need_the_endpoint_families_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            dir.path().join("providers/vendor.toml"),
+            r#"[provider]
+name = "vendor"
+api_key = "k"
+auth_style = "bearer"
+[provider.adapters.native]
+protocol = "openai_chat_completions"
+endpoint = "https://api.example.com/v1"
+[provider.routes]
+native = "native"
+"#,
+        )
+        .unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"[server]
+bind = "127.0.0.1:3461"
+request_timeout = "300s"
+log_level = "info"
+server_name = "native-refusal"
+"#,
+        )
+        .unwrap();
+        let result = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await;
+        // The native route is mounted by the same feature as the families:
+        // without it the route would 404 forever, so startup refuses.
+        #[cfg(feature = "endpoint-families")]
+        assert!(result.is_ok(), "with the feature the native route serves");
+        #[cfg(not(feature = "endpoint-families"))]
+        match result {
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("vendor") && message.contains("endpoint-families"),
+                    "the refusal names the provider and the feature, got: {message}"
+                );
+            }
+            Ok(_) => panic!("a native route must never be silently unserved"),
         }
     }
 
