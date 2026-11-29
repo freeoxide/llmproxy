@@ -58,6 +58,25 @@ fn upstream_always_ok() -> Router {
     )
 }
 
+/// The always-ok upstream, counting the requests that actually arrive, so a
+/// test can assert a refusal happened before any egress.
+fn upstream_always_ok_counting(arrivals: Arc<AtomicUsize>) -> Router {
+    Router::new().route(
+        "/{*path}",
+        post(move || {
+            let arrivals = Arc::clone(&arrivals);
+            async move {
+                arrivals.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":4}}"#,
+                )
+            }
+        }),
+    )
+}
+
 fn upstream_always_500() -> Router {
     Router::new().route(
         "/{*path}",
@@ -329,6 +348,7 @@ fn fake_auth_config() -> llm_proxy_core::AuthConfig {
             },
         )]),
         admin: None,
+        legacy_bare_tokens: false,
     }
 }
 
@@ -722,6 +742,131 @@ async fn a_streaming_pool_failover_respects_the_serving_members_concurrency_cap(
     first.await.expect("held request joins");
 }
 
+/// A request from a named caller — the pool tests use "anonymous", but the
+/// budget rules key on the caller.
+fn pool_request_from(route: &str, caller: &str, request_id: &str) -> EngineRequest {
+    let mut core = core_request("claude-sonnet-4-6");
+    if let Some(message) = core.messages.first_mut()
+        && let Some(CoreContent::Text { text, .. }) = message.content.first_mut()
+    {
+        *text = format!("hello {request_id}");
+    }
+    EngineRequest::new(
+        route,
+        ProviderRouteKind::Messages,
+        ClientDialect::Anthropic,
+        core,
+        InboundRequest {
+            auth: None,
+            headers: Default::default(),
+            wire: ClientWireRequest::new(
+                ClientWireFormat::AnthropicMessages,
+                serde_json::json!({}),
+            ),
+        },
+    )
+    .with_request_id(request_id)
+    .with_caller(caller.to_owned())
+    .with_body_hash(format!("hash-{request_id}"))
+}
+
+/// Fix 05-7 end to end: the failover ladder re-prices the budget
+/// reservation at the member it moves to. The pricey member's estimate
+/// alone would breach the budget, so the ladder refuses it (402) instead
+/// of serving — and settling — above the budget; the failed request
+/// charged nothing, which a follow-up cheap request proves by fitting.
+#[tokio::test]
+async fn a_failover_to_a_pricier_member_never_settles_above_the_budget() {
+    let failing = spawn_upstream(upstream_always_500()).await;
+    let ok = spawn_upstream(upstream_always_ok()).await;
+    let ok_two = spawn_upstream(upstream_always_ok()).await;
+
+    let mut cheap = pool_member("cheap", failing, None);
+    cheap.pricing.insert(
+        llm_proxy_core::ModelId::new("claude-sonnet-4-6"),
+        llm_proxy_core::ModelPricing {
+            input: "0.00001".parse().expect("decimal"),
+            output: "0.00001".parse().expect("decimal"),
+            ..llm_proxy_core::ModelPricing::default()
+        },
+    );
+    let mut pricey = pool_member("pricey", ok, None);
+    pricey.pricing.insert(
+        llm_proxy_core::ModelId::new("claude-sonnet-4-6"),
+        llm_proxy_core::ModelPricing {
+            input: "0.001".parse().expect("decimal"),
+            output: "0.001".parse().expect("decimal"),
+            ..llm_proxy_core::ModelPricing::default()
+        },
+    );
+    let mut cheap_direct = pool_member("cheap-direct", ok_two, None);
+    cheap_direct.pricing = cheap.pricing.clone();
+
+    let registry = ProviderRegistry::from_parts(
+        vec![cheap, pricey, cheap_direct],
+        vec![PoolConfig {
+            name: "pooled".to_owned(),
+            members: vec!["cheap".to_owned(), "pricey".to_owned()],
+            retry: RetryConfig {
+                max_attempts: 1,
+                backoff: Duration::from_millis(5),
+                cooldown: Duration::ZERO,
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            affinity: Default::default(),
+            health: Default::default(),
+        }],
+    )
+    .expect("registry with pool");
+    let auth = llm_proxy_core::AuthConfig {
+        mode: llm_proxy_core::AuthMode::ClientKeys,
+        clients: HashMap::from([(
+            "laptop".to_owned(),
+            ClientKeySpec::Policy {
+                verifier: secrecy::SecretString::from("$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"),
+                allow_models: Vec::new(),
+                allow_providers: Vec::new(),
+                limits: None,
+                budget: Some(KeyBudgetConfig {
+                    usd_per_day: "0.004".parse().expect("decimal"),
+                    unestimatable: llm_proxy_core::UnestimatableCostPolicy::Reject,
+                    assumed_max_output_tokens: 5,
+                }),
+            },
+        )]),
+        admin: None,
+        legacy_bare_tokens: false,
+    };
+    let admission = Arc::new(PolicyAdmission::from_config(&auth, &registry));
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+        .build()
+        .expect("engine");
+
+    let error = engine
+        .execute(pool_request_from("pooled", "laptop", "failover-budget"))
+        .await
+        .expect_err("the pricey member alone would breach the budget");
+    let EngineError::RetryExhausted { last, .. } = &error else {
+        panic!("expected an exhausted ladder, got {error:?}");
+    };
+    assert!(
+        matches!(**last, EngineError::BudgetExhausted { .. }),
+        "the ladder's last error is the budget refusal, got {last:?}"
+    );
+    assert_eq!(error.status_code(), 402);
+
+    // The failed ladder settled nothing above the budget: a cheap request
+    // from the same key still fits.
+    engine
+        .execute(pool_request_from("cheap-direct", "laptop", "after-refusal"))
+        .await
+        .expect("the budget still holds the cheap estimate");
+}
+
 #[tokio::test]
 async fn per_key_allowlists_are_enforced_through_the_engine() {
     let ok = spawn_upstream(upstream_always_ok()).await;
@@ -760,6 +905,51 @@ async fn per_key_allowlists_are_enforced_through_the_engine() {
         .execute(engine_request("someone-else", "gpt-4o"))
         .await
         .expect("keys without a policy are unrestricted");
+}
+
+/// Fix 05-11: a models-restricted key sending a request with no identifiable
+/// model — empty `requested` and, with no alias configured, an empty resolved
+/// upstream model — fails closed with 403 before any upstream call, the
+/// engine-level twin of
+/// [`allowlists_fail_closed_without_an_identifiable_model`]
+/// (`src/admission.rs`).
+#[tokio::test]
+async fn a_restricted_key_with_no_identifiable_model_is_refused_403_without_an_upstream_call() {
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    let upstream = spawn_upstream(upstream_always_ok_counting(Arc::clone(&arrivals))).await;
+    let registry =
+        ProviderRegistry::from_providers(vec![provider(upstream, None)]).expect("registry");
+    let mut keys = HashMap::new();
+    keys.insert(
+        "scoped".to_owned(),
+        KeyPolicy {
+            allow_models: vec!["claude-*".to_owned()],
+            allow_providers: vec!["fake".to_owned()],
+            ..KeyPolicy::default()
+        },
+    );
+    let admission = Arc::new(PolicyAdmission::new(keys, HashMap::new(), HashMap::new()));
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+        .build()
+        .expect("engine");
+
+    let error = engine
+        .execute(engine_request("scoped", ""))
+        .await
+        .expect_err("a restricted key with no identifiable model fails closed");
+    assert!(
+        matches!(error, EngineError::Forbidden(ref message) if message.contains("names none")),
+        "got {error:?}"
+    );
+    assert_eq!(error.status_code(), 403);
+    assert_eq!(
+        arrivals.load(Ordering::SeqCst),
+        0,
+        "the refusal must happen before any upstream call"
+    );
 }
 
 /// An admission that counts reservations, for the cache-hit rule.
@@ -854,15 +1044,21 @@ async fn cache_hits_never_reserve_and_are_recorded_as_hits() {
     assert_eq!(hits, 1, "the hit is recorded as a hit on its ledger row");
 }
 
-/// Records every settlement the engine hands to admission: what a budget
-/// would be charged.
+/// Records every reservation and settlement the engine hands to admission:
+/// what a budget would be charged.
 #[derive(Debug, Default)]
 struct SettlementLog {
+    reserves: AtomicUsize,
     settled: std::sync::Mutex<Vec<(bool, Option<Usage>, Option<Cost>)>>,
 }
 
 #[async_trait]
 impl Admission for SettlementLog {
+    async fn reserve(&self, _claim: &AdmissionClaim<'_>) -> Result<AdmissionTicket, EngineError> {
+        self.reserves.fetch_add(1, Ordering::SeqCst);
+        Ok(AdmissionTicket::default())
+    }
+
     fn settle(&self, _ticket: &AdmissionTicket, outcome: &AdmissionOutcome<'_>) {
         self.settled.lock().expect("settlement log").push((
             outcome.succeeded,
@@ -995,5 +1191,106 @@ async fn a_guard_rejected_stream_prefix_still_charges_what_the_provider_billed()
             .as_deref(),
         Some("0.0008"),
         "priced at the member's 0.0001 per token"
+    );
+}
+
+/// A pre-call guard that refuses any request whose text carries the marker
+/// (mirrors `BlockSecretText` in `open_provider_set.rs`).
+#[derive(Debug)]
+struct RejectMarkedRequest;
+
+#[async_trait]
+impl Guard for RejectMarkedRequest {
+    async fn inspect_request(&self, request: &CoreRequest) -> Result<GuardDecision, EngineError> {
+        let marked = request.messages.iter().any(|message| {
+            message.content.iter().any(|content| {
+                matches!(content, CoreContent::Text { text, .. } if text.contains("forbidden-marker"))
+            })
+        });
+        if marked {
+            Ok(GuardDecision::Reject(
+                "request rejected by test guard".to_owned(),
+            ))
+        } else {
+            Ok(GuardDecision::Allow)
+        }
+    }
+}
+
+fn marked_engine_request(request_id: &str, stream: bool) -> EngineRequest {
+    let mut core = core_request("claude-sonnet-4-6");
+    if let Some(message) = core.messages.first_mut()
+        && let Some(CoreContent::Text { text, .. }) = message.content.first_mut()
+    {
+        *text = "hello forbidden-marker".to_owned();
+    }
+    core.stream = stream;
+    EngineRequest::new(
+        "fake",
+        ProviderRouteKind::Messages,
+        ClientDialect::Anthropic,
+        core,
+        InboundRequest {
+            auth: None,
+            headers: Default::default(),
+            wire: ClientWireRequest::new(
+                ClientWireFormat::AnthropicMessages,
+                serde_json::json!({}),
+            ),
+        },
+    )
+    .with_request_id(request_id)
+    .with_caller("anonymous")
+    .with_body_hash(format!("hash-{request_id}"))
+}
+
+#[tokio::test]
+async fn a_guard_refused_stream_reserves_then_refunds() {
+    // Behaviour parity with the non-streaming path: the pre-call guards run
+    // after the budget reservation, so a guard-refused request counts toward
+    // rpm/rpd exactly as a guard-refused non-streaming one does today — and
+    // the reservation is refunded with no usage charged.
+    let ok = spawn_upstream(upstream_always_ok()).await;
+    let registry = ProviderRegistry::from_providers(vec![provider(ok, None)]).expect("registry");
+    let log = Arc::new(SettlementLog::default());
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&log) as Arc<dyn Admission>)
+        .guard(Arc::new(RejectMarkedRequest) as Arc<dyn Guard>)
+        .build()
+        .expect("engine");
+
+    let error = engine
+        .execute_stream(marked_engine_request("marked-stream", true))
+        .await
+        .expect_err("the guard refuses the request");
+    assert!(
+        matches!(error, EngineError::InvalidRequest(ref message) if message.contains("guard")),
+        "got {error:?}"
+    );
+    assert_eq!(
+        log.reserves.load(Ordering::SeqCst),
+        1,
+        "the stream reserves before the guards refuse it"
+    );
+    assert_eq!(
+        log.settled.lock().expect("settlement log").as_slice(),
+        [(false, None, None)],
+        "the refusal refunds its reservation with no usage charged"
+    );
+
+    // Parity: a non-streaming refusal produces the identical log.
+    log.reserves.store(0, Ordering::SeqCst);
+    log.settled.lock().expect("settlement log").clear();
+    let error = engine
+        .execute(marked_engine_request("marked", false))
+        .await
+        .expect_err("the guard refuses the request");
+    assert!(matches!(error, EngineError::InvalidRequest(_)));
+    assert_eq!(log.reserves.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        log.settled.lock().expect("settlement log").as_slice(),
+        [(false, None, None)]
     );
 }

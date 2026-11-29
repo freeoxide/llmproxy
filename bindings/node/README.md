@@ -17,48 +17,20 @@ toolchain is needed at install time:
 npm install @freeoxide/llm-proxy
 ```
 
-The local build produces the Linux binary
-(`llm-proxy.linux-x64-gnu.node`). A Windows x64 binary
-(`llm-proxy.win32-x64-gnu.node`) is produced by mingw-w64 cross-compilation:
-the napi import library is generated from the official `node.exe` exports
-(objdump export table -> dlltool), then
+The main package ships the loader (`binding.js`/`binding.d.ts`) and declares
+one optional dependency per supported platform
+(`@freeoxide/llm-proxy-<platform>`, listed in `package.json`); npm installs
+only the one matching the running platform, and the loader requires from it
+when no binary sits next to the package. Every platform binary is built in
+CI by `.github/workflows/node-binaries.yml` (darwin x64/arm64, Linux
+x64/arm64-gnu, Linux x64-musl, Windows x64/arm64-msvc); the native Linux,
+Windows and macOS legs run the contract suite against the built binaries,
+and a final clean-install job removes every Rust toolchain from the runner,
+packs the main package and its platform package and installs both from
+local tarballs with no compiler on PATH.
 
-    RUSTC_WRAPPER= LIBNODE_PATH=<dir with libnode.dll> \
-      cargo build --release --target x86_64-pc-windows-gnu
-
-(`RUSTC_WRAPPER=` disables the host's rustc cache, which does not handle
-cross-compiler names.) The Windows binary links against `node.exe`'s
-`napi_*` exports; `index.js` falls back to it when the generated loader's
-msvc-first path finds no msvc binary (official node.exe is MSVC-built, and
-the gnu binary loads there too — the napi boundary is a plain C ABI).
-Run-verified under wine 10.0 with the official node-v20.19.2 win-x64
-`node.exe`:
-
-    wine <node.exe> test/bindings.test.js   # 13/13 with llm-proxy.win32-x64-gnu.node
-
-An msvc binary (`llm-proxy.win32-x64-msvc.node`) is produced by cargo-xwin
-cross-compilation (the msvc CRT and Windows-SDK libraries are fetched from
-Microsoft; no node import library is needed, because on msvc the napi
-symbols resolve dynamically from the host `node.exe` at load):
-
-    RUSTC_WRAPPER= cargo xwin build --release --target x86_64-pc-windows-msvc
-    # llm_proxy_node.dll -> llm-proxy.win32-x64-msvc.node
-
-Run-verified the same way: 13/13 with only the msvc binary present, 13/13
-with both Windows binaries present, and 13/13 through the `index.js` gnu
-fallback.
-
-A macOS binary (`llm-proxy.darwin-universal.node`) is produced by zig
-cross-compilation — `RUSTC_WRAPPER= cargo zigbuild --release --target
-universal2-apple-darwin`, then the resulting `libllm_proxy_node.dylib` is
-copied under its loader name (zig supplies the macOS libc stubs; `llvm-lipo`
-as `lipo` merges the x86_64 and arm64 slices). Statically verified: a fat
-`x86_64 + arm64` Mach-O whose undefined `napi_*` symbols resolve from the
-host node at load (`-undefined dynamic_lookup`) and which links only system
-libraries. macOS runs happen in CI: the `bindings-macos` job builds the
-universal binary on a macOS runner, runs the full contract suite against it
-and installs the packed tarball into a scratch project with no Rust
-toolchain.
+The package requires Node >= 18 (`engines` in `package.json`; the suite
+runs on `node --test`, which needs 18).
 
 ## Use
 
@@ -102,6 +74,10 @@ Dialect names: `anthropic_messages`, `openai_chat_completions`,
 
 Failures throw `ProxyError` with `kind`, `status`, `message`,
 `retryAfterSeconds` and `shouldRetry`.
+
+recorded usage rows are kept in memory for the life of the process; drain
+with `usageEvents()` periodically, or leave `record_usage` off in
+long-running services.
 
 ## Build and test
 

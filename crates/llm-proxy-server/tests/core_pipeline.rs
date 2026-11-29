@@ -255,7 +255,7 @@ mod tests {
             app_config,
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -263,6 +263,7 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
     }
 
     fn state_with_anthropic_provider(mock_endpoint: &str) -> AppState {
@@ -1097,6 +1098,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openai_client_prompt_tokens_include_cache_tokens() {
+        let upstream = serde_json::to_vec(&json!({
+            "id": "msg_cached",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "Hello from mock!" }],
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cache_read_input_tokens": 5,
+                "cache_creation_input_tokens": 10
+            }
+        }))
+        .unwrap();
+        let mock_url = spawn_mock_server(upstream, "application/json").await;
+        let state = state_with_openai_chat_client_anthropic_upstream(&mock_url);
+        let app = build_router(state);
+
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }],
+            "max_tokens": 64
+        });
+        let resp = app
+            .oneshot(openai_chat_request(&body.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let out: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        // 100 uncached input + 5 cache read + 10 cache creation.
+        assert_eq!(
+            out["usage"]["prompt_tokens"], 115,
+            "prompt_tokens must include cached prompt tokens: {out}"
+        );
+        assert_eq!(out["usage"]["prompt_cache_hit_tokens"], 5);
+    }
+
+    #[tokio::test]
     async fn openai_client_without_include_usage_gets_no_usage_chunk() {
         let mock_url = spawn_mock_openai_chat_usage_after_finish_stream().await;
         let state = state_with_openai_chat_provider(&mock_url);
@@ -1412,7 +1460,7 @@ mod tests {
             app_config,
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -1420,6 +1468,7 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
         .with_event_bus(Arc::<RecordingBus>::clone(&bus));
         let app = build_router(state);
 
@@ -1603,6 +1652,89 @@ mod tests {
                 .unwrap()
                 .contains("Hello from OpenAI mock!"),
             "response should contain translated OpenAI text"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_encode_failure_returns_500_and_keeps_the_completed_row() {
+        use std::sync::Arc;
+
+        use llm_proxy_storage::{ProxyEvent, RecordingBus};
+
+        // OpenAI Chat upstream whose assistant message refuses and carries no
+        // content: the decode yields a `CoreContent::Refusal` block, which the
+        // Anthropic client encoder rejects (`encode_response` -> Encode
+        // error), after the engine has already settled the completed row.
+        let upstream = serde_json::to_vec(&json!({
+            "id": "chatcmpl-refusal",
+            "object": "chat.completion",
+            "created": 12345,
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "refusal": "I cannot answer that."
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15
+            }
+        }))
+        .unwrap();
+        let mock_url = spawn_mock_server(upstream, "application/json").await;
+        let bus = Arc::new(RecordingBus::new());
+        let state = state_with_openai_chat_provider(&mock_url)
+            .with_event_bus(Arc::<RecordingBus>::clone(&bus));
+        let app = build_router(state);
+
+        let body = make_messages_body("gpt-4o", false);
+        let resp = app.oneshot(messages_request(&body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let resp_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp_body["type"], "error");
+        assert_eq!(resp_body["error"]["type"], "api_error");
+        assert_eq!(resp_body["error"]["message"], "internal server error");
+
+        let request_id = bus
+            .snapshot()
+            .iter()
+            .find_map(|e| match e {
+                ProxyEvent::RequestReceived(r) => Some(r.request_id.clone()),
+                _ => None,
+            })
+            .expect("the engine must record the received request");
+        let events = bus.snapshot();
+        let completed: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProxyEvent::ResponseCompleted(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completed.len(),
+            1,
+            "the settled upstream response must keep exactly one completed row: {events:?}"
+        );
+        assert_eq!(
+            completed[0].request_id, request_id,
+            "the completed row must belong to this request: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ProxyEvent::ResponseFailed(f) if f.request_id == request_id)),
+            "a client re-encode failure must not write a failed row: {events:?}"
         );
     }
 
@@ -1859,6 +1991,120 @@ mod tests {
         );
     }
 
+    /// With every opt-in off, the persisted SQLite ledger must carry no
+    /// prompt or response bytes: a full router request is driven through a
+    /// real `SqliteEventBus` and the raw file bytes (plus WAL/SHM sidecars)
+    /// are scanned, while at least one `requests` row proves the scan
+    /// covered stored data.
+    #[tokio::test]
+    async fn the_sqlite_ledger_never_contains_prompt_or_response_text() {
+        use std::path::PathBuf;
+
+        use llm_proxy_storage::{
+            EventBus, RequestFilter, RetentionPolicy, SqliteEventBus, UsageReader,
+        };
+
+        const PROMPT_MARKER: &str = "SECRET-PROMPT-ZQ7";
+        const REPLY_MARKER: &str = "SECRET-REPLY-ZQ7";
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("usage.db");
+        let bus = Arc::new(
+            SqliteEventBus::open(
+                &db,
+                RetentionPolicy {
+                    max_age: None,
+                    max_rows: None,
+                    prune_every: Duration::from_secs(3600),
+                },
+            )
+            .expect("ledger opens"),
+        );
+
+        let upstream_reply = json!({
+            "id": "msg_secretreply",
+            "type": "message",
+            "role": "assistant",
+            "content": [{
+                "type": "text",
+                "text": format!("upstream says {REPLY_MARKER}")
+            }],
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        });
+        let mock_url = spawn_mock_server(
+            serde_json::to_vec(&upstream_reply).expect("reply serializes"),
+            "application/json",
+        )
+        .await;
+        let state = state_with_anthropic_provider(&mock_url)
+            .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
+        let app = build_router(state);
+
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{
+                "role": "user",
+                "content": format!("tell me about {PROMPT_MARKER}")
+            }],
+            "max_tokens": 64,
+            "stream": false
+        })
+        .to_string();
+        let resp = app
+            .oneshot(messages_request(&body))
+            .await
+            .expect("request runs");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body reads");
+        let client_text = String::from_utf8_lossy(&bytes);
+        assert!(
+            client_text.contains(REPLY_MARKER),
+            "control: the client must actually receive the reply marker: {client_text}"
+        );
+
+        // Close drains the writer queue into the file before any byte is
+        // read, so the scan cannot race a pending batch.
+        let closer = Arc::clone(&bus);
+        tokio::task::spawn_blocking(move || closer.close())
+            .await
+            .expect("close joins");
+
+        let mut raw = Vec::new();
+        for suffix in ["", "-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", db.display()));
+            if let Ok(ledger_bytes) = std::fs::read(&sidecar) {
+                raw.extend_from_slice(&ledger_bytes);
+            }
+        }
+        assert!(!raw.is_empty(), "the ledger file must exist on disk");
+        let ledger_text = String::from_utf8_lossy(&raw);
+        assert!(
+            !ledger_text.contains(PROMPT_MARKER),
+            "prompt bytes leaked into the raw ledger bytes"
+        );
+        assert!(
+            !ledger_text.contains(REPLY_MARKER),
+            "response bytes leaked into the raw ledger bytes"
+        );
+
+        let page = UsageReader::new(&db)
+            .requests(RequestFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("ledger reads back");
+        assert!(
+            !page.rows.is_empty(),
+            "the run must persist at least one requests row for the scan to be meaningful"
+        );
+    }
+
     #[tokio::test]
     async fn priced_provider_attaches_cost_to_response_completed() {
         use std::sync::Arc;
@@ -1997,6 +2243,7 @@ mod tests {
             mode: llm_proxy_core::AuthMode::ClientKeys,
             clients,
             admin: None,
+            legacy_bare_tokens: false,
         })
         .expect("valid client auth")
     }
@@ -2073,7 +2320,7 @@ mod tests {
             .method("POST")
             .uri("/providers/mock-provider/v1/messages")
             .header("content-type", "application/json")
-            .header("authorization", "bearer sekrit-token")
+            .header("authorization", "bearer laptop.sekrit-token")
             .body(Body::from(make_messages_body("claude-sonnet-4-6", false)))
             .unwrap();
         let resp = app.oneshot(request).await.unwrap();
@@ -2848,14 +3095,15 @@ mod tests {
             },
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             BuildInfo {
                 name: "test",
                 version: "0.0.0",
                 target: "test",
                 git_sha: "test",
             },
-        );
+        )
+        .expect("app state");
         let app = build_router(state);
 
         let body1 = json!({
@@ -3223,6 +3471,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_result_with_undecodable_nested_block_returns_400() {
+        let mock_url = spawn_mock_anthropic_non_stream().await;
+        let state = state_with_anthropic_provider(&mock_url);
+        let app = build_router(state);
+
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tu_1",
+                    "content": [
+                        { "type": "text", "text": "ok" },
+                        { "type": "tool_use", "name": "no_id" }
+                    ]
+                }]
+            }],
+            "max_tokens": 64
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/providers/mock-provider/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp_body["type"], "error");
+        assert_eq!(resp_body["error"]["type"], "invalid_request_error");
+        assert!(
+            resp_body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("tool_result content")),
+            "error body should name tool_result content, got {resp_body}"
+        );
+    }
+
+    #[tokio::test]
     async fn provider_messages_route_works() {
         let mock_url = spawn_mock_anthropic_non_stream().await;
         let state = state_with_anthropic_provider(&mock_url);
@@ -3346,7 +3639,7 @@ mod tests {
             },
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -3354,6 +3647,7 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
     }
 
     #[tokio::test]
@@ -3593,7 +3887,7 @@ mod tests {
             app_config,
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -3601,6 +3895,7 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
     }
 
     async fn spawn_mock_anthropic_leading_error_stream() -> String {
@@ -3757,7 +4052,7 @@ mod tests {
 
         let first = app
             .clone()
-            .oneshot(authorized_messages_request("first-token", &body))
+            .oneshot(authorized_messages_request("laptop.first-token", &body))
             .await
             .unwrap();
         assert_eq!(first.status(), StatusCode::OK);
@@ -3766,7 +4061,7 @@ mod tests {
 
         let old = app
             .clone()
-            .oneshot(authorized_messages_request("first-token", &body))
+            .oneshot(authorized_messages_request("laptop.first-token", &body))
             .await
             .unwrap();
         assert_eq!(
@@ -3775,7 +4070,7 @@ mod tests {
             "the old token must stop authenticating after the swap"
         );
         let new = app
-            .oneshot(authorized_messages_request("second-token", &body))
+            .oneshot(authorized_messages_request("laptop.second-token", &body))
             .await
             .unwrap();
         assert_eq!(new.status(), StatusCode::OK);
@@ -3809,6 +4104,7 @@ mod tests {
             mode: llm_proxy_core::AuthMode::ClientKeys,
             clients,
             admin: None,
+            legacy_bare_tokens: false,
         };
         Arc::new(llm_proxy_engine::PolicyAdmission::over_config_backend(
             &auth, registry, backend,
@@ -3840,7 +4136,7 @@ mod tests {
 
         let allowed = app
             .clone()
-            .oneshot(authorized_messages_request("sekrit-token", &body))
+            .oneshot(authorized_messages_request("laptop.sekrit-token", &body))
             .await
             .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
@@ -3860,13 +4156,96 @@ mod tests {
         );
 
         let refused = app
-            .oneshot(authorized_messages_request("sekrit-token", &body))
+            .oneshot(authorized_messages_request("laptop.sekrit-token", &body))
             .await
             .unwrap();
         assert_eq!(
             refused.status(),
             StatusCode::FORBIDDEN,
             "the swapped-in allowlist must refuse the model the running engine serves"
+        );
+    }
+
+    /// A rules swap that tightens a key's allowlist also cuts the key off
+    /// from the answers the running engine already stored for it: the
+    /// allowlist verdict runs ahead of the response cache, so the request
+    /// that was a cache hit a moment ago is refused, not served.
+    #[tokio::test]
+    async fn a_tightened_allowlist_refuses_a_request_the_cache_was_serving() {
+        use llm_proxy_storage::{ProxyEvent, RecordingBus};
+
+        let mock_url = spawn_mock_anthropic_non_stream().await;
+        let bus = Arc::new(RecordingBus::new());
+        let state = state_with_provider_edited(
+            &mock_url,
+            "anthropic_messages",
+            "messages",
+            "claude-sonnet-4-6",
+            HashMap::new(),
+            |config| {
+                config.server.cache = llm_proxy_core::ResponseCacheConfig {
+                    enabled: true,
+                    ttl: Duration::from_secs(60),
+                    max_entries: 16,
+                };
+            },
+        )
+        .with_event_bus(Arc::<RecordingBus>::clone(&bus));
+        let registry = state.providers();
+        let backend: Arc<dyn llm_proxy_engine::AdmissionBackend> =
+            Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
+        let pair = Arc::new(llm_proxy_server::SwappingAuthPair::new(
+            Arc::new(client_auth_for("laptop", "sekrit-token")),
+            admission_for("laptop", Vec::new(), None, Arc::clone(&backend), &registry),
+        ));
+        let state = state.with_auth_pair(Arc::clone(&pair));
+        let app = build_router(state);
+        let body = make_messages_body("claude-sonnet-4-6", false);
+        let cache_hits = || {
+            bus.snapshot()
+                .into_iter()
+                .filter(
+                    |event| matches!(event, ProxyEvent::ResponseCompleted(row) if row.cache_hit),
+                )
+                .count()
+        };
+
+        // Fill the cache, then show the stored answer is what gets served.
+        for _ in 0..2 {
+            let served = app
+                .clone()
+                .oneshot(authorized_messages_request("laptop.sekrit-token", &body))
+                .await
+                .unwrap();
+            assert_eq!(served.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            cache_hits(),
+            1,
+            "the second identical request is served from the cache"
+        );
+
+        pair.replace_admission(admission_for(
+            "laptop",
+            vec!["other-*".to_owned()],
+            None,
+            backend,
+            &registry,
+        ));
+
+        let refused = app
+            .oneshot(authorized_messages_request("laptop.sekrit-token", &body))
+            .await
+            .unwrap();
+        assert_eq!(
+            refused.status(),
+            StatusCode::FORBIDDEN,
+            "the tightened allowlist must beat the answer cached before the swap"
+        );
+        assert_eq!(
+            cache_hits(),
+            1,
+            "the refused request is not recorded as a served copy"
         );
     }
 
@@ -3896,7 +4275,7 @@ mod tests {
 
         let first = app
             .clone()
-            .oneshot(authorized_messages_request("sekrit-token", &body))
+            .oneshot(authorized_messages_request("laptop.sekrit-token", &body))
             .await
             .unwrap();
         assert_eq!(first.status(), StatusCode::OK, "rpd of 1 admits one");
@@ -3910,7 +4289,7 @@ mod tests {
         ));
 
         let second = app
-            .oneshot(authorized_messages_request("sekrit-token", &body))
+            .oneshot(authorized_messages_request("laptop.sekrit-token", &body))
             .await
             .unwrap();
         assert_eq!(
@@ -3958,7 +4337,7 @@ mod tests {
         // Sanity: generation one serves one-token under permissive rules.
         let served = app
             .clone()
-            .oneshot(authorized_messages_request("one-token", &body))
+            .oneshot(authorized_messages_request("laptop.one-token", &body))
             .await
             .unwrap();
         assert_eq!(served.status(), StatusCode::OK);
@@ -3970,11 +4349,14 @@ mod tests {
                 ("one-token", permissive(), StatusCode::OK)
             };
             pair.replace(Arc::new(client_auth_for("laptop", token)), rules);
+            // The config stores a verifier of the bare secret; the wire
+            // token is that secret prefixed with the key id.
             let other_token = if swap % 2 == 0 {
-                "one-token"
+                "laptop.one-token"
             } else {
-                "two-token"
+                "laptop.two-token"
             };
+            let fresh_token = format!("laptop.{token}");
 
             // The previous generation's token is already unknown to the
             // new authenticator — 401, never authenticated-under-old and
@@ -3996,7 +4378,7 @@ mod tests {
             // halves were one swap apart.
             let fresh = app
                 .clone()
-                .oneshot(authorized_messages_request(token, &body))
+                .oneshot(authorized_messages_request(&fresh_token, &body))
                 .await
                 .unwrap();
             assert_eq!(

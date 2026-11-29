@@ -13,6 +13,7 @@ What the proxy stores, where, and for how long. Prompts and responses are
 | Response bytes | No | — | — |
 | Body digests | SHA-256 of the raw request body, on ledger rows | with the row | with the row |
 | Caller identity | Key id or `"anonymous"`, on ledger rows | with the row | with the row |
+| Startup seed of day budgets and rpd | No — reads today's ledger rows back into memory, nothing new stored | read-only from the ledger | none |
 
 The ledger never carries prompt or response content: rows hold digests,
 token counts, costs, model names and error kinds. A test
@@ -29,10 +30,14 @@ asserts that no recorded row contains prompt or response text.
   flight (single-flight) but never stored.
 - **Where:** in process memory. Nothing is written to disk. A restart
   empties it.
-- **Retention:** `ttl` (default 10m) from storage; at most `max_entries`
-  (default 1000), oldest stored evicted first.
+- **Retention:** `ttl` (default 10m) from the moment it is stored (when the
+  response completes); at most `max_entries` (default 1000), oldest stored
+  evicted first.
 - **Served to:** the same caller only. Keys include the caller identity, so
-  one caller's stored response is never returned to another.
+  one caller's stored response is never returned to another. Under
+  `auth.mode = "none"` every request is the `anonymous` caller, so these
+  stores are shared by all clients of that (loopback-only) listener; use
+  client keys to separate callers.
 
 ### `Idempotency-Key` replay — `[server.idempotency] enabled = true`
 
@@ -46,6 +51,10 @@ asserts that no recorded row contains prompt or response text.
   most `max_entries` (default 1000) completed outcomes, oldest completed
   evicted first. Failed requests are not stored — their key is released so a
   retry executes.
+- **Served to:** the caller that stored the outcome, replayed on a retry
+  carrying the same key. Under `auth.mode = "none"` every request is the
+  `anonymous` caller, so these stores are shared by all clients of that
+  (loopback-only) listener; use client keys to separate callers.
 - **While in flight:** the first request holds the key; a concurrent request
   with the same key gets 409 until it finishes. Nothing is stored for the
   conflict itself.
@@ -68,8 +77,10 @@ asserts that no recorded row contains prompt or response text.
 
 - **Stores:** nothing. It edits outgoing request bytes (strips configured
   volatile pointers, optionally injects cache markers) at the provider
-  edge. It reads `[provider.prompt_cache]` from config; no request or
-  response data is retained.
+  edge. Markers are injected only into array-form `system`/`content`; a
+  request whose `system` or message `content` is a plain string is passed
+  through untouched. It reads `[provider.prompt_cache]` from config; no
+  request or response data is retained.
 
 ## Opt-in stores from the optional crates (plan 09)
 
@@ -81,16 +92,25 @@ feature off, nothing it would store exists anywhere.
 
 - **Stores:** per caller, the embedding of each cached prompt and the
   complete non-streaming response it produced, bucketed by caller,
-  provider and model. Streaming responses are never stored (a streaming
-  lookup misses).
+  provider, model and request shape. The bucket key additionally carries
+  the request's tool definitions, tool choice, sampling parameters,
+  provider hints, route kind and message roles, so only requests of the
+  same shape share a stored response. Requests containing any non-text
+  content (images, documents, audio, tool use or results) are never
+  cached and never served. Streaming responses are never stored (a
+  streaming lookup misses).
 - **Where:** in process memory. Nothing is written to disk; a restart
   empties it.
-- **Retention:** `ttl` (default 10m) from storage; at most `max_entries`
-  (default 256) per caller, oldest evicted first.
+- **Retention:** `ttl` (default 10m) from the moment it is stored (when the
+  response completes); at most `max_entries` (default 256) per caller,
+  oldest evicted first.
 - **Served to:** the same caller only — the caller is part of the bucket
   key, so one caller's stored response is never returned to another. A
   stored prompt must reach the `threshold` cosine similarity (default
-  0.95) to be served; `1.0` behaves like an exact cache.
+  0.95) to be served; `1.0` behaves like an exact cache. Under
+  `auth.mode = "none"` every request is the `anonymous` caller, so these
+  stores are shared by all clients of that (loopback-only) listener; use
+  client keys to separate callers.
 - **Note:** the default embedder is offline and deterministic (hashed
   character trigrams); it stores only the derived vector, never the
   prompt text.

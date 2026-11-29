@@ -334,7 +334,7 @@ mod tests {
             },
             registry,
             llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
-            llm_proxy_transport::ProxyClient::new(),
+            llm_proxy_transport::ProxyClient::try_new().expect("client"),
             crate::state::BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -342,6 +342,7 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
     }
     fn build_state_without_catalog() -> AppState {
         let provider = ProviderConfig {
@@ -396,7 +397,7 @@ mod tests {
             },
             registry,
             llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
-            llm_proxy_transport::ProxyClient::new(),
+            llm_proxy_transport::ProxyClient::try_new().expect("client"),
             crate::state::BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -404,6 +405,7 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@
 #![cfg(test)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,15 +16,16 @@ use axum::response::IntoResponse;
 use futures::StreamExt;
 use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
-    AppConfig, AuthStyle, IdempotencyConfig, ModelId, ModelPricing, ProviderAdapterConfig,
-    ProviderConfig, ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, ServerConfig,
+    AppConfig, AuthStyle, IdempotencyConfig, ModelId, ModelPricing, PoolConfig,
+    ProviderAdapterConfig, ProviderConfig, ProviderRegistry, ProviderRouteKind,
+    ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
 use llm_proxy_engine::{
     Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, ClientDialect, Engine,
     EngineBuilder, EngineError, EngineRequest, EngineStream, InboundRequest, MemoryCache,
 };
 use llm_proxy_protocol::core::{
-    CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
+    CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, Cost, ModelRef, SamplingOptions,
 };
 use llm_proxy_storage::{EventBus, ProxyEvent, RecordingBus};
 use rust_decimal::Decimal;
@@ -48,9 +49,16 @@ impl CountingUpstream {
     }
 
     fn failing() -> Self {
+        Self::failing_after(Duration::ZERO)
+    }
+
+    /// A 500 upstream that answers after `delay`, so a joiner arrives while
+    /// the leader's failing attempt is still in flight and shares its
+    /// outcome instead of running its own ladder.
+    fn failing_after(delay: Duration) -> Self {
         Self {
             calls: Arc::new(AtomicUsize::new(0)),
-            delay: Duration::ZERO,
+            delay,
             status: 500,
         }
     }
@@ -390,16 +398,44 @@ async fn single_flight_is_scoped_to_the_caller() {
 
 #[tokio::test]
 async fn a_single_flight_leader_failure_fails_its_joiners() {
-    let upstream = CountingUpstream::failing();
+    // A lone request first, on its own engine, to learn how many upstream
+    // calls one (ladder-retried) failing request makes. The leader+joiner
+    // pair must then add exactly that many calls: the joiner shares the
+    // leader's failed outcome instead of running its own ladder. An
+    // independent run would add twice as many.
+    let upstream = CountingUpstream::failing_after(Duration::from_millis(150));
     let endpoint = spawn_upstream(upstream.router()).await;
+    let lone_engine = build_engine(endpoint.clone(), Arc::new(RecordingBus::new()), None);
+    let lone = lone_engine
+        .execute(engine_request(false, "shared prompt", "caller-a", None))
+        .await;
+    assert!(
+        matches!(lone, Err(EngineError::Upstream { status: 500, .. })),
+        "the lone request fails with the upstream's 500: {lone:?}"
+    );
+    let lone_calls = upstream.calls.load(Ordering::SeqCst);
+    assert!(lone_calls >= 1, "the lone request reached the upstream");
+
     let bus = Arc::new(RecordingBus::new());
     let engine = build_engine(endpoint, Arc::clone(&bus), None);
-
-    let a = engine.execute(engine_request(false, "shared prompt", "caller-a", None));
-    let b = engine.execute(engine_request(false, "shared prompt", "caller-a", None));
-    let (a, b) = futures::future::join(a, b).await;
-    assert!(a.is_err(), "the leader fails");
-    assert!(matches!(b, Err(EngineError::Upstream { status: 500, .. })));
+    let leader = engine.execute(engine_request(false, "shared prompt", "caller-a", None));
+    let joiner = engine.execute(
+        engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-joiner"),
+    );
+    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    assert!(
+        matches!(leader, Err(EngineError::Upstream { status: 500, .. })),
+        "the leader fails"
+    );
+    assert!(
+        matches!(joiner, Err(EngineError::Upstream { status: 500, .. })),
+        "the joiner fails with the leader's error, not its own run"
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst) - lone_calls,
+        lone_calls,
+        "the failing ladder runs exactly once for the pair, not once per request"
+    );
     assert!(
         completed_rows(&bus).is_empty(),
         "no completion rows for failed requests"
@@ -514,6 +550,107 @@ async fn a_cache_hit_answers_where_the_dedup_window_used_to_409() {
 }
 
 #[tokio::test]
+async fn a_cache_hit_a_single_flight_join_and_a_replay_each_bump_the_hit_metric() {
+    // The `llm_proxy_cache_hits_total` counter is bumped by
+    // `record_served_copy` for every request answered without a fresh
+    // upstream attempt: a response-cache hit, a single-flight join, or an
+    // idempotent replay (plan 06 item 4). Fresh engines per case.
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let cache_engine = build_engine(
+        endpoint,
+        Arc::new(RecordingBus::new()),
+        Some(MemoryCache::new(Duration::from_secs(60), 16)),
+    );
+    cache_engine
+        .execute(engine_request(false, "hit metric", "caller-a", None))
+        .await
+        .expect("cache first");
+    assert_eq!(
+        cache_engine.metrics().get_snapshot().cache_hits,
+        0,
+        "the first request ran upstream, so it is not a hit"
+    );
+    cache_engine
+        .execute(engine_request(false, "hit metric", "caller-a", None))
+        .await
+        .expect("cache second");
+    assert_eq!(
+        cache_engine.metrics().get_snapshot().cache_hits,
+        1,
+        "the cached second request must bump the hit metric"
+    );
+
+    let upstream = CountingUpstream::new(Duration::from_millis(150));
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let flight_engine = build_engine(endpoint, Arc::new(RecordingBus::new()), None);
+    let mut requests = Vec::new();
+    for i in 0..4 {
+        let engine = flight_engine.clone();
+        requests.push(async move {
+            engine
+                .execute(
+                    engine_request(false, "flight metric", "caller-a", None)
+                        .with_request_id(format!("req-{i}")),
+                )
+                .await
+        });
+    }
+    let results = futures::future::join_all(requests).await;
+    for result in results {
+        result.expect("every joiner is served");
+    }
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "the four concurrent requests shared one upstream call"
+    );
+    assert_eq!(
+        flight_engine.metrics().get_snapshot().cache_hits,
+        3,
+        "the three single-flight joiners must bump the hit metric"
+    );
+
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let idem_engine = build_idempotent_engine(endpoint, Arc::new(RecordingBus::new()));
+    idem_engine
+        .execute(engine_request(
+            false,
+            "replay metric",
+            "caller-a",
+            Some("key-metric"),
+        ))
+        .await
+        .expect("idempotency first");
+    assert_eq!(
+        idem_engine.metrics().get_snapshot().cache_hits,
+        0,
+        "the executing request is not a hit"
+    );
+    let replay = idem_engine
+        .execute(engine_request(
+            false,
+            "replay metric",
+            "caller-a",
+            Some("key-metric"),
+        ))
+        .await
+        .expect("idempotency replay");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        response_text(&replay),
+        "hello from upstream",
+        "the replay answers the stored response"
+    );
+    assert_eq!(
+        idem_engine.metrics().get_snapshot().cache_hits,
+        1,
+        "the idempotent replay must bump the hit metric"
+    );
+}
+
+#[tokio::test]
 async fn one_callers_cached_response_is_never_returned_to_another() {
     // Done-when 3: the cache key is caller-scoped.
     let upstream = CountingUpstream::new(Duration::ZERO);
@@ -599,6 +736,27 @@ async fn the_cache_evicts_oldest_entries_at_its_bound() {
     );
 }
 
+/// An admission step that counts reservations and settlements, so the
+/// idempotency tests can prove a replay and an in-flight 409 never reach
+/// the budget reservation: only a request that executes reaches slot 6.
+#[derive(Debug, Default)]
+struct CountingAdmission {
+    reserves: AtomicUsize,
+    settles: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Admission for CountingAdmission {
+    async fn reserve(&self, _claim: &AdmissionClaim<'_>) -> Result<AdmissionTicket, EngineError> {
+        self.reserves.fetch_add(1, Ordering::SeqCst);
+        Ok(AdmissionTicket::default())
+    }
+
+    fn settle(&self, _ticket: &AdmissionTicket, _outcome: &AdmissionOutcome<'_>) {
+        self.settles.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 fn idempotency_config() -> AppConfig {
     let mut config = test_config();
     config.server.idempotency = IdempotencyConfig {
@@ -624,7 +782,14 @@ async fn idempotency_key_replays_after_completion_and_409s_while_in_flight() {
     let upstream = CountingUpstream::new(Duration::from_millis(150));
     let endpoint = spawn_upstream(upstream.router()).await;
     let bus = Arc::new(RecordingBus::new());
-    let engine = build_idempotent_engine(endpoint, Arc::clone(&bus));
+    let admission = Arc::new(CountingAdmission::default());
+    let engine = engine_with(
+        vec![provider(endpoint)],
+        idempotency_config(),
+        Arc::clone(&bus),
+        Some(Arc::clone(&admission) as Arc<dyn Admission>),
+        None,
+    );
 
     // While the first is in flight, a matching retry is 409 — only then.
     let leader_engine = engine.clone();
@@ -638,7 +803,20 @@ async fn idempotency_key_replays_after_completion_and_409s_while_in_flight() {
             ))
             .await
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // The leader's reservation (slot 6) precedes its upstream call, so once
+    // the upstream sees the request the admission counts are final until the
+    // leader completes — which it has not (the upstream answers after 150 ms).
+    let mut waited_ms = 0;
+    while upstream.calls.load(Ordering::SeqCst) == 0 && waited_ms < 3_000 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        waited_ms += 5;
+    }
+    assert!(
+        upstream.calls.load(Ordering::SeqCst) > 0,
+        "the leader never reached the upstream"
+    );
+    let reserved_before_409 = admission.reserves.load(Ordering::SeqCst);
+    let settled_before_409 = admission.settles.load(Ordering::SeqCst);
     let conflict = engine
         .execute(engine_request(
             false,
@@ -653,13 +831,25 @@ async fn idempotency_key_replays_after_completion_and_409s_while_in_flight() {
         "got {conflict:?}"
     );
     assert_eq!(conflict.status_code(), 409);
+    assert_eq!(
+        admission.reserves.load(Ordering::SeqCst),
+        reserved_before_409,
+        "the in-flight 409 must not reserve budget"
+    );
+    assert_eq!(
+        admission.settles.load(Ordering::SeqCst),
+        settled_before_409,
+        "the in-flight 409 must not settle a reservation"
+    );
     let first = first
         .await
         .expect("join of the spawned first request")
         .expect("first completes");
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
 
-    // A retry after completion replays the stored response — no second call.
+    // A retry after completion replays the stored response — no second call,
+    // and no second reservation: the replay is answered at slot 4, before
+    // the budget check (plan 06 step 3).
     let replay = engine
         .execute(engine_request(
             false,
@@ -671,6 +861,16 @@ async fn idempotency_key_replays_after_completion_and_409s_while_in_flight() {
         .expect("matching retry replays");
     assert_eq!(response_text(&replay), response_text(&first));
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        admission.reserves.load(Ordering::SeqCst),
+        1,
+        "only the executing request may reserve budget"
+    );
+    assert_eq!(
+        admission.settles.load(Ordering::SeqCst),
+        1,
+        "only the executing request may settle"
+    );
 
     let rows = completed_rows(&bus);
     assert_eq!(rows.len(), 2);
@@ -819,7 +1019,14 @@ async fn a_streaming_outcome_replays_as_a_stream_for_a_matching_retry() {
     );
     let endpoint = spawn_upstream(app).await;
     let bus = Arc::new(RecordingBus::new());
-    let engine = build_idempotent_engine(endpoint, Arc::clone(&bus));
+    let admission = Arc::new(CountingAdmission::default());
+    let engine = engine_with(
+        vec![provider(endpoint)],
+        idempotency_config(),
+        Arc::clone(&bus),
+        Some(Arc::clone(&admission) as Arc<dyn Admission>),
+        None,
+    );
 
     let first = engine
         .execute_stream(engine_request(
@@ -854,6 +1061,16 @@ async fn a_streaming_outcome_replays_as_a_stream_for_a_matching_retry() {
     assert_eq!(
         events, replayed,
         "the replay yields exactly the stored events"
+    );
+    assert_eq!(
+        admission.reserves.load(Ordering::SeqCst),
+        1,
+        "only the first stream may reserve budget; the replay never reaches admission"
+    );
+    assert_eq!(
+        admission.settles.load(Ordering::SeqCst),
+        1,
+        "only the first stream may settle"
     );
 
     let rows = completed_rows(&bus);
@@ -913,11 +1130,15 @@ fn delayed_400_upstream(calls: Arc<AtomicUsize>, delay: Duration) -> Router {
     )
 }
 
-/// An admission step that records the usage each settlement was charged
-/// with, so a test can assert what reached the budget counters.
+/// An admission step that records the usage and billed cost each settlement
+/// was charged with, so a test can assert what reached the budget counters.
+/// When `refuse_rekey_for` names a member, moving the reservation to that
+/// member fails, which drives the streaming ladder through `stop_with`.
 #[derive(Debug, Default)]
 struct UsageRecordingAdmission {
     settled_usage: std::sync::Mutex<Vec<Option<u64>>>,
+    settled_costs: std::sync::Mutex<Vec<Option<Cost>>>,
+    refuse_rekey_for: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -931,6 +1152,24 @@ impl Admission for UsageRecordingAdmission {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(outcome.usage.map(total_usage_tokens));
+        self.settled_costs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(outcome.cost.cloned());
+    }
+
+    async fn rekey(
+        &self,
+        _ticket: &AdmissionTicket,
+        member: &str,
+        _model: &str,
+    ) -> Result<(), EngineError> {
+        match self.refuse_rekey_for.as_deref() {
+            Some(refused) if refused == member => Err(EngineError::Internal(format!(
+                "test admission refuses to rekey to {member}"
+            ))),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1023,6 +1262,348 @@ async fn a_pre_commit_failure_charges_the_usage_its_prefix_already_reported() {
         "settlement must charge the prefix's reported usage (7 in + 5 out), got {recorded:?}"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// One SSE chunk: a `message_delta` that reports 7 input + 5 output tokens,
+/// then a leading in-band error — the whole prefix decodes before the
+/// failure is visible, so the pre-commit funnel stashes its usage.
+const PREFIX_USAGE_AND_ERROR_CHUNK: &[u8] = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{},\"usage\":{\"input_tokens\":7,\"output_tokens\":5}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"dying before the first byte\"}}\n\n";
+
+/// How the upstream fails the call after the one that reported prefix
+/// usage: a terminal 400, a transient 500, or a 200 whose bytes the SSE
+/// framer rejects.
+#[derive(Clone, Copy)]
+enum NextCallFailure {
+    TerminalBadRequest,
+    TransientServerError,
+    FramingGarbage,
+}
+
+/// The response for one upstream call: call 0 streams the prefix that
+/// reports provider usage and then dies with a leading in-band error; every
+/// later call fails the way `failure` says.
+async fn prefix_failure_response(
+    call: usize,
+    failure: NextCallFailure,
+) -> axum::response::Response {
+    if call == 0 {
+        let body = futures::stream::iter(vec![Ok::<_, std::convert::Infallible>(
+            bytes::Bytes::from_static(PREFIX_USAGE_AND_ERROR_CHUNK),
+        )]);
+        return (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            )],
+            Body::from_stream(body),
+        )
+            .into_response();
+    }
+    match failure {
+        NextCallFailure::TerminalBadRequest => {
+            (StatusCode::BAD_REQUEST, "model is not available").into_response()
+        }
+        NextCallFailure::TransientServerError => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "upstream broke").into_response()
+        }
+        NextCallFailure::FramingGarbage => {
+            let body = futures::stream::iter(vec![Ok::<_, std::convert::Infallible>(
+                bytes::Bytes::copy_from_slice(&[0xFF, 0xFE, b'\n']),
+            )]);
+            (
+                StatusCode::OK,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                )],
+                Body::from_stream(body),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// A streaming upstream whose first call streams a prefix that reports
+/// provider usage and then dies with a leading in-band error; every later
+/// call fails the way `failure` says. Returns the router and its call
+/// counter.
+fn prefix_usage_then_failure_upstream(failure: NextCallFailure) -> (Router, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/{*path}",
+        axum::routing::post(move || {
+            let calls = Arc::clone(&counted);
+            async move {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                prefix_failure_response(call, failure).await
+            }
+        }),
+    );
+    (app, calls)
+}
+
+/// The provider pricing the prefix's cost is billed at: $0.000002 per input
+/// token and $0.000005 per output token.
+fn prefix_pricing() -> ModelPricing {
+    ModelPricing {
+        input: Decimal::new(2, 6),
+        output: Decimal::new(5, 6),
+        ..Default::default()
+    }
+}
+
+/// A provider config with [`prefix_pricing()`] on the test model and a
+/// two-attempt ladder, so the call that fails after the prefix is a real
+/// second attempt.
+fn priced_provider(name: &str, endpoint: String, pricing: ModelPricing) -> ProviderConfig {
+    let mut provider = provider_named(name, endpoint);
+    provider
+        .pricing
+        .insert(ModelId::new("claude-sonnet-4-6"), pricing);
+    provider.retry = Some(RetryConfig {
+        max_attempts: 2,
+        backoff: Duration::from_millis(10),
+        cooldown: Duration::from_millis(50),
+        total_timeout: Duration::ZERO,
+        hold: Duration::ZERO,
+    });
+    provider
+}
+
+/// The prefix's 7 input + 5 output tokens priced at [`prefix_pricing()`]:
+/// 7 × $0.000002 + 5 × $0.000005 = $0.000039.
+fn prefix_billed_cost() -> Cost {
+    Cost {
+        input: Decimal::new(14, 6),
+        output: Decimal::new(25, 6),
+        cache_creation: Decimal::ZERO,
+        cache_read: Decimal::ZERO,
+        reasoning: Decimal::ZERO,
+        total: Decimal::new(39, 6),
+    }
+}
+
+/// Waits until the failed stream has settled, then snapshots everything
+/// settled so far: one (usage-tokens, cost) pair per settle call.
+async fn settled_billed(admission: &UsageRecordingAdmission) -> Vec<(Option<u64>, Option<Cost>)> {
+    let wait = async {
+        loop {
+            let empty = admission
+                .settled_usage
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty();
+            if !empty {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("the failed stream settles its reservation");
+    let usage = admission
+        .settled_usage
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let costs = admission
+        .settled_costs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    usage.into_iter().zip(costs).collect()
+}
+
+#[tokio::test]
+async fn a_terminal_pre_commit_failure_charges_the_prefix_billed_cost() {
+    // The prefix reported usage, the ladder retried, and the retry died with
+    // a terminal 400: the terminal settle must charge both the stashed
+    // tokens and the cost the provider bills for them — not just the tokens.
+    let (app, calls) = prefix_usage_then_failure_upstream(NextCallFailure::TerminalBadRequest);
+    let endpoint = spawn_upstream(app).await;
+    let admission = Arc::new(UsageRecordingAdmission::default());
+    let engine = engine_with(
+        vec![priced_provider("fake", endpoint, prefix_pricing())],
+        test_config(),
+        Arc::new(RecordingBus::new()),
+        Some(Arc::clone(&admission) as Arc<dyn Admission>),
+        None,
+    );
+
+    let failed = engine
+        .execute_stream(engine_request(true, "billed terminal", "caller-a", None))
+        .await;
+    assert!(failed.is_err(), "the stream never commits: {failed:?}");
+
+    let settled = settled_billed(&admission).await;
+    assert_eq!(
+        settled,
+        vec![(Some(12), Some(prefix_billed_cost()))],
+        "the terminal settle must charge the prefix's usage (7 in + 5 out) and its \
+         billed cost, got {settled:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "one prefix attempt, then the terminal 400"
+    );
+}
+
+#[tokio::test]
+async fn an_exhausted_ladder_charges_the_last_reported_prefix_billed_cost() {
+    // The prefix reported usage on the first attempt; the retry fails with a
+    // transient 500 and no usage of its own, exhausting the ladder: the
+    // exhausted settle must keep the stashed report (a report-less attempt
+    // never erases one) and charge its billed cost.
+    let (app, calls) = prefix_usage_then_failure_upstream(NextCallFailure::TransientServerError);
+    let endpoint = spawn_upstream(app).await;
+    let admission = Arc::new(UsageRecordingAdmission::default());
+    let engine = engine_with(
+        vec![priced_provider("fake", endpoint, prefix_pricing())],
+        test_config(),
+        Arc::new(RecordingBus::new()),
+        Some(Arc::clone(&admission) as Arc<dyn Admission>),
+        None,
+    );
+
+    let failed = engine
+        .execute_stream(engine_request(true, "billed exhaustion", "caller-a", None))
+        .await;
+    assert!(failed.is_err(), "the stream never commits: {failed:?}");
+
+    let settled = settled_billed(&admission).await;
+    assert_eq!(
+        settled,
+        vec![(Some(12), Some(prefix_billed_cost()))],
+        "the exhausted settle must charge the stashed prefix usage and its billed \
+         cost, got {settled:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "one prefix attempt, then the transient 500"
+    );
+}
+
+#[tokio::test]
+async fn a_decode_garbage_after_a_usage_frame_charges_the_prefix_billed_cost() {
+    // The prefix reported usage on the first attempt; the retry answers 200
+    // but its bytes cannot be framed, so the attempt dies with a decode
+    // error and no usage of its own: the exhausted settle must still charge
+    // the earlier prefix's usage and billed cost.
+    let (app, calls) = prefix_usage_then_failure_upstream(NextCallFailure::FramingGarbage);
+    let endpoint = spawn_upstream(app).await;
+    let admission = Arc::new(UsageRecordingAdmission::default());
+    let engine = engine_with(
+        vec![priced_provider("fake", endpoint, prefix_pricing())],
+        test_config(),
+        Arc::new(RecordingBus::new()),
+        Some(Arc::clone(&admission) as Arc<dyn Admission>),
+        None,
+    );
+
+    let failed = engine
+        .execute_stream(engine_request(true, "billed garbage", "caller-a", None))
+        .await;
+    assert!(failed.is_err(), "the stream never commits: {failed:?}");
+
+    let settled = settled_billed(&admission).await;
+    assert_eq!(
+        settled,
+        vec![(Some(12), Some(prefix_billed_cost()))],
+        "the decode-failure settle must charge the earlier prefix's usage and its \
+         billed cost, got {settled:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "one prefix attempt, then the unframable 200"
+    );
+}
+
+#[tokio::test]
+async fn stop_with_charges_the_cost_of_the_member_that_reported_the_prefix() {
+    // A pool whose first member reports prefix usage and then exhausts its
+    // attempts; the second member is refused at rekey, so the reservation
+    // settles in `stop_with` after the ladder ends. The charged cost must be
+    // priced at the member that produced the usage — not whichever member
+    // the ladder was last on.
+    let (first_app, first_calls) =
+        prefix_usage_then_failure_upstream(NextCallFailure::TransientServerError);
+    let (second_app, second_calls) =
+        prefix_usage_then_failure_upstream(NextCallFailure::TerminalBadRequest);
+    let first_endpoint = spawn_upstream(first_app).await;
+    let second_endpoint = spawn_upstream(second_app).await;
+    let admission = Arc::new(UsageRecordingAdmission {
+        refuse_rekey_for: Some("second".to_owned()),
+        ..Default::default()
+    });
+    let registry = ProviderRegistry::from_parts(
+        vec![
+            priced_provider("first", first_endpoint, prefix_pricing()),
+            priced_provider(
+                "second",
+                second_endpoint,
+                ModelPricing {
+                    input: Decimal::new(2, 4),
+                    output: Decimal::new(5, 4),
+                    ..Default::default()
+                },
+            ),
+        ],
+        vec![PoolConfig {
+            name: "both".to_owned(),
+            members: vec!["first".to_owned(), "second".to_owned()],
+            retry: RetryConfig {
+                max_attempts: 2,
+                backoff: Duration::from_millis(10),
+                cooldown: Duration::from_millis(50),
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            affinity: Default::default(),
+            health: Default::default(),
+        }],
+    )
+    .expect("provider registry with pool");
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+        .build()
+        .expect("engine builds");
+
+    let failed = engine
+        .execute_stream(engine_request_for(
+            "both",
+            true,
+            "billed stop",
+            "caller-a",
+            None,
+        ))
+        .await;
+    assert!(failed.is_err(), "the stream never commits: {failed:?}");
+
+    let settled = settled_billed(&admission).await;
+    assert_eq!(
+        settled,
+        vec![(Some(12), Some(prefix_billed_cost()))],
+        "stop_with must charge the reporting member's usage and pricing, not the \
+         refused member's, got {settled:?}"
+    );
+    assert_eq!(
+        first_calls.load(Ordering::SeqCst),
+        2,
+        "both attempts ran on the reporting member"
+    );
+    assert_eq!(
+        second_calls.load(Ordering::SeqCst),
+        0,
+        "the refused member is never called"
+    );
 }
 
 async fn collect_stream(stream: EngineStream) -> Vec<CoreEvent> {
@@ -1185,14 +1766,31 @@ async fn a_stream_joiner_completes_its_idempotency_claim_from_the_shared_outcome
     );
 }
 
-/// An admission step that waits (so a joiner arrives while the leader holds
-/// the flight) and then refuses, for the follower's error propagation.
+/// An admission step that counts its `reserve` calls, waits (so a joiner
+/// arrives while the leader holds the flight) and then refuses, for the
+/// follower's error propagation. A joiner parks on the flight before slot 6,
+/// so only the leader's reservation is counted.
 #[derive(Debug)]
-struct SlowRefusingAdmission;
+struct SlowRefusingAdmission {
+    reserves: Arc<AtomicUsize>,
+}
+
+impl SlowRefusingAdmission {
+    fn counted() -> (Arc<Self>, Arc<AtomicUsize>) {
+        let reserves = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(Self {
+                reserves: Arc::clone(&reserves),
+            }),
+            reserves,
+        )
+    }
+}
 
 #[async_trait]
 impl Admission for SlowRefusingAdmission {
     async fn reserve(&self, _claim: &AdmissionClaim<'_>) -> Result<AdmissionTicket, EngineError> {
+        self.reserves.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(120)).await;
         Err(EngineError::RateLimited {
             message: "rpm window spent".to_owned(),
@@ -1206,15 +1804,18 @@ impl Admission for SlowRefusingAdmission {
 #[tokio::test]
 async fn an_admission_refusal_reaches_single_flight_joiners() {
     // The leader's admission error (429 here) is what its joiners get —
-    // not a 500 from the leader-without-outcome backstop.
-    let calls = Arc::new(AtomicUsize::new(0));
-    let endpoint = spawn_upstream(CountingUpstream::new(Duration::ZERO).router()).await;
+    // not a 500 from the leader-without-outcome backstop. Exactly one
+    // reservation is counted: the joiner parked on the flight and never
+    // reached admission — an independent run would reserve twice.
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
     let bus = Arc::new(RecordingBus::new());
+    let (admission, reserves) = SlowRefusingAdmission::counted();
     let engine = engine_with(
         vec![provider(endpoint)],
         test_config(),
         Arc::clone(&bus),
-        Some(Arc::new(SlowRefusingAdmission)),
+        Some(admission),
         None,
     );
 
@@ -1233,7 +1834,16 @@ async fn an_admission_refusal_reaches_single_flight_joiners() {
     );
     assert_eq!(joiner_err.status_code(), 429);
     assert_eq!(joiner_err.kind_name(), leader_err.kind_name());
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing reached upstream");
+    assert_eq!(
+        reserves.load(Ordering::SeqCst),
+        1,
+        "only the leader reserved; the joiner joined the flight without its own admission"
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        0,
+        "nothing reached upstream"
+    );
 }
 
 #[tokio::test]
@@ -1252,22 +1862,47 @@ async fn a_single_flight_follower_reexecutes_when_its_leader_vanishes() {
             .execute(engine_request(false, "shared prompt", "caller-a", None))
             .await
     });
-    // The joiner starts while the leader holds the flight; it cannot finish
-    // before the leader does, so it is parked on the shared outcome here.
-    let joiner = engine.execute(
-        engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-joiner"),
-    );
+    // The joiner runs as its own task, so it is polled while the leader's
+    // request is still in flight: it parks on the leader's flight instead of
+    // never being polled and running as a fresh leader after the abort.
+    let joiner_engine = engine.clone();
+    let joiner = tokio::spawn(async move {
+        joiner_engine
+            .execute(
+                engine_request(false, "shared prompt", "caller-a", None)
+                    .with_request_id("req-joiner"),
+            )
+            .await
+    });
     tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "only the leader's request is in flight; the joiner is parked on the leader's \
+         flight, and an independent run would already be at 2"
+    );
+    assert!(
+        !joiner.is_finished(),
+        "the joiner is parked on the leader's flight, not running its own request"
+    );
     leader.abort();
 
     let response = joiner
         .await
-        .expect("the joiner answers by running the request itself");
+        .expect("the joiner answers by running the request itself")
+        .expect("the re-execution succeeds");
     assert_eq!(response_text(&response), "hello from upstream");
     assert_eq!(
         upstream.calls.load(Ordering::SeqCst),
         2,
         "the vanished leader's upstream call plus the joiner's own re-execution"
+    );
+    assert!(
+        completed_rows(&bus)
+            .iter()
+            .any(|(_, id)| id == "req-joiner"),
+        "the joiner's re-execution records its completed row: {:?}",
+        completed_rows(&bus)
     );
 }
 
@@ -1354,6 +1989,140 @@ async fn a_streaming_joiner_of_a_failed_shared_stream_records_a_failed_row() {
             .iter()
             .any(|(hit, id)| *hit && id == "req-joiner"),
         "the failed shared stream must not record the joiner as a completed hit"
+    );
+}
+
+/// A streaming upstream that emits its `message_start` frame immediately and
+/// then stalls `stall` before any further frame, so a leader commits and goes
+/// quiet long before a terminal event exists.
+fn stall_after_message_start_upstream(calls: Arc<AtomicUsize>, stall: Duration) -> Router {
+    Router::new().route(
+        "/{*path}",
+        axum::routing::post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let start = bytes::Bytes::from_static(
+                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stall\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+                );
+                let rest = vec![
+                    bytes::Bytes::from_static(
+                        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"after the stall\"}}\n\n",
+                    ),
+                    bytes::Bytes::from_static(
+                        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                ];
+                let body_stream = futures::stream::iter(vec![start])
+                    .map(Ok::<_, std::convert::Infallible>)
+                    .chain(
+                        futures::stream::once(async move {
+                            tokio::time::sleep(stall).await;
+                            rest
+                        })
+                        .map(futures::stream::iter)
+                        .map(|stream| stream.map(Ok::<_, std::convert::Infallible>))
+                        .flatten(),
+                    );
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    Body::from_stream(body_stream),
+                )
+                    .into_response()
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_leader_dropped_after_commit_ends_its_joiners_with_collected_events_and_an_error() {
+    // The documented known limitation (plan 06, docs/completed/
+    // 06-cache-and-dedup.md): once a shared stream has committed, a
+    // disconnecting leader ends it for its joiners, who receive the events
+    // collected so far and an in-band error rather than the remainder of the
+    // response. The leader's client disconnects (drops its stream) while the
+    // upstream is stalled before the terminal; the joiner parked on the share
+    // must not hang and must not be handed a clean MessageStop.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let endpoint = spawn_upstream(stall_after_message_start_upstream(
+        Arc::clone(&calls),
+        Duration::from_millis(500),
+    ))
+    .await;
+    let engine = build_engine(endpoint, Arc::new(RecordingBus::new()), None);
+
+    let leader = engine
+        .execute_stream(engine_request(
+            true,
+            "committed then dropped",
+            "caller-a",
+            None,
+        ))
+        .await
+        .expect("the leader commits on its first event");
+    let first = leader.head.first().cloned();
+    assert!(
+        matches!(first, Some(CoreEvent::MessageStart { .. })),
+        "the leader's first event is the commit boundary: {first:?}"
+    );
+
+    // A joiner arriving while the committed leader still holds the share
+    // (the upstream is stalled): it must join the share, not run its own
+    // upstream call.
+    let joiner_engine = engine.clone();
+    let joiner = tokio::spawn(async move {
+        let stream = joiner_engine
+            .execute_stream(
+                engine_request(true, "committed then dropped", "caller-a", None)
+                    .with_request_id("req-joiner"),
+            )
+            .await
+            .expect("the joiner joins the committed share");
+        collect_stream(stream).await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        in_flight(&engine),
+        (0, 1),
+        "no flight runs and the leader's share is still held: {engine:?}"
+    );
+    assert!(
+        !joiner.is_finished(),
+        "the joiner is parked on the share's outcome"
+    );
+
+    // The leader's client disconnects: dropping its stream is that
+    // disconnect, before the upstream ever reaches its terminal.
+    drop(leader);
+    let joiner_events = joiner.await.expect("the joiner task joins");
+
+    assert!(
+        joiner_events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::MessageStart { .. })),
+        "the joiner receives the events collected before the drop: {joiner_events:?}"
+    );
+    assert!(
+        !joiner_events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::MessageStop { .. })),
+        "the joiner never receives the remainder of the response: {joiner_events:?}"
+    );
+    match joiner_events.last() {
+        Some(CoreEvent::Error { error }) => assert!(
+            error.message().contains("ended early"),
+            "the joiner's replay ends in the shared-stream-ended-early error, got {error:?}"
+        ),
+        other => panic!("the joiner's replay must end in-band with an error, got {other:?}"),
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "one leader, one upstream call; the joiner never executed on its own"
     );
 }
 
@@ -1461,10 +2230,26 @@ async fn a_key_reused_across_providers_is_a_client_error() {
     );
 }
 
-/// A pre-call guard that waits (so a joiner attaches to the leader's share)
-/// and then rejects the request, for the streaming refusal propagation.
+/// A pre-call guard that counts its inspections, waits (so a joiner attaches
+/// to the leader's share) and then rejects the request, for the streaming
+/// refusal propagation. A joiner parks on the share before slot 7, so only
+/// the leader's request is inspected.
 #[derive(Debug)]
-struct SlowRejectingGuard;
+struct SlowRejectingGuard {
+    inspections: Arc<AtomicUsize>,
+}
+
+impl SlowRejectingGuard {
+    fn counted() -> (Arc<Self>, Arc<AtomicUsize>) {
+        let inspections = Arc::new(AtomicUsize::new(0));
+        (
+            Arc::new(Self {
+                inspections: Arc::clone(&inspections),
+            }),
+            inspections,
+        )
+    }
+}
 
 #[async_trait]
 impl llm_proxy_engine::Guard for SlowRejectingGuard {
@@ -1472,6 +2257,7 @@ impl llm_proxy_engine::Guard for SlowRejectingGuard {
         &self,
         _request: &CoreRequest,
     ) -> Result<llm_proxy_engine::GuardDecision, EngineError> {
+        self.inspections.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(120)).await;
         Ok(llm_proxy_engine::GuardDecision::Reject(
             "prompt blocked by policy".to_owned(),
@@ -1487,11 +2273,12 @@ async fn a_streaming_leaders_admission_refusal_reaches_its_joiners() {
     let upstream = CountingUpstream::new(Duration::ZERO);
     let endpoint = spawn_upstream(upstream.router()).await;
     let bus = Arc::new(RecordingBus::new());
+    let (admission, reserves) = SlowRefusingAdmission::counted();
     let engine = engine_with(
         vec![provider(endpoint)],
         test_config(),
         Arc::clone(&bus),
-        Some(Arc::new(SlowRefusingAdmission)),
+        Some(admission),
         None,
     );
 
@@ -1509,6 +2296,11 @@ async fn a_streaming_leaders_admission_refusal_reaches_its_joiners() {
     );
     assert_eq!(joiner_err.status_code(), 429);
     assert_eq!(joiner_err.kind_name(), leader_err.kind_name());
+    assert_eq!(
+        reserves.load(Ordering::SeqCst),
+        1,
+        "only the leader reserved; the joiner joined the stream share without its own admission"
+    );
     assert_eq!(
         upstream.calls.load(Ordering::SeqCst),
         0,
@@ -1528,11 +2320,12 @@ async fn a_streaming_leaders_guard_rejection_reaches_its_joiners() {
     let upstream = CountingUpstream::new(Duration::ZERO);
     let endpoint = spawn_upstream(upstream.router()).await;
     let bus = Arc::new(RecordingBus::new());
+    let (guard, inspections) = SlowRejectingGuard::counted();
     let registry = ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
     let engine = EngineBuilder::new(test_config())
         .providers(Arc::new(registry))
         .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
-        .guard(Arc::new(SlowRejectingGuard))
+        .guard(guard)
         .build()
         .expect("engine builds");
 
@@ -1550,6 +2343,11 @@ async fn a_streaming_leaders_guard_rejection_reaches_its_joiners() {
     );
     assert_eq!(joiner_err.status_code(), 400);
     assert_eq!(joiner_err.kind_name(), leader_err.kind_name());
+    assert_eq!(
+        inspections.load(Ordering::SeqCst),
+        1,
+        "the guard inspected the leader's request only; the joiner joined without its own inspection"
+    );
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -1600,17 +2398,35 @@ async fn a_streaming_follower_reruns_when_its_leader_vanishes_before_the_first_b
             .execute_stream(engine_request(true, "shared stream", "caller-a", None))
             .await
     });
-    // The joiner starts while the leader holds the share; it cannot get a
-    // first byte before the leader does, so it is parked on the shared
-    // commit wait when the leader goes away.
-    let joiner = engine.execute_stream(
-        engine_request(true, "shared stream", "caller-a", None).with_request_id("req-joiner"),
-    );
+    // The joiner runs as its own task, so it is polled while the leader is
+    // still waiting for its first byte: it parks on the leader's stream
+    // share instead of never being polled and running as a fresh leader
+    // after the abort.
+    let joiner_engine = engine.clone();
+    let joiner = tokio::spawn(async move {
+        joiner_engine
+            .execute_stream(
+                engine_request(true, "shared stream", "caller-a", None)
+                    .with_request_id("req-joiner"),
+            )
+            .await
+    });
     tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "only the leader's request is in flight; the joiner is parked on the leader's \
+         share, and an independent run would already be at 2"
+    );
+    assert!(
+        !joiner.is_finished(),
+        "the joiner is parked on the leader's share, not running its own request"
+    );
     leader.abort();
 
     let stream = joiner
         .await
+        .expect("the joiner task runs")
         .expect("the joiner answers by running the request itself");
     let events = collect_stream(stream).await;
     assert!(
@@ -1634,5 +2450,518 @@ async fn a_streaming_follower_reruns_when_its_leader_vanishes_before_the_first_b
             .any(|(_, id)| id == "req-joiner"),
         "the joiner's re-run records a completed row: {:?}",
         completed_rows(&bus)
+    );
+}
+
+/// An admission step whose slot-2 verdict flips at runtime: the shape of a
+/// key whose allowlist was tightened after an answer was already stored for
+/// it. `reserve` always succeeds, so a refusal can only come from
+/// `authorize`.
+#[derive(Debug)]
+struct ToggleAdmission {
+    forbid: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Admission for ToggleAdmission {
+    async fn authorize(&self, claim: &AdmissionClaim<'_>) -> Result<(), EngineError> {
+        if self.forbid.load(Ordering::SeqCst) {
+            return Err(EngineError::Forbidden(format!(
+                "this key may not use model \"{}\"",
+                claim.requested_model
+            )));
+        }
+        Ok(())
+    }
+
+    async fn reserve(&self, _claim: &AdmissionClaim<'_>) -> Result<AdmissionTicket, EngineError> {
+        Ok(AdmissionTicket::default())
+    }
+
+    fn settle(&self, _ticket: &AdmissionTicket, _outcome: &AdmissionOutcome<'_>) {}
+}
+
+/// A [`ToggleAdmission`] and the flag that restricts its key.
+fn toggle_admission() -> (Arc<AtomicBool>, Arc<dyn Admission>) {
+    let forbid = Arc::new(AtomicBool::new(false));
+    let admission = Arc::new(ToggleAdmission {
+        forbid: Arc::clone(&forbid),
+    });
+    (forbid, admission)
+}
+
+/// A streaming upstream that counts calls and runs cleanly to its terminal,
+/// so the stream's outcome is stored under its idempotency key.
+fn completing_stream_upstream(calls: Arc<AtomicUsize>) -> Router {
+    Router::new().route(
+        "/{*path}",
+        axum::routing::post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let chunks = vec![
+                    bytes::Bytes::from_static(
+                        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+                    ),
+                    bytes::Bytes::from_static(
+                        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"stored\"}}\n\n",
+                    ),
+                    bytes::Bytes::from_static(
+                        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                ];
+                let body_stream =
+                    futures::stream::iter(chunks).map(Ok::<_, std::convert::Infallible>);
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    Body::from_stream(body_stream),
+                )
+                    .into_response()
+            }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_tightened_allowlist_beats_a_cached_answer() {
+    // The allowlist verdict is slot 2, ahead of the cache lookup (slot 5):
+    // the cache outlives the rules it was filled under, so a key restricted
+    // after its answer was stored is refused, not served the stored answer.
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let (forbid, admission) = toggle_admission();
+    let engine = engine_with(
+        vec![provider(endpoint)],
+        test_config(),
+        Arc::clone(&bus),
+        Some(admission),
+        Some(MemoryCache::new(Duration::from_secs(60), 16)),
+    );
+
+    engine
+        .execute(
+            engine_request(false, "restricted prompt", "caller-a", None).with_request_id("req-1"),
+        )
+        .await
+        .expect("the first request runs while the key is still allowed");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    forbid.store(true, Ordering::SeqCst);
+
+    let refused = engine
+        .execute(
+            engine_request(false, "restricted prompt", "caller-a", None).with_request_id("req-2"),
+        )
+        .await
+        .expect_err("a restricted key must not be served the answer stored before the restriction");
+    assert!(
+        matches!(refused, EngineError::Forbidden(_)),
+        "got {refused:?}"
+    );
+    assert_eq!(refused.status_code(), 403);
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "the refused request never reaches the upstream"
+    );
+    assert!(
+        failed_rows(&bus).contains(&"req-2".to_owned()),
+        "the refusal is recorded on the request's ledger row: {:?}",
+        failed_rows(&bus)
+    );
+    assert!(
+        !completed_rows(&bus).iter().any(|(hit, _)| *hit),
+        "no row may record a served copy for the restricted key: {:?}",
+        completed_rows(&bus)
+    );
+}
+
+#[tokio::test]
+async fn a_tightened_allowlist_beats_an_idempotent_replay() {
+    // Slot 2 is also ahead of the idempotency claim (slot 4): a matching
+    // retry of a completed request replays the stored outcome — unless the
+    // key has been restricted since.
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let (forbid, admission) = toggle_admission();
+    let engine = engine_with(
+        vec![provider(endpoint)],
+        idempotency_config(),
+        Arc::clone(&bus),
+        Some(admission),
+        None,
+    );
+
+    engine
+        .execute(
+            engine_request(false, "idem restricted", "caller-a", Some("key-1"))
+                .with_request_id("req-1"),
+        )
+        .await
+        .expect("the first request runs while the key is still allowed");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    forbid.store(true, Ordering::SeqCst);
+
+    let refused = engine
+        .execute(
+            engine_request(false, "idem restricted", "caller-a", Some("key-1"))
+                .with_request_id("req-2"),
+        )
+        .await
+        .expect_err(
+            "a restricted key must not be replayed the outcome stored before the restriction",
+        );
+    assert!(
+        matches!(refused, EngineError::Forbidden(_)),
+        "got {refused:?}"
+    );
+    assert_eq!(refused.status_code(), 403);
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "the refused retry never reaches the upstream"
+    );
+    assert!(
+        failed_rows(&bus).contains(&"req-2".to_owned()),
+        "the refusal is recorded on the retry's ledger row: {:?}",
+        failed_rows(&bus)
+    );
+    assert!(
+        !completed_rows(&bus).iter().any(|(hit, _)| *hit),
+        "no row may record a replay for the restricted key: {:?}",
+        completed_rows(&bus)
+    );
+}
+
+#[tokio::test]
+async fn a_tightened_allowlist_beats_a_cached_answer_on_the_streaming_path() {
+    // Streaming twin. The stored answer a stream can be served is its
+    // idempotent replay (the response cache holds only complete
+    // non-streaming responses); slot 2 is ahead of it on this path too.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let endpoint = spawn_upstream(completing_stream_upstream(Arc::clone(&calls))).await;
+    let bus = Arc::new(RecordingBus::new());
+    let (forbid, admission) = toggle_admission();
+    let engine = engine_with(
+        vec![provider(endpoint)],
+        idempotency_config(),
+        Arc::clone(&bus),
+        Some(admission),
+        None,
+    );
+
+    let first = engine
+        .execute_stream(
+            engine_request(true, "stream restricted", "caller-a", Some("key-s"))
+                .with_request_id("req-1"),
+        )
+        .await
+        .expect("the first stream runs while the key is still allowed");
+    let events = collect_stream(first).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::MessageStop { .. })),
+        "the first stream runs to its terminal, so its outcome is stored: {events:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    forbid.store(true, Ordering::SeqCst);
+
+    let refused = engine
+        .execute_stream(
+            engine_request(true, "stream restricted", "caller-a", Some("key-s"))
+                .with_request_id("req-2"),
+        )
+        .await
+        .expect_err(
+            "a restricted key must not be replayed the stream stored before the restriction",
+        );
+    assert!(
+        matches!(refused, EngineError::Forbidden(_)),
+        "got {refused:?}"
+    );
+    assert_eq!(refused.status_code(), 403);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the refused retry never reaches the upstream"
+    );
+    assert!(
+        failed_rows(&bus).contains(&"req-2".to_owned()),
+        "the refusal is recorded on the retry's ledger row: {:?}",
+        failed_rows(&bus)
+    );
+    assert!(
+        !completed_rows(&bus).iter().any(|(hit, _)| *hit),
+        "no row may record a replay for the restricted key: {:?}",
+        completed_rows(&bus)
+    );
+}
+
+/// The two registry counts the engine's `Debug` output carries —
+/// `SingleFlight { in_flight: N }` and `StreamShares { in_flight: M }`, in
+/// that order — parsed with `str::find` and `parse`, so the probe needs no
+/// second public path onto the registries.
+fn in_flight(engine: &Engine) -> (usize, usize) {
+    let debug = format!("{engine:?}");
+    let count = |marker: &str| {
+        let at = debug.find(marker).map_or_else(
+            || panic!("the engine Debug output lacks {marker:?}: {debug}"),
+            |found| found + marker.len(),
+        );
+        let rest = &debug[at..];
+        let end = rest
+            .find(" }")
+            .unwrap_or_else(|| panic!("no count terminates after {marker:?}: {debug}"));
+        rest[..end]
+            .parse::<usize>()
+            .unwrap_or_else(|error| panic!("the count after {marker:?} is not a number: {error}"))
+    };
+    (
+        count("SingleFlight { in_flight: "),
+        count("StreamShares { in_flight: "),
+    )
+}
+
+/// A streaming upstream that waits `delay` and then streams cleanly to its
+/// terminal, so a leader stays in flight while a joiner parks on its share.
+fn clean_stream_upstream(calls: Arc<AtomicUsize>, delay: Duration) -> Router {
+    Router::new().route(
+        "/{*path}",
+        axum::routing::post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                let chunks = vec![
+                    bytes::Bytes::from_static(
+                        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_drain\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+                    ),
+                    bytes::Bytes::from_static(
+                        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"drained\"}}\n\n",
+                    ),
+                    bytes::Bytes::from_static(
+                        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                ];
+                let body_stream =
+                    futures::stream::iter(chunks).map(Ok::<_, std::convert::Infallible>);
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    Body::from_stream(body_stream),
+                )
+                    .into_response()
+            }
+        }),
+    )
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the five kinds of end share one engine state: sampling the registries \
+              after each in one test is what makes the drain claim cover success, \
+              failure, a vanished leader and both stream ends"
+)]
+#[tokio::test]
+async fn single_flight_registries_drain_after_every_kind_of_end() {
+    // Plan 06's Done statement, "nothing is retained after completion":
+    // every way a flight or a share can end — a successful shared run, a
+    // failing shared run, a leader aborted mid-flight, a clean shared
+    // stream, a mid-stream failure — must leave both registries empty.
+    let upstream = CountingUpstream::new(Duration::from_millis(150));
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let engine = build_engine(endpoint, Arc::new(RecordingBus::new()), None);
+
+    // 1. The probe is not vacuous: a leader mid-flight is visible in
+    //    SingleFlight, and only there.
+    let leader_engine = engine.clone();
+    let probe = tokio::spawn(async move {
+        leader_engine
+            .execute(engine_request(false, "drain probe", "caller-a", None))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        in_flight(&engine),
+        (1, 0),
+        "the probe must see the running leader's flight: {engine:?}"
+    );
+    probe
+        .await
+        .expect("the probe's task joins")
+        .expect("the probe's leader completes");
+
+    // 2. A successful shared run (four callers, one flight) drains.
+    let mut requests = Vec::new();
+    for i in 0..4 {
+        let engine = engine.clone();
+        requests.push(async move {
+            engine
+                .execute(
+                    engine_request(false, "drain shared", "caller-a", None)
+                        .with_request_id(format!("req-{i}")),
+                )
+                .await
+        });
+    }
+    for result in futures::future::join_all(requests).await {
+        result.expect("the shared run succeeds");
+    }
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "one probe call plus one shared upstream call"
+    );
+    assert_eq!(
+        in_flight(&engine),
+        (0, 0),
+        "the successful shared run releases its flight"
+    );
+
+    // 3. A failing shared run drains.
+    let failing = CountingUpstream::failing_after(Duration::from_millis(150));
+    let failing_engine = build_engine(
+        spawn_upstream(failing.router()).await,
+        Arc::new(RecordingBus::new()),
+        None,
+    );
+    let leader = failing_engine.execute(engine_request(false, "drain failing", "caller-a", None));
+    let joiner = failing_engine.execute(engine_request(false, "drain failing", "caller-a", None));
+    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    assert!(
+        matches!(leader, Err(EngineError::Upstream { status: 500, .. })),
+        "the leader fails: {leader:?}"
+    );
+    assert!(
+        matches!(joiner, Err(EngineError::Upstream { status: 500, .. })),
+        "the joiner shares the failure: {joiner:?}"
+    );
+    assert_eq!(
+        in_flight(&failing_engine),
+        (0, 0),
+        "the failing shared run releases its flight"
+    );
+
+    // 4. A leader aborted mid-flight drains once its joiner re-runs.
+    let leader_engine = engine.clone();
+    let leader = tokio::spawn(async move {
+        leader_engine
+            .execute(engine_request(false, "drain vanish", "caller-a", None))
+            .await
+    });
+    let joiner_engine = engine.clone();
+    let joiner = tokio::spawn(async move {
+        joiner_engine
+            .execute(
+                engine_request(false, "drain vanish", "caller-a", None)
+                    .with_request_id("req-joiner"),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        3,
+        "only the vanished leader's call is new; the joiner is parked on its flight"
+    );
+    assert!(
+        !joiner.is_finished(),
+        "the joiner is parked on the vanished leader's flight"
+    );
+    leader.abort();
+    let response = joiner
+        .await
+        .expect("the joiner task joins")
+        .expect("the joiner re-runs the request itself");
+    assert_eq!(response_text(&response), "hello from upstream");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        4,
+        "the joiner's re-execution ran upstream"
+    );
+    assert_eq!(
+        in_flight(&engine),
+        (0, 0),
+        "the aborted leader's release must drain the registry"
+    );
+
+    // 5. Streaming: a clean shared stream drains its share...
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stream_engine = build_engine(
+        spawn_upstream(clean_stream_upstream(
+            Arc::clone(&calls),
+            Duration::from_millis(120),
+        ))
+        .await,
+        Arc::new(RecordingBus::new()),
+        None,
+    );
+    let leader =
+        stream_engine.execute_stream(engine_request(true, "drain clean stream", "caller-a", None));
+    let joiner = stream_engine.execute_stream(
+        engine_request(true, "drain clean stream", "caller-a", None).with_request_id("req-joiner"),
+    );
+    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let leader_events = collect_stream(leader.expect("leader streams")).await;
+    let joiner_events = collect_stream(joiner.expect("joiner joins the shared stream")).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(leader_events, joiner_events);
+    assert!(
+        joiner_events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::MessageStop { .. })),
+        "the clean shared stream reached its terminal: {joiner_events:?}"
+    );
+    assert_eq!(
+        in_flight(&stream_engine),
+        (0, 0),
+        "the clean shared stream releases its share"
+    );
+
+    // ...and the mid_stream_failure_upstream stream drains too.
+    let failed_calls = Arc::new(AtomicUsize::new(0));
+    let failed_stream_engine = build_engine(
+        spawn_upstream(mid_stream_failure_upstream(
+            Arc::clone(&failed_calls),
+            Duration::from_millis(120),
+        ))
+        .await,
+        Arc::new(RecordingBus::new()),
+        None,
+    );
+    let stream = failed_stream_engine
+        .execute_stream(engine_request(
+            true,
+            "drain failing stream",
+            "caller-a",
+            None,
+        ))
+        .await
+        .expect("the stream commits before failing");
+    let events = collect_stream(stream).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::Error { .. })),
+        "the stream fails in-band: {events:?}"
+    );
+    assert_eq!(failed_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        in_flight(&failed_stream_engine),
+        (0, 0),
+        "the mid-stream failure releases its share"
     );
 }

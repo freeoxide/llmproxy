@@ -11,6 +11,7 @@ Run against an installed wheel:
     .venv-test/bin/python -m pytest tests -q
 """
 
+import gc
 import http.server
 import json
 import pathlib
@@ -57,9 +58,20 @@ class CannedUpstream:
                         "body": body,
                     }
                 if upstream.canned["kind"] == "json":
-                    payload = json.dumps(upstream.canned["body"]).encode()
-                    self.send_response(200)
+                    stall = upstream.canned.get("stall_ms") or 0
+                    if stall:
+                        time.sleep(stall / 1000.0)
+                    # Canonical form (compact, sorted keys), the same bytes the
+                    # Rust harness's serde_json produces: an error message can
+                    # embed the raw body text, so every language must serve
+                    # byte-identical canned bodies for the snapshots to hold.
+                    payload = json.dumps(
+                        upstream.canned["body"], separators=(",", ":"), sort_keys=True
+                    ).encode()
+                    self.send_response(upstream.canned.get("status") or 200)
                     self.send_header("content-type", "application/json")
+                    for name, value in (upstream.canned.get("headers") or {}).items():
+                        self.send_header(name, value)
                     self.send_header("content-length", str(len(payload)))
                     self.end_headers()
                     self.wfile.write(payload)
@@ -172,6 +184,28 @@ def test_case_matches_the_shared_snapshot(case, shared=load_shared()):
     assert normalize(snapshot) == expected
 
 
+@pytest.mark.parametrize("case", load_shared()["errors"], ids=lambda c: c["name"])
+def test_error_case_matches_the_shared_snapshot(case, shared=load_shared()):
+    """Upstream error responses replay with the same retry-policy fields in
+    every language: the normalized ProxyError equals the shared `error-*.json`
+    snapshot the Rust harness wrote (fix brief 10-8)."""
+    canned = shared["upstream_responses"][case["upstream_response"]]
+    upstream = CannedUpstream(canned)
+    provider = provider_for(shared, case["provider"], upstream.base_url)
+    proxy = make_proxy(shared, [provider])
+
+    fixture = (REPO_ROOT / shared["fixture_root"] / case["fixture"]).read_text()
+    body = json.loads(fixture)
+
+    with pytest.raises(ProxyError) as failure:
+        proxy.execute(case["provider"], case["dialect"], body)
+    error = error_info(failure.value)
+    assert failure.value.should_retry is True, "retryable upstream faults stay retryable"
+
+    expected = json.loads((SHARED / "snapshots" / ("%s.json" % case["snapshot"])).read_text())
+    assert normalize(error) == expected
+
+
 @pytest.mark.parametrize("case", load_shared()["translates"], ids=lambda c: c["name"])
 def test_translate_matches_the_shared_snapshot(case, shared=load_shared()):
     config = {
@@ -230,6 +264,65 @@ def test_failures_raise_proxy_error_with_status_and_kind(shared=load_shared()):
         proxy.execute("anthropic-upstream", "anthropic_messages", {"no": "model"})
     assert bad_body.value.status == 400
     assert bad_body.value.kind == "InvalidRequest"
+
+
+def test_constructor_config_errors_are_proxy_errors():
+    """A configuration mistake made in the constructor must surface as the
+    same ProxyError every other failure uses (with kind and status), not as
+    the raw native exception class."""
+    bad_protocol = {
+        "providers": [
+            {
+                "name": "broken",
+                "api_key": "k",
+                "auth_style": "bearer",
+                "adapters": {
+                    "a": {"protocol": "carrier-pigeon", "endpoint": "http://127.0.0.1:1"}
+                },
+                "routes": {"messages": "a"},
+            }
+        ]
+    }
+    with pytest.raises(ProxyError) as unknown_protocol:
+        Proxy(bad_protocol)
+    assert unknown_protocol.value.kind == "InvalidConfig"
+    assert unknown_protocol.value.status == 500
+
+    with pytest.raises(ProxyError) as zero_timeout:
+        Proxy({"providers": [], "request_timeout_secs": 0})
+    assert zero_timeout.value.kind == "InvalidConfig"
+    assert zero_timeout.value.status == 500
+    assert zero_timeout.value.message == "request_timeout_secs must be at least 1"
+
+
+def test_request_timeout_is_enforced(shared=load_shared()):
+    """``request_timeout_secs`` bounds the whole request: an upstream that
+    accepts the connection and then stalls for 30 s must surface as a
+    ProxyError within the budget, not wait out the stall."""
+    upstream = CannedUpstream(
+        {
+            "kind": "json",
+            "stall_ms": 30_000,
+            "body": shared["upstream_responses"]["anthropic_json"]["body"],
+        }
+    )
+    provider = provider_for(shared, "anthropic-upstream", upstream.base_url)
+    proxy = Proxy(
+        {"providers": [provider], "record_usage": False, "request_timeout_secs": 1}
+    )
+    body = {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    started = time.monotonic()
+    with pytest.raises(ProxyError) as stalled:
+        proxy.execute("anthropic-upstream", "anthropic_messages", body)
+    assert time.monotonic() - started < 5, "the whole-request deadline ended the stall"
+    assert stalled.value.kind == "UpstreamTimeout"
+    assert stalled.value.status == 504
+    assert stalled.value.should_retry is True
 
 
 def test_cancellation_stops_delivery_and_settles_client_cancelled(shared=load_shared()):
@@ -348,6 +441,144 @@ def test_cancel_from_another_thread_unblocks_a_blocked_next(shared=load_shared()
          "messages": [{"role": "user", "content": "again"}]},
     )
     assert "id" in followup
+
+
+def stalled_stream_proxy(shared):
+    """A recording proxy against a stalled SSE upstream (one event, then
+    nothing for an hour) plus a fast JSON followup upstream."""
+    scenario = shared["cancellation"]
+    sse = CannedUpstream(
+        shared["upstream_responses"][scenario["upstream_response"]], 3_600_000
+    )
+    json_upstream = CannedUpstream(shared["upstream_responses"]["anthropic_json"])
+    proxy = make_proxy(
+        shared,
+        [
+            provider_for(shared, scenario["stream_provider"], sse.base_url),
+            provider_for(shared, scenario["followup_provider"], json_upstream.base_url),
+        ],
+        record_usage=True,
+    )
+    return proxy, scenario
+
+
+def wait_for_client_cancelled(proxy, timeout, why):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rows = proxy.usage_events()
+        if any(
+            row.get("kind") == "response_failed"
+            and row.get("error_kind") == "ClientCancelled"
+            for row in rows
+        ):
+            return
+        time.sleep(0.05)
+    pytest.fail("%s: %r" % (why, proxy.usage_events()))
+
+
+def test_leaving_a_with_block_cancels(shared=load_shared()):
+    proxy, scenario = stalled_stream_proxy(shared)
+
+    with proxy.execute_stream(
+        scenario["stream_provider"], scenario["dialect"], scenario["request"]
+    ) as stream:
+        first = next(iter(stream))
+        assert "MessageStart" in first
+
+    assert stream.cancelled, "leaving the with block must cancel the stream"
+    wait_for_client_cancelled(
+        proxy,
+        scenario.get("settle_timeout_secs", 5),
+        "the ClientCancelled row must land after the with block",
+    )
+
+
+def test_breaking_out_of_a_loop_over_a_temporary_stream_cancels(shared=load_shared()):
+    proxy, scenario = stalled_stream_proxy(shared)
+
+    for _ in proxy.execute_stream(
+        scenario["stream_provider"], scenario["dialect"], scenario["request"]
+    ):
+        break
+
+    gc.collect()
+    wait_for_client_cancelled(
+        proxy,
+        scenario.get("settle_timeout_secs", 5),
+        "the ClientCancelled row must land after the temporary stream is released",
+    )
+
+
+def test_deleting_the_stream_cancels(shared=load_shared()):
+    proxy, scenario = stalled_stream_proxy(shared)
+    stream = proxy.execute_stream(
+        scenario["stream_provider"], scenario["dialect"], scenario["request"]
+    )
+    first = next(iter(stream))
+    assert "MessageStart" in first
+
+    del stream
+    gc.collect()
+    wait_for_client_cancelled(
+        proxy,
+        scenario.get("settle_timeout_secs", 5),
+        "the ClientCancelled row must land after the stream is deleted",
+    )
+
+
+def test_a_fully_consumed_stream_that_is_released_stays_completed(shared=load_shared()):
+    def completed_row_lands(proxy, timeout, why):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rows = proxy.usage_events()
+            if any(row.get("kind") == "response_completed" for row in rows):
+                return rows
+            time.sleep(0.05)
+        pytest.fail("%s: %r" % (why, proxy.usage_events()))
+
+    scenario = shared["cancellation"]
+    body = scenario["request"]
+
+    # Drained to the end (StopIteration), then released.
+    fast = CannedUpstream(shared["upstream_responses"][scenario["upstream_response"]])
+    proxy = make_proxy(
+        shared,
+        [provider_for(shared, scenario["stream_provider"], fast.base_url)],
+        record_usage=True,
+    )
+    with proxy.execute_stream(
+        scenario["stream_provider"], scenario["dialect"], body
+    ) as stream:
+        with pytest.raises(StopIteration):
+            while True:
+                next(iter(stream))
+    rows = completed_row_lands(
+        proxy,
+        scenario.get("settle_timeout_secs", 5),
+        "the completed row must land after a drained stream is released",
+    )
+    assert not any(row.get("kind") == "response_failed" for row in rows), rows
+    assert not stream.cancelled
+
+    # Released right after the terminal event, without reading to the end.
+    fast = CannedUpstream(shared["upstream_responses"][scenario["upstream_response"]])
+    proxy = make_proxy(
+        shared,
+        [provider_for(shared, scenario["stream_provider"], fast.base_url)],
+        record_usage=True,
+    )
+    for event in proxy.execute_stream(
+        scenario["stream_provider"], scenario["dialect"], body
+    ):
+        if "MessageStop" in event:
+            break
+    gc.collect()
+    rows = completed_row_lands(
+        proxy,
+        scenario.get("settle_timeout_secs", 5),
+        "the completed row must land after a release at the terminal event",
+    )
+    assert not any(row.get("kind") == "response_failed" for row in rows), rows
 
 
 def test_usage_events_record_the_lifecycle_when_opted_in(shared=load_shared()):

@@ -7,6 +7,7 @@
 
 use llm_proxy_protocol::core::{Cost, ModelRef, StopReason, Usage};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use time::OffsetDateTime;
 
 #[cfg(feature = "sqlite")]
@@ -18,8 +19,9 @@ mod usage_query;
 pub use sqlite::{RetentionPolicy, SqliteEventBus, StorageError, run_retention_pass};
 #[cfg(feature = "sqlite")]
 pub use usage_query::{
-    CallerSummary, CostTotals, GroupBy, MAX_PAGE_LIMIT, RequestFilter, RequestRow, RequestsPage,
-    SummaryGroup, TokenCounts, UsageQueryError, UsageReader, now_unix_millis,
+    CallerDaySpend, CallerSummary, CostTotals, GroupBy, MAX_PAGE_LIMIT, RequestFilter, RequestRow,
+    RequestsPage, SummaryGroup, TokenCounts, UsageQueryError, UsageReader, now_unix_millis,
+    spend_since,
 };
 
 /// One request/response lifecycle event, ready to persist or emit.
@@ -52,9 +54,13 @@ pub struct RequestReceived {
     pub caller: String,
     /// Provider name from the URL path.
     pub provider: String,
-    /// Route kind (`"chat_completions"` or `"messages"`).
+    /// Route kind (`"chat_completions"`, `"messages"`, `"responses"`,
+    /// `"generate_content"`, `"embeddings"`, `"rerank"`,
+    /// `"audio_transcriptions"`, `"audio_speech"`, `"images_generations"`,
+    /// `"files"`, `"batches"`).
     pub route_kind: String,
-    /// Client protocol (`"openai_chat"` or `"anthropic"`).
+    /// Client protocol (`"openai_chat"`, `"anthropic"`, `"openai_responses"`,
+    /// `"gemini"`, `"ollama"`).
     pub client_protocol: String,
     /// Requested and upstream model.
     pub model: ModelRef,
@@ -126,6 +132,39 @@ pub struct ResponseFailed {
     pub http_status: u16,
     /// Request latency in milliseconds.
     pub latency_ms: u64,
+}
+
+impl ResponseFailed {
+    /// Builds the failure row: the timestamp is stamped now and
+    /// `latency_ms` is computed from `start` (saturating at `u64::MAX`).
+    /// `None` start records latency 0 — the failure landed before any
+    /// request start was captured.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one failure row has seven facts; a params struct would repeat the row's own field list"
+    )]
+    pub fn new(
+        request_id: impl Into<String>,
+        provider: Option<&str>,
+        model: Option<&ModelRef>,
+        error_kind: impl Into<String>,
+        message: impl Into<String>,
+        http_status: u16,
+        start: Option<Instant>,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            timestamp: OffsetDateTime::now_utc(),
+            provider: provider.map(str::to_owned),
+            model: model.cloned(),
+            error_kind: error_kind.into(),
+            message: message.into(),
+            http_status,
+            latency_ms: start.map_or(0, |start| {
+                start.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
+            }),
+        }
+    }
 }
 
 /// Event payload for one upstream attempt (plan 04 step 1, conflict 8):

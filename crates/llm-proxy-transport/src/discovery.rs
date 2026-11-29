@@ -18,6 +18,9 @@ const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 
 const MAX_DISCOVERY_ERROR_BODY_BYTES: usize = 2048;
 
+const DISCOVERY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// GET-capable HTTP client for provider model discovery.
 #[derive(Debug, Clone)]
 pub struct DiscoveryClient {
@@ -28,17 +31,23 @@ impl DiscoveryClient {
     /// Build a discovery client with short, independent timeouts; errors if the
     /// HTTP client cannot be constructed.
     pub fn try_new() -> Result<Self, ProviderError> {
-        let http = Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .redirect(crate::client::same_origin_redirect_policy())
-            .build()
-            .map_err(crate::client::provider_error_from_reqwest)?;
+        Self::with_timeouts(DISCOVERY_CONNECT_TIMEOUT, DISCOVERY_REQUEST_TIMEOUT)
+    }
+
+    /// Build a discovery client with explicit, independent connect and
+    /// whole-request timeouts; [`Self::try_new`] applies the 10s/30s defaults,
+    /// tests inject small values so timeouts stay observable.
+    pub(crate) fn with_timeouts(
+        connect: Duration,
+        request: Duration,
+    ) -> Result<Self, ProviderError> {
+        let http = build_client(None, connect, request)?;
         Ok(Self { http })
     }
 
     /// Fetch and normalize the configured provider model list; errors on missing
-    /// discovery config, invalid responses, pagination, or transport failures.
+    /// discovery config, invalid responses, stalled or over-limit pagination,
+    /// or transport failures.
     pub async fn discover(
         &self,
         provider: &ProviderConfig,
@@ -50,6 +59,18 @@ impl DiscoveryClient {
             ))
         })?;
 
+        // Model discovery carries the provider's API key, so it is provider
+        // upstream traffic like chat: an `[provider.egress]` proxy must carry
+        // it too (discovery is infrequent, so the client is built per call).
+        let http = match provider.egress.as_ref() {
+            Some(egress) => build_client(
+                Some(&egress.proxy),
+                DISCOVERY_CONNECT_TIMEOUT,
+                DISCOVERY_REQUEST_TIMEOUT,
+            )?,
+            None => self.http.clone(),
+        };
+
         let mut url = Url::parse(&discovery.endpoint).map_err(|error| {
             ProviderError::InvalidConfig(format!("invalid discovery endpoint: {error}"))
         })?;
@@ -58,7 +79,7 @@ impl DiscoveryClient {
         let mut previous_token: Option<String> = None;
 
         for _ in 0..discovery.max_pages {
-            let value = self.fetch_page(provider, &url).await?;
+            let value = self.fetch_page(&http, provider, &url).await?;
             dropped += parse_models(discovery.kind, &value, &mut models)?;
             if models.len() > discovery.max_models {
                 return Err(ProviderError::InvalidConfig(format!(
@@ -67,7 +88,7 @@ impl DiscoveryClient {
                 )));
             }
 
-            let Some((name, token)) = next_page(discovery.kind, &value) else {
+            let Some((name, token)) = next_page(discovery.kind, &value)? else {
                 models.sort_by(|a, b| a.id.cmp(&b.id));
                 models.dedup_by(|a, b| a.id == b.id);
                 if dropped > 0 {
@@ -82,15 +103,11 @@ impl DiscoveryClient {
             };
 
             if previous_token.as_deref() == Some(token.as_str()) {
-                tracing::warn!(
-                    provider = %provider.name,
-                    token = %token,
-                    "discovery pagination token did not advance; stopping early \
-                     to avoid repeated identical page fetches",
-                );
-                models.sort_by(|a, b| a.id.cmp(&b.id));
-                models.dedup_by(|a, b| a.id == b.id);
-                return Ok(models);
+                return Err(ProviderError::InvalidConfig(format!(
+                    "provider \"{}\" discovery pagination token did not advance after {} model(s)",
+                    provider.name,
+                    models.len()
+                )));
             }
             previous_token = Some(token.clone());
 
@@ -106,6 +123,10 @@ impl DiscoveryClient {
     /// GET `url` (no credentials attached) and parse the response as JSON,
     /// bounded by `max_bytes`. Operator tooling uses this — the models.dev
     /// pricing sync (plan 05 step 9).
+    ///
+    /// Unlike [`DiscoveryClient::discover`], the request is not stamped with
+    /// the self-loop hop header: a public catalogue URL is not a provider
+    /// upstream.
     pub async fn fetch_json(&self, url: &str, max_bytes: usize) -> Result<Value, ProviderError> {
         let url = Url::parse(url).map_err(|error| {
             ProviderError::InvalidConfig(format!("invalid catalogue URL: {error}"))
@@ -113,13 +134,9 @@ impl DiscoveryClient {
         self.send_once(self.http.get(url), max_bytes).await
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "the retry loop below runs at least once and every `continue` stores the \
-                  error, so `last_error` is always Some at the tail expression"
-    )]
     async fn fetch_page(
         &self,
+        http: &Client,
         provider: &ProviderConfig,
         url: &Url,
     ) -> Result<Value, ProviderError> {
@@ -127,15 +144,14 @@ impl DiscoveryClient {
             ProviderError::InvalidConfig("missing discovery configuration".to_owned())
         })?;
 
-        let mut last_error = None;
-        for attempt in 0..=Self::MAX_TRANSIENT_RETRIES {
-            if attempt > 0 {
-                tokio::time::sleep(Self::RETRY_BACKOFF).await;
-            }
-            let request = self.build_request(provider, discovery, url);
+        let mut attempt = 0;
+        loop {
+            let request = self.build_request(http, provider, discovery, url);
             match self.send_once(request, discovery.max_response_bytes).await {
-                Ok(value) => return Ok(value),
-                Err(error) if Self::is_transient(&error) => {
+                Ok(page) => return Ok(page),
+                Err(error)
+                    if Self::is_transient(&error) && attempt < Self::MAX_TRANSIENT_RETRIES =>
+                {
                     tracing::warn!(
                         provider = %provider.name,
                         attempt,
@@ -143,13 +159,12 @@ impl DiscoveryClient {
                         error = %error,
                         "transient discovery failure; retrying",
                     );
-                    last_error = Some(error);
-                    continue;
+                    attempt += 1;
+                    tokio::time::sleep(Self::RETRY_BACKOFF).await;
                 }
                 Err(error) => return Err(error),
             }
         }
-        Err(last_error.expect("retry loop ran at least once"))
     }
 
     /// Upper bound on retries after the first attempt for a transient failure;
@@ -169,11 +184,15 @@ impl DiscoveryClient {
 
     fn build_request(
         &self,
+        http: &Client,
         provider: &ProviderConfig,
         discovery: &ProviderDiscoveryConfig,
         url: &Url,
     ) -> RequestBuilder {
-        let mut request = self.http.get(url.clone());
+        let mut request = http.get(url.clone());
+        // Self-loop marker (backlog 32): a discovery endpoint that points
+        // back at an llm-proxy must be answered 508 instead of looping.
+        request = request.header(llm_proxy_core::HOP_HEADER, llm_proxy_core::HOP_HEADER_VALUE);
         let api_key: &str = provider.api_key.expose_secret();
         request = match provider.auth_style {
             AuthStyle::Bearer => request.bearer_auth(api_key),
@@ -308,50 +327,66 @@ fn set_query_parameter(url: &mut Url, name: &str, value: &str) {
     serializer.append_pair(name, value);
 }
 
-fn next_page(kind: ProviderDiscoveryKind, value: &Value) -> Option<(&'static str, String)> {
+fn next_page(
+    kind: ProviderDiscoveryKind,
+    value: &Value,
+) -> Result<Option<(&'static str, String)>, ProviderError> {
     match kind {
-        ProviderDiscoveryKind::GeminiModels => value
+        ProviderDiscoveryKind::GeminiModels => Ok(value
             .get("nextPageToken")
             .and_then(Value::as_str)
             .filter(|token| !token.is_empty())
-            .map(|token| ("pageToken", token.to_owned())),
+            .map(|token| ("pageToken", token.to_owned()))),
         ProviderDiscoveryKind::AnthropicModels => {
             let has_more = value
                 .get("has_more")
                 .and_then(Value::as_bool)
                 .is_some_and(|b| b);
             if !has_more {
-                return None;
+                return Ok(None);
             }
-            let token = value.get("last_id").and_then(Value::as_str);
-            if token.is_none() {
-                tracing::warn!(
-                    "Anthropic discovery: has_more is true but last_id is missing; \
-                     pagination will stop early"
-                );
+            let token = value
+                .get("last_id")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty());
+            match token {
+                Some(token) => Ok(Some(("after_id", token.to_owned()))),
+                None => Err(ProviderError::InvalidConfig(
+                    "Anthropic discovery response has `has_more` without `last_id`".to_owned(),
+                )),
             }
-            token.map(|t| ("after_id", t.to_owned()))
         }
-        ProviderDiscoveryKind::FireworksAccountModels => value
+        ProviderDiscoveryKind::FireworksAccountModels => Ok(value
             .get("nextPageToken")
             .or_else(|| value.get("next_page_token"))
             .and_then(Value::as_str)
             .filter(|token| !token.is_empty())
-            .map(|token| ("pageToken", token.to_owned())),
-        _ => None,
+            .map(|token| ("pageToken", token.to_owned()))),
+        _ => Ok(None),
     }
 }
 
-impl Default for DiscoveryClient {
-    /// Returns a default discovery client; panics if the HTTP client cannot be
-    /// constructed — use [`DiscoveryClient::try_new`] for the fallible form.
-    #[expect(
-        clippy::expect_used,
-        reason = "Default is infallible in practice; try_new is the fallible constructor"
-    )]
-    fn default() -> Self {
-        Self::try_new().expect("default discovery HTTP client configuration is valid")
+/// Build the discovery HTTP client: direct when `proxy` is `None`, otherwise
+/// routed through the configured `[provider.egress]` forward proxy, with the
+/// same independent timeouts and same-origin redirect policy either way.
+fn build_client(
+    proxy: Option<&str>,
+    connect: Duration,
+    request: Duration,
+) -> Result<Client, ProviderError> {
+    let mut builder = Client::builder()
+        .connect_timeout(connect)
+        .timeout(request)
+        .redirect(crate::client::same_origin_redirect_policy());
+    if let Some(proxy_url) = proxy {
+        crate::client::validate_egress_proxy_url(proxy_url)?;
+        let proxy =
+            reqwest::Proxy::all(proxy_url).map_err(crate::client::provider_error_from_reqwest)?;
+        builder = builder.proxy(proxy);
     }
+    builder
+        .build()
+        .map_err(crate::client::provider_error_from_reqwest)
 }
 
 #[cfg(test)]
@@ -359,6 +394,7 @@ mod tests {
     use super::*;
     use axum::Json;
     use axum::Router;
+    use axum::extract::Query;
     use axum::extract::State;
     use axum::http::HeaderMap;
     use axum::routing::get;
@@ -367,6 +403,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -402,6 +439,17 @@ mod tests {
             .unwrap_or("missing");
         Json(json!({
             "data": [{"id": version}],
+            "has_more": false
+        }))
+    }
+
+    async fn echo_hop(headers: HeaderMap) -> Json<Value> {
+        let hop = headers
+            .get(llm_proxy_core::HOP_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("missing");
+        Json(json!({
+            "data": [{"id": hop}],
             "has_more": false
         }))
     }
@@ -457,7 +505,8 @@ mod tests {
             HashMap::new(),
         );
 
-        let models = DiscoveryClient::default()
+        let models = DiscoveryClient::try_new()
+            .expect("client")
             .discover(&provider)
             .await
             .expect("Anthropic discovery should succeed");
@@ -473,12 +522,31 @@ mod tests {
         let provider =
             discovery_provider(endpoint, ProviderDiscoveryKind::AnthropicModels, headers);
 
-        let models = DiscoveryClient::default()
+        let models = DiscoveryClient::try_new()
+            .expect("client")
             .discover(&provider)
             .await
             .expect("Anthropic discovery should succeed");
 
         assert_eq!(models[0].id, "2024-01-01");
+    }
+
+    #[tokio::test]
+    async fn discovery_requests_carry_the_hop_marker() {
+        let endpoint = start_test_server(Router::new().route("/models", get(echo_hop))).await;
+        let provider = discovery_provider(
+            endpoint,
+            ProviderDiscoveryKind::OpenAiCompatibleModels,
+            HashMap::new(),
+        );
+
+        let models = DiscoveryClient::try_new()
+            .expect("client")
+            .discover(&provider)
+            .await
+            .expect("discovery should succeed");
+
+        assert_eq!(models[0].id, "1");
     }
 
     #[tokio::test]
@@ -508,7 +576,8 @@ mod tests {
         );
         provider.discovery.as_mut().unwrap().max_pages = 1;
 
-        let error = DiscoveryClient::default()
+        let error = DiscoveryClient::try_new()
+            .expect("client")
             .discover(&provider)
             .await
             .expect_err("page limit should stop pagination");
@@ -531,7 +600,8 @@ mod tests {
         );
         provider.discovery.as_mut().unwrap().max_models = 1;
 
-        let error = DiscoveryClient::default()
+        let error = DiscoveryClient::try_new()
+            .expect("client")
             .discover(&provider)
             .await
             .expect_err("model limit should stop discovery");
@@ -553,7 +623,8 @@ mod tests {
         );
         provider.discovery.as_mut().unwrap().max_response_bytes = 8;
 
-        let error = DiscoveryClient::default()
+        let error = DiscoveryClient::try_new()
+            .expect("client")
             .discover(&provider)
             .await
             .expect_err("response size limit should stop discovery");
@@ -562,7 +633,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_stops_on_non_advancing_pagination_token() {
+    async fn discovery_fails_when_pagination_token_does_not_advance() {
         async fn static_token_models(State(calls): State<Arc<AtomicUsize>>) -> Json<Value> {
             calls.fetch_add(1, Ordering::SeqCst);
             Json(json!({
@@ -587,18 +658,230 @@ mod tests {
             HashMap::new(),
         );
 
-        let models = DiscoveryClient::default()
+        let error = DiscoveryClient::try_new()
+            .expect("client")
             .discover(&provider)
             .await
-            .expect("non-advancing token should stop early, not error");
+            .expect_err("a stalled pagination token must fail discovery");
 
+        assert!(
+            matches!(error, ProviderError::InvalidConfig(ref message) if message.contains("did not advance")),
+            "expected InvalidConfig mentioning 'did not advance', got: {error}"
+        );
         assert_eq!(
             calls.load(Ordering::SeqCst),
             2,
             "pagination should stop after detecting the repeated token"
         );
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "models/gemini-pro");
+    }
+
+    #[tokio::test]
+    async fn discovery_fails_when_anthropic_has_more_without_last_id() {
+        let endpoint = start_test_server(Router::new().route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "claude-x"}], "has_more": true})) }),
+        ))
+        .await;
+        let provider = discovery_provider(
+            endpoint,
+            ProviderDiscoveryKind::AnthropicModels,
+            HashMap::new(),
+        );
+
+        let error = DiscoveryClient::try_new()
+            .expect("client")
+            .discover(&provider)
+            .await
+            .expect_err("`has_more` without `last_id` must fail discovery");
+
+        assert!(
+            matches!(error, ProviderError::InvalidConfig(ref message) if message.contains("has_more")),
+            "expected InvalidConfig mentioning 'has_more', got: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_pagination_follows_has_more_with_after_id() {
+        #[derive(Clone)]
+        struct Seen {
+            calls: Arc<AtomicUsize>,
+            after_id_hits: Arc<AtomicUsize>,
+            versions: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        async fn paged_models(
+            State(seen): State<Seen>,
+            Query(params): Query<HashMap<String, String>>,
+            headers: HeaderMap,
+        ) -> Json<Value> {
+            seen.calls.fetch_add(1, Ordering::SeqCst);
+            seen.versions.lock().expect("versions lock").push(
+                headers
+                    .get(ANTHROPIC_VERSION_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("missing")
+                    .to_owned(),
+            );
+            if params.get("after_id").map(String::as_str) == Some("b") {
+                seen.after_id_hits.fetch_add(1, Ordering::SeqCst);
+                Json(json!({"data": [{"id": "a"}], "has_more": false}))
+            } else {
+                Json(json!({"data": [{"id": "b"}], "has_more": true, "last_id": "b"}))
+            }
+        }
+
+        let seen = Seen {
+            calls: Arc::new(AtomicUsize::new(0)),
+            after_id_hits: Arc::new(AtomicUsize::new(0)),
+            versions: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let endpoint = start_test_server(
+            Router::new()
+                .route("/models", get(paged_models))
+                .with_state(seen.clone()),
+        )
+        .await;
+        let provider = discovery_provider(
+            endpoint,
+            ProviderDiscoveryKind::AnthropicModels,
+            HashMap::new(),
+        );
+
+        let models = DiscoveryClient::try_new()
+            .expect("client")
+            .discover(&provider)
+            .await
+            .expect("anthropic pagination must follow has_more via after_id");
+
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"], "both pages must be merged and sorted");
+        assert_eq!(
+            seen.calls.load(Ordering::SeqCst),
+            2,
+            "two pages: the first and the after_id=b follow-up"
+        );
+        assert_eq!(
+            seen.after_id_hits.load(Ordering::SeqCst),
+            1,
+            "the server must see after_id=b exactly once"
+        );
+        let versions = seen.versions.lock().expect("versions lock").clone();
+        assert_eq!(
+            versions,
+            vec![
+                DEFAULT_ANTHROPIC_VERSION.to_owned(),
+                DEFAULT_ANTHROPIC_VERSION.to_owned()
+            ],
+            "every discovery request must carry anthropic-version 2023-06-01"
+        );
+    }
+
+    #[tokio::test]
+    async fn fireworks_account_models_parse_models_and_next_page_token() {
+        async fn account_models(
+            State(seen): State<Arc<std::sync::Mutex<Vec<Option<String>>>>>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> Json<Value> {
+            seen.lock()
+                .expect("page-token lock")
+                .push(params.get("pageToken").cloned());
+            if params.get("pageToken").map(String::as_str) == Some("t1") {
+                Json(json!({"data": [{"id": "m2"}]}))
+            } else {
+                Json(json!({
+                    "models": [{"name": "accounts/x/models/m1", "displayName": "M1"}],
+                    "nextPageToken": "t1"
+                }))
+            }
+        }
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let endpoint = start_test_server(
+            Router::new()
+                .route("/models", get(account_models))
+                .with_state(Arc::clone(&seen)),
+        )
+        .await;
+        let provider = discovery_provider(
+            endpoint,
+            ProviderDiscoveryKind::FireworksAccountModels,
+            HashMap::new(),
+        );
+
+        let models = DiscoveryClient::try_new()
+            .expect("client")
+            .discover(&provider)
+            .await
+            .expect("fireworks account models must parse both page shapes");
+
+        assert_eq!(models.len(), 2, "both pages must be consumed");
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["accounts/x/models/m1", "m2"], "output must be sorted");
+        assert_eq!(
+            models[0].display_name.as_deref(),
+            Some("M1"),
+            "displayName must map to display_name"
+        );
+        assert_eq!(
+            *seen.lock().expect("page-token lock"),
+            vec![None, Some("t1".to_owned())],
+            "the next page must be requested with pageToken=t1 exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_deduplicates_ids_across_pages_keeping_first_seen_metadata() {
+        async fn duplicated_pages(
+            State(calls): State<Arc<AtomicUsize>>,
+            Query(params): Query<HashMap<String, String>>,
+        ) -> Json<Value> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if params.contains_key("after_id") {
+                Json(json!({"data": [{"id": "dup", "display_name": "Second"}], "has_more": false}))
+            } else {
+                Json(json!({
+                    "data": [{"id": "zzz"}, {"id": "dup", "display_name": "First"}],
+                    "has_more": true,
+                    "last_id": "zzz"
+                }))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let endpoint = start_test_server(
+            Router::new()
+                .route("/models", get(duplicated_pages))
+                .with_state(Arc::clone(&calls)),
+        )
+        .await;
+        let provider = discovery_provider(
+            endpoint,
+            ProviderDiscoveryKind::AnthropicModels,
+            HashMap::new(),
+        );
+
+        let models = DiscoveryClient::try_new()
+            .expect("client")
+            .discover(&provider)
+            .await
+            .expect("duplicate ids across pages must be deduplicated, not fail");
+
+        let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["dup", "zzz"],
+            "duplicates removed, deterministic sorted order"
+        );
+        let dup = models
+            .iter()
+            .find(|model| model.id == "dup")
+            .expect("dup entry kept");
+        assert_eq!(
+            dup.display_name.as_deref(),
+            Some("First"),
+            "dedup must keep the first-seen metadata"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -730,7 +1013,8 @@ mod tests {
         .await;
         let provider = discovery_provider_with_auth(endpoint, auth_style, SECRET);
 
-        let models = DiscoveryClient::default()
+        let models = DiscoveryClient::try_new()
+            .expect("client")
             .discover(&provider)
             .await
             .expect("discovery should succeed");
@@ -788,5 +1072,290 @@ mod tests {
             Some("Bearer "),
         )
         .await;
+    }
+
+    async fn record_absolute_uri_target(
+        State(seen): State<Arc<std::sync::Mutex<Option<String>>>>,
+        uri: axum::http::Uri,
+    ) -> Json<Value> {
+        *seen.lock().expect("seen-target lock") = Some(uri.to_string());
+        Json(json!({"data": [{"id": "m"}], "has_more": false}))
+    }
+
+    #[tokio::test]
+    async fn discovery_goes_through_the_provider_egress_proxy() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let app = Router::new()
+            .fallback(record_absolute_uri_target)
+            .with_state(Arc::clone(&seen));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let proxy_base = format!("http://{address}");
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::trace!(%error, "test egress proxy stopped");
+            }
+        });
+
+        let mut provider = discovery_provider(
+            "http://upstream.invalid/models".to_owned(),
+            ProviderDiscoveryKind::OpenAiCompatibleModels,
+            HashMap::new(),
+        );
+        provider.egress = Some(llm_proxy_core::ProviderEgressConfig { proxy: proxy_base });
+
+        let client = DiscoveryClient::try_new().expect("client");
+        let models = client
+            .discover(&provider)
+            .await
+            .expect("discovery must reach upstream.invalid through the provider egress proxy");
+
+        assert_eq!(models[0].id, "m");
+        let seen_target = seen.lock().expect("seen-target lock").clone();
+        assert!(
+            seen_target
+                .as_deref()
+                .is_some_and(|target| target.contains("upstream.invalid")),
+            "the proxy stub must see the absolute upstream.invalid target, got {seen_target:?}"
+        );
+    }
+
+    async fn flaky_models(State(calls): State<Arc<AtomicUsize>>) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let attempt = calls.fetch_add(1, Ordering::SeqCst);
+        if attempt < 2 {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response();
+        }
+        Json(json!({"data": [{"id": "m"}]})).into_response()
+    }
+
+    async fn always_failing_models(
+        State(calls): State<Arc<AtomicUsize>>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        calls.fetch_add(1, Ordering::SeqCst);
+        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "down").into_response()
+    }
+
+    #[tokio::test]
+    async fn transient_failures_retry_exactly_max_times() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recovers = Router::new()
+            .route("/models", get(flaky_models))
+            .with_state(Arc::clone(&calls));
+        let endpoint = start_test_server(recovers).await;
+        let provider = discovery_provider(
+            endpoint,
+            ProviderDiscoveryKind::OpenAiCompatibleModels,
+            HashMap::new(),
+        );
+
+        let models = DiscoveryClient::try_new()
+            .expect("client")
+            .discover(&provider)
+            .await
+            .expect("two transient failures must exhaust the retry budget and then succeed");
+        assert_eq!(models[0].id, "m");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1 + DiscoveryClient::MAX_TRANSIENT_RETRIES as usize,
+            "a transient failure must be retried exactly MAX_TRANSIENT_RETRIES times"
+        );
+
+        let failures = Arc::new(AtomicUsize::new(0));
+        let failing = Router::new()
+            .route("/models", get(always_failing_models))
+            .with_state(Arc::clone(&failures));
+        let endpoint = start_test_server(failing).await;
+        let provider = discovery_provider(
+            endpoint,
+            ProviderDiscoveryKind::OpenAiCompatibleModels,
+            HashMap::new(),
+        );
+
+        let error = DiscoveryClient::try_new()
+            .expect("client")
+            .discover(&provider)
+            .await
+            .expect_err("persistent failure must surface after the retry budget");
+        assert!(
+            matches!(error, ProviderError::Api { ref status, .. } if (500..600).contains(status)),
+            "expected the last transient (5xx) error, got: {error}"
+        );
+        assert_eq!(
+            failures.load(Ordering::SeqCst),
+            1 + DiscoveryClient::MAX_TRANSIENT_RETRIES as usize,
+            "no attempt may be made beyond 1 + MAX_TRANSIENT_RETRIES"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_request_timeout_is_enforced_and_not_retried_forever() {
+        async fn slow_models(State(calls): State<Arc<AtomicUsize>>) -> Json<Value> {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Json(json!({"data": [{"id": "m"}]}))
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let endpoint = start_test_server(
+            Router::new()
+                .route("/models", get(slow_models))
+                .with_state(Arc::clone(&calls)),
+        )
+        .await;
+        let provider = discovery_provider(
+            endpoint,
+            ProviderDiscoveryKind::OpenAiCompatibleModels,
+            HashMap::new(),
+        );
+
+        let started = Instant::now();
+        let error =
+            DiscoveryClient::with_timeouts(Duration::from_secs(1), Duration::from_millis(200))
+                .expect("client")
+                .discover(&provider)
+                .await
+                .expect_err("a 200ms request timeout must abort a handler that sleeps 5s");
+
+        assert!(
+            matches!(
+                error,
+                ProviderError::Http {
+                    timeout: true,
+                    redirect: false,
+                    ..
+                }
+            ),
+            "expected Http {{ timeout: true }}, got: {error}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1 + DiscoveryClient::MAX_TRANSIENT_RETRIES as usize,
+            "a timing-out discovery request must be retried at most MAX_TRANSIENT_RETRIES times"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "discovery must give up before the handler answers; took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_does_not_follow_cross_origin_redirects() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        #[derive(Clone)]
+        struct RedirectStub {
+            target_base: Arc<String>,
+            hits: Arc<AtomicUsize>,
+        }
+
+        async fn redirect_to_other_origin(
+            State(stub): State<RedirectStub>,
+        ) -> axum::response::Response {
+            stub.hits.fetch_add(1, Ordering::SeqCst);
+            let location = format!("{}/models", stub.target_base);
+            (
+                StatusCode::FOUND,
+                [(axum::http::header::LOCATION, location)],
+            )
+                .into_response()
+        }
+
+        async fn counting_models(State(hits): State<Arc<AtomicUsize>>) -> Json<Value> {
+            hits.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"data": [{"id": "from-b"}]}))
+        }
+
+        let a_hits = Arc::new(AtomicUsize::new(0));
+        let b_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let origin_a = Router::new()
+            .route("/models", get(redirect_to_other_origin))
+            .with_state(RedirectStub {
+                target_base: Arc::new(format!("http://{addr_b}")),
+                hits: Arc::clone(&a_hits),
+            });
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener_a, origin_a).await {
+                tracing::trace!(%error, "test redirect origin stopped");
+            }
+        });
+
+        let origin_b = Router::new()
+            .route("/models", get(counting_models))
+            .with_state(Arc::clone(&b_hits));
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener_b, origin_b).await {
+                tracing::trace!(%error, "test redirect target stopped");
+            }
+        });
+
+        let provider = discovery_provider(
+            format!("http://{addr_a}/models"),
+            ProviderDiscoveryKind::OpenAiCompatibleModels,
+            HashMap::new(),
+        );
+
+        let error = DiscoveryClient::try_new()
+            .expect("client")
+            .discover(&provider)
+            .await
+            .expect_err("a cross-origin redirect must fail discovery, not be followed");
+
+        assert!(
+            matches!(error, ProviderError::Http { redirect: true, .. }),
+            "expected Http {{ redirect: true }}, got: {error}"
+        );
+        assert_eq!(
+            a_hits.load(Ordering::SeqCst),
+            1,
+            "redirect violations are non-transient: the redirecting origin must see exactly one request"
+        );
+        assert_eq!(
+            b_hits.load(Ordering::SeqCst),
+            0,
+            "the cross-origin redirect target must never be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_error_body_never_contains_the_api_key() {
+        const KEY: &str = "sk-test-secret-123456789";
+        let endpoint = start_test_server(Router::new().route(
+            "/models",
+            get(|| async {
+                (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "invalid key sk-test-secret-123456789",
+                )
+            }),
+        ))
+        .await;
+        let mut provider = discovery_provider(
+            endpoint,
+            ProviderDiscoveryKind::OpenAiCompatibleModels,
+            HashMap::new(),
+        );
+        provider.api_key = secrecy::SecretString::from(KEY);
+
+        let error = DiscoveryClient::try_new()
+            .expect("client")
+            .discover(&provider)
+            .await
+            .expect_err("the upstream 401 must surface as an error");
+
+        let display = error.to_string();
+        assert!(
+            !display.contains(KEY),
+            "the configured api key leaked through the discovery error: {display}"
+        );
     }
 }

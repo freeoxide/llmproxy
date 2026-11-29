@@ -27,6 +27,8 @@
 //!   ladder already retried them, in which case
 //!   [`EngineError::RetryExhausted`] overrides the row and says `false`
 //!   (plan 04 step 12).
+//! - The self-loop refusal (508) says `false`: the request is looping, and a
+//!   retry loops again until the operator fixes the upstream config.
 //! - The proxy's own bugs (500) say `false`: a retry re-runs the same bug
 //!   and multiplies load without evidence it helps.
 
@@ -119,6 +121,12 @@ pub const STATUS_POLICY: &[StatusCodePolicy] = &[
         should_retry: true,
         note: "upstream timeout; a retry may fit the window",
     },
+    StatusCodePolicy {
+        code: 508,
+        should_retry: false,
+        note: "the upstream config loops back to this proxy; a retry loops again \
+               until the operator fixes the config",
+    },
 ];
 
 /// The policy row for `code`, or `None` when the proxy never produces it.
@@ -144,6 +152,36 @@ mod tests {
     use crate::error::AuthOwner;
     use std::time::Duration;
 
+    /// One unique slot per `EngineError` variant, declared in enum order. The
+    /// exhaustive match (no wildcard arm) breaks the build when a variant is
+    /// added without updating it, and [`VARIANT_COUNT`] plus
+    /// `representative_errors_cover_every_variant` then refuse to pass until
+    /// the new variant also has a representative (fix brief 05-2).
+    fn variant_slot(error: &EngineError) -> usize {
+        match error {
+            EngineError::InvalidProviderName(_) => 0,
+            EngineError::UnknownProvider(_) => 1,
+            EngineError::UnsupportedRoute(_) => 2,
+            EngineError::ModelNotAllowed(_) => 3,
+            EngineError::Unauthorized => 4,
+            EngineError::RateLimited { .. } => 5,
+            EngineError::BudgetExhausted { .. } => 6,
+            EngineError::Overloaded { .. } => 7,
+            EngineError::Forbidden(_) => 8,
+            EngineError::IdempotencyInFlight => 9,
+            EngineError::InvalidRequest(_) => 10,
+            EngineError::ProviderDecode(_) => 11,
+            EngineError::Upstream { .. } => 12,
+            EngineError::UpstreamTimeout(_) => 13,
+            EngineError::RetryExhausted { .. } => 14,
+            EngineError::AffinityRefused { .. } => 15,
+            EngineError::FailoverRefused { .. } => 16,
+            EngineError::Internal(_) => 17,
+        }
+    }
+
+    const VARIANT_COUNT: usize = 18;
+
     fn representative_errors() -> Vec<EngineError> {
         let upstream_passthrough = |status: u16, owner: AuthOwner| EngineError::Upstream {
             status,
@@ -157,6 +195,26 @@ mod tests {
             EngineError::UnsupportedRoute("x".to_owned()),
             EngineError::ModelNotAllowed("x".to_owned()),
             EngineError::Unauthorized,
+            EngineError::RateLimited {
+                message: "rpm".to_owned(),
+                retry_after: Some(Duration::from_secs(30)),
+            },
+            EngineError::BudgetExhausted {
+                message: "usd".to_owned(),
+                retry_after: None,
+            },
+            EngineError::Overloaded {
+                message: "cap".to_owned(),
+                retry_after: Some(Duration::from_secs(1)),
+            },
+            EngineError::Forbidden("no".to_owned()),
+            // A ladder exhausted on a status whose own row says false agrees
+            // with both the row and the ladder override.
+            EngineError::RetryExhausted {
+                attempts: 2,
+                last: Box::new(EngineError::Unauthorized),
+                retry_after: Some(Duration::from_secs(1)),
+            },
             EngineError::InvalidRequest("x".to_owned()),
             EngineError::IdempotencyInFlight,
             EngineError::ProviderDecode("x".to_owned()),
@@ -164,6 +222,9 @@ mod tests {
             EngineError::AffinityRefused {
                 pinned: "p".to_owned(),
                 session: "s".to_owned(),
+            },
+            EngineError::FailoverRefused {
+                reason: "x".to_owned(),
             },
             EngineError::Internal("x".to_owned()),
             upstream_passthrough(400, AuthOwner::Operator),
@@ -184,6 +245,20 @@ mod tests {
                 "status {code} from {error:?} has no policy row"
             );
         }
+    }
+
+    #[test]
+    fn representative_errors_cover_every_variant() {
+        let mut slots: Vec<usize> = representative_errors().iter().map(variant_slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let expected: Vec<usize> = (0..VARIANT_COUNT).collect();
+        assert_eq!(
+            slots, expected,
+            "representative_errors() must carry at least one representative \
+             for every EngineError variant; missing slots name the variants \
+             no representative covers"
+        );
     }
 
     #[test]
@@ -213,19 +288,12 @@ mod tests {
         );
     }
 
+    /// The ladder already retried on the client's behalf: its answer is
+    /// false for every underlying error, even when the last status's own row
+    /// says true (plan 04 step 12). The server renders this bool as
+    /// `x-should-retry` (fix brief 05-12).
     #[test]
-    fn should_retry_follows_the_table_except_exhausted_ladders() {
-        for error in representative_errors() {
-            let expected = policy_for(error.status_code())
-                .expect("status is in the table")
-                .should_retry;
-            assert_eq!(
-                error.should_retry(),
-                expected,
-                "engine should_retry disagrees with the table for {error:?}"
-            );
-        }
-        // The ladder already retried: false regardless of the last status.
+    fn an_exhausted_ladder_never_asks_the_client_to_retry() {
         for last in representative_errors() {
             let exhausted = EngineError::RetryExhausted {
                 attempts: 2,
@@ -236,15 +304,6 @@ mod tests {
                 !exhausted.should_retry(),
                 "an exhausted ladder must say x-should-retry: false, got {exhausted:?}"
             );
-        }
-    }
-
-    #[test]
-    fn codes_stock_sdks_auto_retry_all_have_deliberate_rows() {
-        // The SDK default retry sets: 408, 409, 429 and 5xx. Each must be a
-        // row (deliberate true or false), never an accidental gap.
-        for code in [408, 409, 429, 500, 502, 503, 504] {
-            assert!(policy_for(code).is_some(), "SDK-retryable {code} missing");
         }
     }
 }

@@ -24,15 +24,17 @@ proposes three different admission models, and this plan replaces them with one.
 4. **One admission step (backlog 6, conflict 2).** Reserve, then settle or refund. A
    cost that can't be estimated goes to an explicit per-key policy. This lives in the
    `Admission` trait from plan 03, not in `llm-proxy-core`.
-5. **Limit windows (backlog 6).** Add RPM, TPM, RPD and per-key budgets, using the
-   attempt rows from plan 04.
+5. **Limit windows (backlog 6).** Add RPM, TPM, RPD and per-key budgets. Per-key
+   budgets and the rpd window are rebuilt from `requests` rows at startup when
+   `[storage]` is set; rpm/tpm windows restart empty; without `[storage]` everything
+   resets on restart.
 6. **What counts (conflict 8).** Budgets charge what providers bill, per attempt.
    Cache hits charge nothing and are recorded as hits.
 7. **Concurrency caps (backlog 30).** Limit in-flight requests per provider and model.
    When saturated, return 503 with a short `Retry-After`, not 429.
-8. **Preflight (backlog 4, conflict 15).** Warn by default. Reject only with a safety
-   margin or a provider token count, because non-OpenAI estimates use chars/4 and
-   counting ignores tools, tool results and images.
+8. **Preflight (backlog 4, conflict 15).** Warn by default. Reject only past a
+   configured safety margin: non-OpenAI estimates use chars/4 and ignore tools,
+   tool results and images. A provider token count is not used.
 9. **Pricing (backlog 22, BUG-24).** Add an opt-in sync from models.dev and an explicit
    unpriced state. Unpriced rows never show as $0 in summaries.
 
@@ -45,19 +47,34 @@ proposes three different admission models, and this plan replaces them with one.
 
 ## Done
 
-- `llm_proxy_engine::error_policy` holds the one status table; the server renders
-  its `x-should-retry` row on every error plus any `Retry-After` advice, and
-  tests on both sides enforce that every engine and server status is a row.
+- `llm_proxy_engine::STATUS_POLICY` is the one status table; the server renders
+  its `x-should-retry` row on every error from the proxy router plus any
+  `Retry-After` advice, and tests on both sides enforce that every engine and
+  server status is a row.
 - Client tokens are `<key-id>.<secret>`: one argon2 verification per bad
-  prefixed token, zero for an unknown id, at any key count (the bare-secret
-  scan remains as the legacy fallback).
+  prefixed token, zero for an unknown id, at any key count. A bare secret
+  without a dot is refused unless `[auth] legacy_bare_tokens = true`; the
+  opt-in scan is capped, and recently failed token digests are briefly
+  negative-cached so a repeated bad token costs one verification.
 - `PolicyAdmission` implements the `Admission` trait with the four rules in
   one atomic reservation: glob allowlists (403, fail closed without a model),
   rpm/tpm/rpd windows (429 with the reset), a `usd_per_day` budget that
   reserves first (402) with an explicit unestimatable policy, and
   per-provider and per-model in-flight caps (503 with a one-second
-  `Retry-After`). Settlement charges exactly what the provider billed and
-  refunds a failure before any usage.
+  `Retry-After`). The allowlist verdict also runs on its own at pipeline
+  slot 2 (`Admission::authorize`), ahead of the idempotency replay, the
+  cache and single-flight, so a key restricted at runtime is not served an
+  answer stored for it earlier. Under failover the ladder re-keys the
+  reservation to the member about to serve — the in-flight slot moves and
+  the budget reservation is re-priced at that member's rates, refused with
+  402 when the pricier estimate would not fit. With `[storage]`, the day
+  budget and the rpd window are seeded from `requests` rows at startup;
+  rpm/tpm windows start empty, and without `[storage]` everything resets on
+  restart. Settlement charges exactly what the provider billed and refunds a
+  failure before any usage: a stream that fails before commit still charges
+  the cost its buffered prefix already reported, and an earlier failed
+  attempt's billed prefix is superseded — only the latest failed or the
+  serving attempt is charged.
 - Preflight estimates input tokens once (shared with admission) and warns by
   default; enforce mode rejects only past the configured margin.
 - `llm-proxy pricing-sync` writes per-token pricing from models.dev into

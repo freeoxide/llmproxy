@@ -17,7 +17,7 @@ pub mod provider_config;
 /// Provider registry: load provider TOML files and resolve route targets.
 pub mod provider_registry;
 /// Self-loop prevention (egress hop header, config-time upstream checks).
-pub mod self_loop;
+mod self_loop;
 /// Token counting utilities.
 pub mod token;
 
@@ -34,17 +34,18 @@ pub use provider_config::{
     ANONYMOUS_CALLER, AdminAuthConfig, AdminMountPosture, AffinityConfig, AffinityConflictPolicy,
     AppConfig, AuthConfig, AuthMode, AuthStyle, BareV1Config, ClientKeySpec, ConfigValidationError,
     DEFAULT_MAX_BODY_BYTES, EndpointFamilyConfig, IdempotencyConfig, KeyBudgetConfig,
-    KeyWindowLimits, LogFormat, McpGatewayConfig, McpUpstreamConfig, MetricsConfig, ModelId,
-    ModelPricing, OtlpMetricsConfig, PoolConfig, PoolFile, PreflightConfig, PreflightMode,
-    PricingSyncConfig, PromptCacheConfig, ProviderAdapterConfig, ProviderCatalogConfig,
-    ProviderCatalogMode, ProviderConcurrencyConfig, ProviderConfig, ProviderDiscoveryConfig,
-    ProviderDiscoveryKind, ProviderEgressConfig, ProviderFile, ProviderRouteKind,
-    ProviderRoutesConfig, ReplicaBackend, ReplicaConfig, ResponseCacheConfig, RetryConfig,
-    SemanticCacheConfig, ServerConfig, StaticModelCatalogEntry, StorageConfig,
+    KeyWindowLimits, LogFormat, MAX_PROVIDER_NAME_LEN, McpGatewayConfig, McpUpstreamConfig,
+    MetricsConfig, ModelId, ModelPricing, OtlpMetricsConfig, PoolConfig, PoolFile, PreflightConfig,
+    PreflightMode, PricingSyncConfig, PromptCacheConfig, ProviderAdapterConfig,
+    ProviderCatalogConfig, ProviderCatalogMode, ProviderConcurrencyConfig, ProviderConfig,
+    ProviderDiscoveryConfig, ProviderDiscoveryKind, ProviderEgressConfig, ProviderFile,
+    ProviderRouteKind, ProviderRoutesConfig, ReplicaBackend, ReplicaConfig, ResponseCacheConfig,
+    RetryConfig, SemanticCacheConfig, ServerConfig, StaticModelCatalogEntry, StorageConfig,
     UnestimatableCostPolicy, UpstreamTimeoutsConfig, bare_v1_target_problems,
-    family_max_body_bytes, family_request_timeout, load_app_config, load_provider_config,
-    restart_required_changes, validate_metrics_config, validate_passthrough_auth_combination,
-    validate_pool_config, validate_provider_config, validate_upstream_timeouts,
+    family_max_body_bytes, family_request_timeout, is_valid_provider_name, load_app_config,
+    load_provider_config, restart_required_changes, validate_metrics_config,
+    validate_passthrough_auth_combination, validate_pool_config, validate_provider_config,
+    validate_upstream_timeouts,
 };
 pub use provider_registry::{
     ProviderAdapterTargetConfig, ProviderRegistry, ProviderRouteResolutionError,

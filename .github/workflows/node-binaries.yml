@@ -1,0 +1,289 @@
+name: Node binaries
+
+# Plan 10 item 10-11: every @napi-rs target in bindings/node/package.json
+# (napi.targets) is built in CI as a prebuilt llm-proxy.<platform>.node
+# artifact, and the main package ships the loader (binding.js/binding.d.ts)
+# plus optionalDependencies on one @freeoxide/llm-proxy-<platform> package
+# per target (napi pre-publish regenerates that list at publish time; the
+# npm/<platform>/ scaffolding is committed). The three native legs also run
+# the full Node contract suite against the artifact they built; the
+# cross-built legs are install-only: their binaries are uploaded and
+# install-tested by consumers, but not executed here. Cross-compilation
+# invocations for the pinned CLI (@napi-rs/cli 3.10.12): the two Linux
+# cross legs (aarch64-gnu, x86_64-musl) build with --cross-compile through
+# a pinned zig (the CLI's napi-cross toolchain packages are not carried by
+# the committed lockfile, and musl is not a napi-cross target); and a
+# --target build on a foreign triple never generates the loader files, so
+# the linux-x64-gnu leg builds it with a plain `npm run build`. The
+# release workflow (10-13) reuses this file through workflow_call.
+on:
+  pull_request:
+    paths:
+      - "bindings/node/**"
+      - "bindings/shared/**"
+      - "crates/**"
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: binary (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64-gnu
+            os: ubuntu-22.04
+            build_mode: native-with-loader
+            build_targets: x86_64-unknown-linux-gnu
+            artifact: node-binary-linux-x64-gnu
+          # cross-built with gcc-aarch64-linux-gnu (--cross-compile: the
+          # committed lockfile does not carry the napi-cross toolchain
+          # packages); install-only, not run
+          - name: linux-aarch64-gnu
+            os: ubuntu-22.04
+            build_mode: gnu-cross
+            build_targets: aarch64-unknown-linux-gnu
+            artifact: node-binary-linux-aarch64-gnu
+          # cross-built with musl-gcc (--cross-compile: napi-cross does not
+          # support musl); install-only, not run
+          - name: linux-x64-musl
+            os: ubuntu-22.04
+            build_mode: musl-cross
+            build_targets: x86_64-unknown-linux-musl
+            artifact: node-binary-linux-x64-musl
+          - name: darwin-x64-and-arm64
+            os: macos-15
+            build_mode: darwin
+            build_targets: x86_64-apple-darwin,aarch64-apple-darwin
+            artifact: node-binary-darwin
+          - name: win32-x64-and-arm64-msvc
+            os: windows-latest
+            build_mode: win32
+            build_targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+            artifact: node-binary-win32
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.1
+          targets: ${{ matrix.build_targets }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      # napi's --cross-compile builds the C half (ring) through zig; the two
+      # Linux cross legs need it on PATH (0.13.0, pinned like every other
+      # tool in this workflow).
+      - uses: mlugg/setup-zig@v2
+        if: matrix.build_mode == 'gnu-cross' || matrix.build_mode == 'musl-cross'
+        with:
+          version: 0.13.0
+      - name: Install pinned dependencies
+        working-directory: bindings/node
+        run: npm ci
+      - name: Build ${{ matrix.name }} (cargo writes under target/<triple>/release; napi copies the artifact out)
+        working-directory: bindings/node
+        shell: bash
+        run: |
+          set -e
+          if [ "${{ matrix.build_mode }}" = "native-with-loader" ]; then
+            npx napi build --platform --release --target ${{ matrix.build_targets }}
+            # A --target build skips the loader files; this host triple equals
+            # the target above, so this rebuild is incremental and produces
+            # binding.js/binding.d.ts for the main package.
+            npm run build
+          elif [ "${{ matrix.build_mode }}" = "gnu-cross" ]; then
+            npx napi build --platform --release --target aarch64-unknown-linux-gnu --cross-compile
+          elif [ "${{ matrix.build_mode }}" = "musl-cross" ]; then
+            npx napi build --platform --release --target x86_64-unknown-linux-musl --cross-compile
+          elif [ "${{ matrix.build_mode }}" = "darwin" ]; then
+            npx napi build --platform --release --target x86_64-apple-darwin
+            npx napi build --platform --release --target aarch64-apple-darwin
+          else
+            npx napi build --platform --release --target x86_64-pc-windows-msvc
+            npx napi build --platform --release --target aarch64-pc-windows-msvc
+          fi
+          ls -la *.node
+      - name: List the artifact names in the run summary
+        working-directory: bindings/node
+        shell: bash
+        run: |
+          {
+            echo "### binaries (${{ matrix.name }})"
+            for f in *.node; do
+              echo "- \`$f\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the prebuilt binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: bindings/node/*.node
+          if-no-files-found: error
+      - name: Upload the generated loader for the main package
+        if: matrix.build_mode == 'native-with-loader'
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-loader
+          path: |
+            bindings/node/binding.js
+            bindings/node/binding.d.ts
+          if-no-files-found: error
+
+  # The native legs of the plan done-when: node --test green against the
+  # uploaded artifacts on linux-x64-gnu, win32-x64-msvc and darwin-arm64.
+  # No Rust toolchain is installed in this job: the suite runs from the
+  # loader and binary artifacts alone (the clean-install job below adds
+  # the enforced no-cargo guard for the consumer install path). The
+  # cross-built legs (linux-aarch64-gnu, linux-x64-musl, win32-arm64-msvc)
+  # are install-only and are not run here.
+  test:
+    name: node --test (${{ matrix.name }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64-gnu
+            os: ubuntu-22.04
+            binary_artifact: node-binary-linux-x64-gnu
+          - name: win32-x64-msvc
+            os: windows-latest
+            binary_artifact: node-binary-win32
+          - name: darwin-arm64
+            os: macos-15
+            binary_artifact: node-binary-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install pinned dependencies
+        working-directory: bindings/node
+        run: npm ci
+      - name: Download the generated loader
+        uses: actions/download-artifact@v4
+        with:
+          name: node-loader
+          path: bindings/node
+      - name: Download the platform binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.binary_artifact }}
+          path: bindings/node
+      - name: Run the contract suite against the shipped artifacts
+        working-directory: bindings/node
+        run: node --test test/
+
+  # Plan 10 item 10-12: the done-when "npm install works on each platform
+  # with no Rust toolchain" is enforced, not assumed. This job has no
+  # setup-rust step, removes every Rust toolchain the runner image ships,
+  # and fails if cargo/rustc/rustup stay resolvable. It then does exactly
+  # what a consumer does: packs the main package and its platform package
+  # into tarballs, installs both into an empty project and loads the
+  # prebuilt binary. npm_config_ignore_scripts keeps the install from
+  # running any lifecycle script that could reach a compiler.
+  clean-install:
+    name: clean install, no Rust toolchain (${{ matrix.name }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64-gnu
+            os: ubuntu-22.04
+            binary_artifact: node-binary-linux-x64-gnu
+            npm_dir: linux-x64-gnu
+            binary: llm-proxy.linux-x64-gnu.node
+          - name: win32-x64-msvc
+            os: windows-latest
+            binary_artifact: node-binary-win32
+            npm_dir: win32-x64-msvc
+            binary: llm-proxy.win32-x64-msvc.node
+          - name: darwin-arm64
+            os: macos-15
+            binary_artifact: node-binary-darwin
+            npm_dir: darwin-arm64
+            binary: llm-proxy.darwin-arm64.node
+    env:
+      npm_config_ignore_scripts: "true"
+    steps:
+      - name: Remove every Rust toolchain and fail if one stays resolvable
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          rm -rf "$HOME/.cargo" "$HOME/.rustup"
+          sudo rm -rf /usr/local/cargo /usr/local/rustup 2>/dev/null || true
+          sudo rm -f /usr/local/bin/rustc /usr/local/bin/cargo /usr/local/bin/rustup 2>/dev/null || true
+          # macos-15 images ship rustup through Homebrew
+          sudo rm -rf /opt/homebrew/opt/rustup 2>/dev/null || true
+          sudo rm -f /opt/homebrew/bin/cargo /opt/homebrew/bin/rustc /opt/homebrew/bin/rustup /opt/homebrew/bin/rustup-init 2>/dev/null || true
+          command -v cargo rustc rustup || true
+          ! command -v cargo && ! command -v rustc && ! command -v rustup
+      - name: Remove every Rust toolchain and fail if one stays resolvable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force "$env:USERPROFILE\.cargo","$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
+          if (Get-Command cargo,rustc -ErrorAction SilentlyContinue) { throw "cargo is still on PATH" }
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Download the generated loader
+        uses: actions/download-artifact@v4
+        with:
+          name: node-loader
+          path: bindings/node
+      - name: Download the platform binary
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.binary_artifact }}
+          path: binaries
+      - name: Stage the platform binary into its npm package
+        shell: bash
+        run: |
+          set -e
+          cp "binaries/${{ matrix.binary }}" \
+            "bindings/node/npm/${{ matrix.npm_dir }}/${{ matrix.binary }}"
+      - name: Pack the main package and the platform package
+        shell: bash
+        working-directory: bindings/node
+        run: |
+          set -e
+          npm pack
+          ( cd "npm/${{ matrix.npm_dir }}" && npm pack )
+          ls freeoxide-llm-proxy-0.1.0.tgz "npm/${{ matrix.npm_dir }}"/freeoxide-llm-proxy-*.tgz
+      - name: Install both local tarballs and load the binary, no Rust on PATH
+        shell: bash
+        run: |
+          set -e
+          mkdir -p npm-smoke
+          cd npm-smoke
+          npm init -y >/dev/null
+          npm install \
+            "../bindings/node/freeoxide-llm-proxy-0.1.0.tgz" \
+            "../bindings/node/npm/${{ matrix.npm_dir }}/freeoxide-llm-proxy-${{ matrix.npm_dir }}-0.1.0.tgz"
+          node -e "
+            const { Proxy } = require('@freeoxide/llm-proxy');
+            const proxy = new Proxy({ providers: [{
+              name: 'x', api_key: 'k', auth_style: 'bearer',
+              adapters: { a: { protocol: 'anthropic_messages',
+                               endpoint: 'http://127.0.0.1:9/v1/messages' } },
+              routes: { messages: 'a' },
+            }] });
+            const out = proxy.translateRequest(
+              { model: 'claude-sonnet-4-5', max_tokens: 8,
+                messages: [{ role: 'user', content: 'hi' }] },
+              'anthropic_messages', 'openai_chat_completions');
+            if (!out || out.model !== 'claude-sonnet-4-5') process.exit(1);
+            console.log('@freeoxide/llm-proxy installed from local tarballs, no Rust toolchain');
+          "

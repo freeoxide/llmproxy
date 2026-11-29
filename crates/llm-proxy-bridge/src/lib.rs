@@ -15,8 +15,9 @@
 //!   against the configured providers, with the caller's dialect decoded in
 //!   and encoded back out exactly as the HTTP routes do it.
 //! - **Streaming events** ([`Bridge::execute_stream`]): the engine's core
-//!   events as a JSON iterator; dropping or cancelling it cancels the
-//!   upstream request and settles it as `ClientCancelled`.
+//!   events as a JSON iterator; dropping it before it ends, or cancelling
+//!   it, cancels the upstream request and settles it as `ClientCancelled`,
+//!   while a stream read to its end stays completed.
 //! - **Configuration from code** ([`Bridge::from_json`]): providers, model
 //!   aliases and routing as a JSON document, mirroring the TOML daemon
 //!   configuration.
@@ -164,7 +165,10 @@ impl From<ProviderError> for BridgeError {
 pub struct BridgeConfig {
     /// The providers, in the same shape as `[[provider]]` TOML tables.
     pub providers: Vec<ProviderConfig>,
-    /// The whole-request timeout, overriding the 300 s default.
+    /// Bounds one request across every attempt (retry ladder included)
+    /// through the engine's `upstream_timeouts.total`; a streaming request
+    /// is bounded until its first event commits, afterwards the idle
+    /// timeout applies. Unset means no whole-request deadline.
     #[serde(default)]
     pub request_timeout_secs: Option<u64>,
     /// Record every usage row the engine emits and expose it through
@@ -437,8 +441,9 @@ impl Bridge {
     ///
     /// # Errors
     ///
-    /// [`BridgeError`] when the provider set fails validation or the runtime
-    /// cannot start.
+    /// [`BridgeError`] when the provider set fails validation,
+    /// `request_timeout_secs` is not at least 1, the transport client
+    /// cannot be built, or the runtime cannot start.
     pub fn from_config(config: BridgeConfig) -> Result<Self, BridgeError> {
         let BridgeConfig {
             providers,
@@ -455,7 +460,26 @@ impl Bridge {
             .map_err(|error| BridgeError::config(error.to_string()))?;
         let mut server = embedded_server_config();
         if let Some(secs) = request_timeout_secs {
-            server.request_timeout = Duration::from_secs(secs);
+            if secs == 0 {
+                return Err(BridgeError::config(
+                    "request_timeout_secs must be at least 1".to_owned(),
+                ));
+            }
+            let total = Duration::from_secs(secs);
+            // The bridge never binds a port, so the daemon's per-request
+            // axum timeout cannot apply: make the knob real through the
+            // engine's whole-ladder deadline instead. A budget smaller than
+            // a phase shrinks the phases to fit (the caller asked for a
+            // short request) so cross-validation still holds.
+            server.request_timeout = total;
+            server.upstream_timeouts.total = Some(total);
+            server.upstream_timeouts.first_byte = server.upstream_timeouts.first_byte.min(total);
+            server.upstream_timeouts.connect = server
+                .upstream_timeouts
+                .connect
+                .min(server.upstream_timeouts.first_byte);
+            llm_proxy_core::validate_upstream_timeouts(&server.upstream_timeouts)
+                .map_err(|error| BridgeError::config(error.to_string()))?;
         }
         let app_config = AppConfig {
             server,
@@ -465,11 +489,15 @@ impl Bridge {
             mcp: None,
         };
         let recording = record_usage.then(|| Arc::new(RecordingSink::default()));
+        let client = llm_proxy_transport::ProxyClient::try_with_timeouts(
+            &app_config.server.upstream_timeouts,
+        )
+        .map_err(|error| BridgeError::config(error.to_string()))?;
         let mut builder = EngineBuilder::from_parts(
             Arc::new(StaticConfigSource::new(Arc::new(app_config))),
             Arc::new(registry),
             Arc::new(ProviderAdapterRegistry::builtin()),
-            Arc::new(llm_proxy_transport::ProxyClient::new()),
+            Arc::new(client),
         );
         if let Some(sink) = &recording {
             let bus: Arc<dyn EventBus> = Arc::clone(sink) as Arc<dyn EventBus>;
@@ -542,6 +570,7 @@ impl Bridge {
                 wake: cancel.wake.subscribe(),
             }),
             cancel,
+            ended: AtomicBool::new(false),
         })
     }
 
@@ -832,9 +861,11 @@ struct ConsumerEnd {
     wake: watch::Receiver<bool>,
 }
 
-/// A streaming response as an iterator of JSON events. Dropping it, or
-/// calling [`EventStream::cancel`], cancels the upstream request; the engine
-/// then settles it as `ClientCancelled`.
+/// A streaming response as an iterator of JSON events. Dropping it before it
+/// ends, or calling [`EventStream::cancel`], cancels the upstream request;
+/// the engine then settles it as `ClientCancelled`. A stream the consumer
+/// has read to its end — the terminal event or `None` — does not cancel on
+/// drop; the engine settles that request as completed on its own.
 ///
 /// Every method takes `&self`, so a cancel from any thread (a watchdog, a
 /// Python thread) works while another thread is blocked in
@@ -842,6 +873,12 @@ struct ConsumerEnd {
 pub struct EventStream {
     consumer: tokio::sync::Mutex<ConsumerEnd>,
     cancel: Arc<StreamCancel>,
+    /// The stream ended of its own accord — the pump closed the channel after
+    /// a normal end, or the consumer saw the terminal `MessageStop` event —
+    /// so dropping it must not cancel a request that finished cleanly. Only
+    /// the consumer knows this, which is why it lives here and not on
+    /// [`StreamCancel`].
+    ended: AtomicBool,
 }
 
 impl std::fmt::Debug for EventStream {
@@ -874,7 +911,16 @@ impl EventStream {
                 event = rx.recv() => {
                     return match event {
                         // An event that raced with a cancel is not delivered.
-                        Some(event) if !self.cancel.is_cancelled() => Some(event),
+                        Some(event) if !self.cancel.is_cancelled() => {
+                            self.mark_ended_if_terminal(&event);
+                            Some(event)
+                        }
+                        // The pump closed the channel after a normal end: a
+                        // later drop must not cancel the finished request.
+                        None if !self.cancel.is_cancelled() => {
+                            self.ended.store(true, Ordering::Release);
+                            None
+                        }
                         _ => None,
                     };
                 }
@@ -900,7 +946,16 @@ impl EventStream {
         }
         match consumer.rx.blocking_recv() {
             // An event that raced with a cancel is not delivered.
-            Some(event) if !self.cancel.is_cancelled() => Some(event),
+            Some(event) if !self.cancel.is_cancelled() => {
+                self.mark_ended_if_terminal(&event);
+                Some(event)
+            }
+            // The pump closed the channel after a normal end: a later drop
+            // must not cancel the finished request.
+            None if !self.cancel.is_cancelled() => {
+                self.ended.store(true, Ordering::Release);
+                None
+            }
             _ => None,
         }
     }
@@ -920,5 +975,32 @@ impl EventStream {
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    /// Marks the stream ended when `event` is the engine's terminal event.
+    ///
+    /// Core events serialize as single-key tagged objects (`{"MessageStop":
+    /// …}`), so the key's presence identifies the terminal variant. The pump
+    /// may not yet have observed the engine stream's own end when the
+    /// consumer sees it, and a drop at that point must not cancel a request
+    /// that is about to settle as completed.
+    fn mark_ended_if_terminal(&self, event: &Value) {
+        if event.get("MessageStop").is_some() {
+            self.ended.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        // A stream that did not end of its own accord still has a live
+        // upstream request behind the pump task; cancel it, or the request
+        // runs until the engine's idle timeout instead of settling as
+        // `ClientCancelled`. `cancel` only touches an `AtomicBool` and a
+        // `watch` sender, so it is safe from any dropping thread, including
+        // a tokio worker or a language runtime's finalizer.
+        if !self.ended.load(Ordering::Acquire) {
+            self.cancel();
+        }
     }
 }

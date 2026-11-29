@@ -221,6 +221,15 @@ pub struct GeminiRequest {
     pub generation_config: Option<GeminiGenerationConfig>,
     /// Tools available to the model.
     pub tools: Vec<GeminiTool>,
+    /// Tool-calling control, carried from the core `tool_choice` as
+    /// `toolConfig.functionCallingConfig`; emitted only when the request
+    /// carries `tools`.
+    #[serde(
+        rename = "toolConfig",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_config: Option<serde_json::Value>,
     /// Streaming control for the adapter only; the Gemini wire format has no
     /// body field for it — streaming is selected by calling
     /// `:streamGenerateContent?alt=sse` instead of `:generateContent`, which
@@ -408,6 +417,10 @@ pub struct GeminiGenerationConfig {
     /// Top-K sampling (`topK` on the wire).
     #[serde(rename = "topK", default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<i32>,
+    /// Deterministic sampling seed (`seed` on the wire), carried from a client
+    /// Chat `seed` on cross-format requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
     /// Maximum number of tokens in the completion.
     pub max_output_tokens: Option<i32>,
     /// Stop sequences that cause generation to stop.
@@ -420,6 +433,22 @@ pub struct GeminiGenerationConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub thinking_config: Option<GeminiThinkingConfig>,
+    /// Output MIME type (`responseMimeType` on the wire); `application/json`
+    /// selects JSON-mode structured output.
+    #[serde(
+        rename = "responseMimeType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response_mime_type: Option<String>,
+    /// Standard JSON Schema constraining the output (`responseJsonSchema` on
+    /// the wire), carried from a client `response_format.json_schema.schema`.
+    #[serde(
+        rename = "responseJsonSchema",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response_json_schema: Option<serde_json::Value>,
 }
 
 /// Thinking configuration for a Gemini request (`generationConfig.thinkingConfig`).
@@ -600,6 +629,7 @@ mod tests {
             contents: vec![],
             generation_config: None,
             tools: vec![],
+            tool_config: None,
             stream: Some(true),
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -617,11 +647,15 @@ mod tests {
                 temperature: Some(0.7),
                 top_p: None,
                 top_k: None,
+                seed: None,
                 max_output_tokens: Some(1024),
                 stop_sequences: None,
                 thinking_config: None,
+                response_mime_type: None,
+                response_json_schema: None,
             }),
             tools: vec![],
+            tool_config: None,
             stream: Some(true),
         };
         let json = serde_json::to_string(&req).unwrap();

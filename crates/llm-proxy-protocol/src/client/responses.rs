@@ -452,7 +452,10 @@ fn decode_input_image(part: &Map<String, Value>) -> Result<Option<Value>, Protoc
 /// Function tools decode into core tools; every other tool type is a server
 /// tool the core cannot represent — it stays out of the core list (the
 /// cross-format policy rejects it by name; same-format passthrough carries
-/// the raw body untouched).
+/// the raw body untouched). A tool-level `strict` flag is intentionally not
+/// part of the core tool: same-format passthrough keeps it in the raw body,
+/// and the cross-format policy (`check_strict_function_tools`) rejects
+/// `strict: true` by name instead of silently dropping it.
 fn decode_tools(tools: Option<&Value>) -> Result<Vec<CoreTool>, ProtocolError> {
     let Some(Value::Array(items)) = tools else {
         return Ok(Vec::new());
@@ -977,13 +980,11 @@ impl StreamEncoder {
                 );
                 events.push(self.event("response.created", payload));
             }
-            CoreEvent::ContentStart { index, kind } => {
+            CoreEvent::ContentStart { kind, .. } => {
                 // A new content block closes the open text/reasoning item;
                 // tool items open on their own ToolCallStart event.
                 match kind {
-                    ContentKind::ToolUse => {
-                        let _ = index;
-                    }
+                    ContentKind::ToolUse => {}
                     ContentKind::Text => {
                         self.close_open_items(&mut events);
                         let open = OpenText {
@@ -1081,7 +1082,9 @@ impl StreamEncoder {
                 payload.insert("delta".into(), Value::String(text));
                 events.push(self.event("response.reasoning_summary_text.delta", payload));
             }
-            CoreEvent::ToolCallStart { index, id, name } => {
+            CoreEvent::ToolCallStart {
+                index, id, name, ..
+            } => {
                 self.close_open_items(&mut events);
                 let item = EncodedItem {
                     item_id: format!("fc_{}", self.output_index),
@@ -1259,7 +1262,8 @@ mod tests {
                 "type": "function",
                 "name": "shell",
                 "description": "Run a shell command",
-                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"], "strict": true}
+                "strict": true,
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}
             }],
             "tool_choice": "auto",
             "parallel_tool_calls": false,
@@ -1565,6 +1569,7 @@ mod tests {
                     index: 1,
                     id: "call_9".into(),
                     name: "shell".into(),
+                    signature: None,
                 },
                 CoreEvent::ToolCallDelta {
                     index: 1,

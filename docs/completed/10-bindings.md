@@ -37,78 +37,84 @@ the engine and add no logic of their own, so they start once its API has stopped
   the caller's dialect decoded in and encoded back out, same-format
   passthrough included), and streaming events (`execute_stream` → an
   `EventStream` of tagged core-event JSON with `next`, `next_blocking` and
-  `cancel`; dropping or cancelling settles the request as `ClientCancelled`).
+  `cancel`; dropping it before it ends, or calling `cancel`, settles the
+  request as `ClientCancelled`, while a stream read to its end stays
+  completed).
   Failures surface as `BridgeError` carrying `kind`, `status`, `message`,
   `retry_after` and `should_retry`. One process-wide tokio runtime is shared
   by every bridge (a per-bridge runtime panics when dropped from an async
   context).
-- **Maintenance check (steps 2–3).** crates.io, 2026-11-07: `pyo3` 0.30.1
-  (updated 2026-10-14, 298M downloads), `maturin` 1.16.0 (2026-10-29),
-  `napi` 3.16.1 (2026-10-31), `napi-derive` 3.7.0, `napi-build` 2.6.0. The
+- **Maintenance check (steps 2–3).** Verified on the release pages,
+  2026-11-17: crates.io lists `pyo3` 0.30.1 (updated 2026-10-14), `maturin`
+  1.16.0 (2026-10-29), `napi` 3.16.2 and `napi-derive` 3.7.1 (both updated
+  2026-11-11); npm lists `@napi-rs/cli` 3.10.12. The
   Node crate resolves napi 3.4.0/napi-derive 3.3.0 instead: the workspace
   MSRV (1.85) caps dependency resolution, and newer napi releases need a
-  newer rustc. `@napi-rs/cli` ^3 comes from npm.
+  newer rustc.
 - **Python package (step 2).** `bindings/python`: pyo3 0.30 (abi3-py39) +
   maturin. The extension converts dicts/lists to JSON and back; the
   pure-Python layer (`llm_proxy/__init__.py`) unpacks the error tuple into a
-  `ProxyError` with attributes and documents the surface. Two wheels are
-  built here: `llm_proxy-0.1.0-cp39-abi3-manylinux_2_34_x86_64.whl`
-  (installed into a fresh venv whose `pip install` runs no Rust; 14 pytest
-  tests pass against the installed wheel) and
-  `llm_proxy-0.1.0-cp39-abi3-win_amd64.whl` (mingw-w64 cross-compilation),
-  which is run-verified with the embeddable Windows CPython 3.13.5 under
-  wine 10.0: every shared-contract case, the error shape, streaming,
-  cancellation (including a watchdog `cancel()` releasing a reader thread
-  blocked in `next()` on a stalled upstream) and the `ClientCancelled`
-  settlement pass (`bindings/python/tests/windows_driver.py`). The macOS
-  wheel is a
-  universal2 build produced by zig cross-compilation (`maturin build
-  --zig --target universal2-apple-darwin`; zig supplies the macOS libc
-  stubs, `llvm-lipo` merges the slices): structurally verified as a fat
-  `x86_64 + arm64` Mach-O whose undefined `Py_*` symbols resolve from the
-  host interpreter and which links only system libraries. On-macOS
-  verification runs in CI: the `bindings-macos` job builds the universal2
-  wheel on a macOS runner, pip-installs it into a fresh venv (no Rust
-  toolchain) and runs the pytest suite against the install.
+  `ProxyError` with attributes — request failures and constructor config
+  errors alike —, documents the surface, and gives `Stream` a
+  context manager, `close()` and a finalizer: leaving a `with` block, an
+  explicit `cancel()`/`close()`, or releasing the last reference cancels the
+  upstream request and settles it as `ClientCancelled`, while releasing a
+  stream that has run to its end leaves the completed settlement in place.
+  Every wheel plus an sdist is built in CI by
+  `.github/workflows/python-wheels.yml`
+  (Linux x86_64 manylinux and musllinux_1_2, Linux aarch64 via the
+  rust-cross manylinux container, Windows x64, macOS universal2), each wheel
+  is checked to be `abi3`, and each OS wheel is pip-installed into a fresh
+  venv (no Rust toolchain in the job) on ubuntu-22.04, windows-latest and
+  macos-15 for CPython 3.9 and 3.13, with the full pytest suite — every
+  shared-contract case, the error shape, streaming, cancellation (including
+  a `cancel()` releasing a reader thread blocked in `next()` on a stalled
+  upstream) and the `ClientCancelled` settlement — run against the install.
+  The Node binaries are built per platform by
+  `.github/workflows/node-binaries.yml`, Windows arm64-msvc included.
+  Both workflows also run a `clean-install`
+  job on ubuntu-22.04, windows-latest and macos-15 that removes every Rust
+  toolchain from the runner and fails if cargo/rustc/rustup stay
+  resolvable, then does the consumer install — the wheel with
+  `pip --no-index --only-binary=:all:` (an sdist build fails instead of
+  compiling), the npm main package plus its platform package from local
+  tarballs — and runs one no-network `translate_request`/`translateRequest`
+  smoke against the installed package.
 - **Node package (step 3).** `bindings/node`: napi-rs + `@napi-rs/cli`
   (`napi build --platform --release`). The native module returns structured
   results (`{response, error}` objects, JSON-encoded `ErrorInfo` on
-  pre-commit stream failures); `index.js` turns them into thrown
+  pre-commit stream failures and constructor config errors);
+  `index.js` turns them into thrown
   `ProxyError`s and an async-iterable `Stream` whose `cancel()` settles as
-  `ClientCancelled`. 14 `node --test` tests pass; `npm install` of the
-  packed tarball (`npm pack` → `freeoxide-llm-proxy-0.1.0.tgz`) loads the
-  prebuilt `llm-proxy.linux-x64-gnu.node` with no Rust toolchain. A
-  Windows x64 binary (`llm-proxy.win32-x64-gnu.node`) is produced by
-  mingw-w64 cross-compilation — the napi import library generated from the
-  official `node.exe` exports (objdump export table → dlltool) — and
-  run-verified: the full 14-test contract suite passes under wine 10.0 with
-  the official node-v20.19.2 win-x64 `node.exe`, and `index.js` gained a
-  fallback that loads the gnu binary when the generated loader's msvc-first
-  path finds no msvc binary (official node.exe is MSVC-built). The npm name
+  `ClientCancelled`, whose iterator `return()` cancels on a `for await`
+  early exit (`break` or a throw in the loop body) and which defines
+  `Symbol.asyncDispose` for `await using` on runtimes that have it. CI runs
+  the `node --test` suite against the built binaries on its native legs;
+  the main npm package ships the loader
+  (`binding.js`/`binding.d.ts`) plus one optional
+  `@freeoxide/llm-proxy-<platform>` dependency per `napi.targets` entry
+  (the `npm/<platform>/` scaffolding is committed), so `npm install` pulls
+  the prebuilt binary for the running platform with no Rust toolchain. The
+  npm name
   is scoped
   (`@freeoxide/llm-proxy`) because the unscoped `llm-proxy` on npm belongs
-  to an unrelated package. An msvc binary
-  (`llm-proxy.win32-x64-msvc.node`) is produced by cargo-xwin
-  cross-compilation (the MSVC CRT/SDK libraries are fetched from Microsoft;
-  on msvc the napi symbols resolve dynamically from the host node.exe at
-  load, so no node import library is needed) and run-verified the same way:
-  13/13 with only the msvc binary present, 13/13 with both Windows binaries
-  present, 13/13 through the gnu fallback (the suite held 13 tests when
-  these Windows runs were made; it has since grown to 14). The macOS
-  binary is a
-  darwin-universal build produced by zig cross-compilation (`cargo zigbuild
-  --target universal2-apple-darwin`): structurally verified as a fat
-  `x86_64 + arm64` Mach-O whose undefined `napi_*` symbols resolve from the
-  host node at load. On-macOS verification runs in CI: the `bindings-macos`
-  job builds the universal binary on a macOS runner, runs the contract
-  suite against it, and installs the packed npm tarball into a scratch
-  project (no Rust toolchain) as a load smoke test.
+  to an unrelated package. Every platform binary
+  (`llm-proxy.<platform>.node` for the seven
+  `napi.targets` triples: darwin x64/arm64, Linux x64/arm64-gnu, Linux
+  x64-musl, Windows x64/arm64-msvc) is built in CI by
+  `.github/workflows/node-binaries.yml`; its native legs run the contract
+  suite against the uploaded artifacts (linux-x64-gnu, win32-x64-msvc,
+  darwin-arm64) and its cross-built legs are install-only. The darwin
+  per-arch packages replace the old darwin-universal binary: the
+  `bindings-macos` CI job and the msvc/gnu `require` fallback in `index.js`
+  were removed with the native msvc CI build.
 - **Shared tests (step 4).** `bindings/shared/cases.json` holds the shared
   cases: the plan-02 contract fixtures (Claude Code, the Anthropic SDK, the
   OpenAI SDK, Codex — captured and synthesized; provenance in the fixture
   README), the canned upstream responses extracted from the plan-02 contract
-  replay harness, the provider templates, the translation cases and the
-  cancellation scenario. The Rust bridge test
+  replay harness (optional canned `status`/`headers`/`stall_ms`), the
+  provider templates, the translation cases, the upstream error cases
+  (429 with `Retry-After`, 502) and the cancellation scenario. The Rust bridge test
   (`crates/llm-proxy-bridge/tests/contract.rs`) replays every case and pins
   upstream request, upstream headers, client response, stream events and
   errors to snapshots under `bindings/shared/snapshots/` (regenerate with
@@ -116,8 +122,8 @@ the engine and add no logic of their own, so they start once its API has stopped
   stamps with a marker). The Python and Node suites replay the same cases
   against their own fake upstreams and compare to the same snapshots: the
   same fixtures give the same results through Rust, Python and Node
-  (14 tests through Python and Node; the Rust bridge drives the same cases
-  inside 3 aggregate tests). Streaming and cancellation are
+  (the Rust bridge replays them inside its aggregate contract tests; all
+  three suites run in CI). Streaming and cancellation are
   exercised in all three: events flow incrementally, `cancel()` stops
   delivery, the `ClientCancelled` usage row lands, and the proxy stays
   usable.

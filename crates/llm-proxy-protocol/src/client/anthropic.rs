@@ -203,20 +203,15 @@ fn decode_tool_result_blocks(arr: &[serde_json::Value]) -> Result<Vec<CoreConten
         match decode_wire_block(item, "tool_result content") {
             Ok(core) => blocks.push(core),
             Err(ProtocolError::Decode(msg)) => {
-                let truncated = crate::util::truncate_str_safe(&msg, 64);
-                tracing::warn!(
-                    decode_error = truncated,
-                    "skipping undecodable block inside tool_result content array"
-                );
+                let detail = crate::util::truncate_str_safe(&msg, 120);
+                return Err(ProtocolError::InvalidRequest(format!(
+                    "malformed tool_result content: {detail}"
+                )));
             }
             Err(other) => return Err(other),
         }
     }
-    if blocks.is_empty() {
-        tracing::warn!(
-            "tool_result: all inner content blocks failed to parse; \
-             synthesizing empty text block"
-        );
+    if arr.is_empty() {
         blocks.push(CoreContent::Text {
             text: String::new(),
             cache: None,
@@ -433,12 +428,8 @@ fn encode_content_block(content: CoreContent) -> Result<ContentBlock, ProtocolEr
             is_error,
             cache,
         } => {
-            let content_val = if content.len() == 1 {
-                if let CoreContent::Text { ref text, .. } = content[0] {
-                    Some(serde_json::Value::String(text.clone()))
-                } else {
-                    Some(serde_json::to_value(&content).unwrap_or(serde_json::Value::Null))
-                }
+            let content_val = if let [CoreContent::Text { text, .. }] = content.as_slice() {
+                Some(serde_json::Value::String(text.clone()))
             } else if content.is_empty() {
                 None
             } else {
@@ -828,16 +819,26 @@ impl StreamEncoder {
                 });
             }
 
-            CoreEvent::ToolCallStart { index, id, name } => {
+            CoreEvent::ToolCallStart {
+                index,
+                id,
+                name,
+                signature,
+            } => {
+                let mut block = ContentBlock::new_tool_use(
+                    id,
+                    name,
+                    serde_json::Value::Object(serde_json::Map::new()),
+                );
+                // Tool-call signatures (e.g. Gemini thought signatures routed
+                // through an Anthropic-dialect client) ride the `signature`
+                // field so clients that replay blocks verbatim return them.
+                block.signature = signature;
                 events.push(MessageEvent {
                     r#type: "content_block_start".to_owned(),
                     message: None,
                     index: Some(index),
-                    content_block: Some(ContentBlock::new_tool_use(
-                        id,
-                        name,
-                        serde_json::Value::Object(serde_json::Map::new()),
-                    )),
+                    content_block: Some(block),
                     delta: None,
                     usage: None,
                     error: None,
@@ -1380,6 +1381,45 @@ mod tests {
     }
 
     #[test]
+    fn tool_result_with_undecodable_nested_block_is_rejected() {
+        let mut req = make_anthropic_request();
+        req.messages = vec![Message {
+            role: "user".into(),
+            content: serde_json::json!([{
+                "type": "tool_result",
+                "tool_use_id": "tu_1",
+                "content": [
+                    { "type": "text", "text": "ok" },
+                    { "type": "tool_use", "name": "no_id" }
+                ]
+            }]),
+        }];
+        let err = decode_request(req).unwrap_err();
+        assert!(
+            matches!(&err, ProtocolError::InvalidRequest(m) if m.contains("tool_result content")),
+            "expected InvalidRequest naming tool_result content, got {err:?}"
+        );
+
+        // An explicitly empty content array stays valid: it must decode to a
+        // ToolResult whose content is exactly one empty text block.
+        let mut req = make_anthropic_request();
+        req.messages = vec![Message {
+            role: "user".into(),
+            content: serde_json::json!([
+                { "type": "tool_result", "tool_use_id": "tu_1", "content": [] }
+            ]),
+        }];
+        let core = decode_request(req).expect("empty tool_result content array is valid");
+        match &core.messages[0].content[0] {
+            CoreContent::ToolResult { content, .. } => match content.as_slice() {
+                [CoreContent::Text { text, cache: None }] => assert_eq!(text, ""),
+                other => panic!("expected exactly one empty Text block, got {other:?}"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn multiple_messages_decode_to_ordered_core_messages() {
         let mut req = make_anthropic_request();
         req.messages.push(Message {
@@ -1656,6 +1696,7 @@ mod tests {
                 index: 0,
                 id: "tu_1".into(),
                 name: "get_weather".into(),
+                signature: None,
             })
             .unwrap();
         assert_eq!(start_events.len(), 1);
@@ -1686,6 +1727,46 @@ mod tests {
     }
 
     #[test]
+    fn stream_tool_call_start_with_signature_emits_signature_on_block() {
+        let mut enc = StreamEncoder::new("msg_1".into(), "m".into());
+        let events = enc
+            .encode_event(CoreEvent::ToolCallStart {
+                index: 0,
+                id: "tu_1".into(),
+                name: "get_weather".into(),
+                signature: Some("sig-1".into()),
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].r#type, "content_block_start");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(
+            json["content_block"]["signature"], "sig-1",
+            "the signature must ride the content_block_start tool_use block: {json}"
+        );
+    }
+
+    #[test]
+    fn stream_tool_call_start_without_signature_omits_the_key() {
+        let mut enc = StreamEncoder::new("msg_1".into(), "m".into());
+        let events = enc
+            .encode_event(CoreEvent::ToolCallStart {
+                index: 0,
+                id: "tu_1".into(),
+                name: "get_weather".into(),
+                signature: None,
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].r#type, "content_block_start");
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert!(
+            json["content_block"].get("signature").is_none(),
+            "no signature on the event must mean no signature key on the block: {json}"
+        );
+    }
+
+    #[test]
     fn streaming_content_start_tool_use_defers_to_tool_call_start() {
         let mut enc = StreamEncoder::new("msg_1".into(), "m".into());
 
@@ -1706,6 +1787,7 @@ mod tests {
                 index: 0,
                 id: "tu_1".into(),
                 name: "get_weather".into(),
+                signature: None,
             })
             .unwrap();
         assert_eq!(tool_start_events.len(), 1);
@@ -2012,6 +2094,7 @@ mod tests {
                 index: 2,
                 id: "tu_1".into(),
                 name: "fn".into(),
+                signature: None,
             },
             CoreEvent::ToolCallDelta {
                 index: 2,

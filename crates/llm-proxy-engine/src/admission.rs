@@ -7,7 +7,11 @@
 //! - **Allowlists** (step 3). A key with `allow_models` may only run a model
 //!   matching one of its globs (the requested name or the upstream name);
 //!   with `allow_providers`, only a matching route. A restricted key whose
-//!   request names no model fails closed. Refusals are 403.
+//!   request names no model fails closed. Refusals are 403. The engine asks
+//!   at pipeline slot 2, through [`Admission::authorize`] — ahead of the
+//!   idempotency replay, the cache and single-flight, so a key restricted
+//!   at runtime is not served an answer stored for it earlier — and
+//!   `reserve` checks again.
 //! - **Windows** (step 5). `rpm` and `rpd` count admitted requests per
 //!   calendar minute and UTC day; `tpm` counts tokens per calendar minute —
 //!   the input estimate plus `max_tokens` is reserved at admission and
@@ -358,40 +362,55 @@ impl PolicyAdmission {
             caps.and_then(|c| c.models.get(model).copied()),
         )
     }
+
+    /// The per-key allowlist verdict for one claim: a key with a policy may
+    /// only run a model and address a route its globs match. Reads config
+    /// only; no counter moves.
+    fn check_allowlists(&self, claim: &AdmissionClaim<'_>) -> Result<(), EngineError> {
+        let Some(policy) = self.keys.get(claim.caller) else {
+            return Ok(());
+        };
+        if !allowed_by(&policy.allow_models, claim.requested_model, claim.model) {
+            return Err(EngineError::Forbidden(
+                if claim.requested_model.is_empty() && claim.model.is_empty() {
+                    "this key is restricted to specific models and the request names none"
+                        .to_owned()
+                } else {
+                    format!(
+                        "this key may not use model \"{}\"",
+                        if claim.requested_model.is_empty() {
+                            claim.model
+                        } else {
+                            claim.requested_model
+                        }
+                    )
+                },
+            ));
+        }
+        if !allowed_by(&policy.allow_providers, claim.provider, "") {
+            return Err(EngineError::Forbidden(format!(
+                "this key may not use provider \"{}\"",
+                claim.provider
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl Admission for PolicyAdmission {
+    async fn authorize(&self, claim: &AdmissionClaim<'_>) -> Result<(), EngineError> {
+        self.check_allowlists(claim)
+    }
+
     async fn reserve(&self, claim: &AdmissionClaim<'_>) -> Result<AdmissionTicket, EngineError> {
         let now = (self.clock)();
         let policy = self.keys.get(claim.caller);
 
-        // Step 3: allowlists, before any accounting.
-        if let Some(policy) = policy {
-            if !allowed_by(&policy.allow_models, claim.requested_model, claim.model) {
-                return Err(EngineError::Forbidden(
-                    if claim.requested_model.is_empty() && claim.model.is_empty() {
-                        "this key is restricted to specific models and the request names none"
-                            .to_owned()
-                    } else {
-                        format!(
-                            "this key may not use model \"{}\"",
-                            if claim.requested_model.is_empty() {
-                                claim.model
-                            } else {
-                                claim.requested_model
-                            }
-                        )
-                    },
-                ));
-            }
-            if !allowed_by(&policy.allow_providers, claim.provider, "") {
-                return Err(EngineError::Forbidden(format!(
-                    "this key may not use provider \"{}\"",
-                    claim.provider
-                )));
-            }
-        }
+        // Allowlists again, before any accounting: the engine asks at slot 2
+        // (`authorize`), but callers that reserve directly — the
+        // endpoint-family routes, the MCP gateway — never do.
+        self.check_allowlists(claim)?;
 
         // Budget estimate is computed before any counter moves: it reads
         // only config.
@@ -427,6 +446,8 @@ impl Admission for PolicyAdmission {
             reserved: Some(reserved_tokens),
             lease: Some(lease),
             caller: Some(claim.caller.to_owned()),
+            estimated_input_tokens: claim.estimated_input_tokens,
+            max_output_tokens: claim.max_output_tokens,
         })
     }
 
@@ -460,8 +481,13 @@ impl Admission for PolicyAdmission {
 
     /// Step 7 under failover: the in-flight slot moves to the member the
     /// ladder is about to try, so a capped member is capped however the
-    /// request reached it. The whole move — release, saturation check,
-    /// acquire — happens atomically in the backend, so counts never drift.
+    /// request reached it, and the day reservation is re-priced at that
+    /// member's rates — the estimate `reserve` made was keyed to the first
+    /// candidate's prices, so a pricier member grows the reservation (402
+    /// when it no longer fits) instead of letting the final charge exceed
+    /// it (fix 05-7). The whole move — release, saturation and budget
+    /// checks, acquire — happens atomically in the backend, so counts never
+    /// drift.
     async fn rekey(
         &self,
         ticket: &AdmissionTicket,
@@ -472,8 +498,43 @@ impl Admission for PolicyAdmission {
             return Ok(());
         };
         let (member_cap, model_cap) = self.caps_for(member, model);
+        // Re-price from the token inputs the reservation was made with. An
+        // unpriced member under the rejecting policy refuses here, so the
+        // ladder skips it like a saturated cap.
+        let (budget_usd_per_day, new_estimate_usd) = match ticket
+            .caller
+            .as_deref()
+            .and_then(|caller| self.keys.get(caller))
+            .and_then(|policy| policy.budget.as_ref())
+        {
+            Some(budget) => {
+                let claim = AdmissionClaim {
+                    caller: ticket.caller.as_deref().unwrap_or_default(),
+                    provider: member,
+                    member,
+                    model,
+                    requested_model: model,
+                    body_hash: "",
+                    estimated_input_tokens: ticket.estimated_input_tokens,
+                    max_output_tokens: ticket.max_output_tokens,
+                };
+                (
+                    Some(to_micro_usd(budget.usd_per_day)),
+                    Some(self.estimate_usd(&claim, budget)?),
+                )
+            }
+            None => (None, None),
+        };
         self.backend
-            .rekey(lease, member, model, member_cap, model_cap)
+            .rekey(
+                lease,
+                member,
+                model,
+                member_cap,
+                model_cap,
+                new_estimate_usd,
+                budget_usd_per_day,
+            )
             .await
     }
 }
@@ -724,6 +785,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authorize_gives_the_allowlist_verdict_without_moving_a_counter() {
+        // Slot 2's verdict is the allowlists `reserve` enforces, with no
+        // accounting: the key's one-request minute window is still whole
+        // after every authorize call below.
+        let policy = KeyPolicy {
+            allow_models: vec!["claude-*".to_owned()],
+            allow_providers: vec!["anthropic*".to_owned()],
+            limits: KeyWindowLimits {
+                rpm: Some(1),
+                ..KeyWindowLimits::default()
+            },
+            ..KeyPolicy::default()
+        };
+        let admission = admission(policy);
+        let ok = AdmissionClaim {
+            provider: "anthropic-pool",
+            member: "anthropic",
+            requested_model: "claude-sonnet-4-6",
+            model: "claude-sonnet-4-6",
+            ..claim("key", "anthropic", "claude-sonnet-4-6", 1, None)
+        };
+        admission
+            .authorize(&ok)
+            .await
+            .expect("matching model and provider");
+
+        let wrong_model = AdmissionClaim {
+            requested_model: "gpt-4o",
+            model: "gpt-4o",
+            ..ok
+        };
+        let refused = admission
+            .authorize(&wrong_model)
+            .await
+            .expect_err("model denied");
+        assert!(matches!(refused, EngineError::Forbidden(_)));
+        assert_eq!(refused.status_code(), 403);
+
+        let wrong_provider = AdmissionClaim {
+            provider: "openai",
+            ..ok
+        };
+        let refused = admission
+            .authorize(&wrong_provider)
+            .await
+            .expect_err("provider denied");
+        assert!(matches!(refused, EngineError::Forbidden(_)));
+        assert_eq!(refused.status_code(), 403);
+
+        // An unrestricted key (no policy entry) is authorized for anything.
+        admission
+            .authorize(&AdmissionClaim {
+                caller: "other",
+                ..wrong_model
+            })
+            .await
+            .expect("keys without a policy are unrestricted");
+
+        // No counter moved: the allowed claim still fits the minute window
+        // of one request, and that reservation is what spends it.
+        admission
+            .reserve(&ok)
+            .await
+            .expect("authorize spent none of the minute window");
+        let refused = admission
+            .reserve(&ok)
+            .await
+            .expect_err("the window holds exactly one request");
+        assert!(
+            matches!(refused, EngineError::RateLimited { .. }),
+            "got {refused:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn rate_windows_refuse_with_the_window_reset_and_roll_over() {
         let clock = Arc::new(AtomicI64::new(1_700_000_000));
         let reader = Arc::clone(&clock);
@@ -935,6 +1071,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rekey_to_a_pricier_member_reprices_the_reservation() {
+        // a charges 1 USD per Mtok of output, b charges 10. The 0.011 USD
+        // budget fits a's estimate (0.001) twice plus b's (0.01) exactly
+        // once: once the lease sits on b, a third a-priced reservation must
+        // be refused — the reservation moved with the serving member.
+        let admission = PolicyAdmission::new(
+            HashMap::from([("key".to_owned(), budgeted("0.011"))]),
+            HashMap::from([
+                (("a".to_owned(), "m".to_owned()), pricing("0", "0.000001")),
+                (("b".to_owned(), "m".to_owned()), pricing("0", "0.00001")),
+            ]),
+            HashMap::new(),
+        );
+        let first = admission
+            .reserve(&claim("key", "a", "m", 0, Some(1000)))
+            .await
+            .expect("a's estimate fits");
+        let second = admission
+            .reserve(&claim("key", "a", "m", 0, Some(1000)))
+            .await
+            .expect("a's estimate fits twice");
+
+        admission
+            .rekey(&first, "b", "m")
+            .await
+            .expect("b's pricier estimate still fits once");
+
+        let refused = admission
+            .reserve(&claim("key", "a", "m", 0, Some(1000)))
+            .await
+            .expect_err("the reservation grew to b's pricier estimate");
+        assert_eq!(refused.status_code(), 402);
+
+        // Settling releases what the lease now holds: b's estimate, not a's.
+        admission.settle(
+            &first,
+            &AdmissionOutcome {
+                succeeded: false,
+                usage: None,
+                cost: None,
+            },
+        );
+        admission
+            .reserve(&claim("key", "a", "m", 0, Some(1000)))
+            .await
+            .expect("the refund released b's re-priced estimate");
+        admission.settle(
+            &second,
+            &AdmissionOutcome {
+                succeeded: false,
+                usage: None,
+                cost: None,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn rekey_to_a_member_that_would_exceed_the_budget_is_refused() {
+        // b's estimate (0.02) alone exceeds the 0.01 USD budget: the move is
+        // refused and the lease keeps its original a-priced reservation.
+        let admission = PolicyAdmission::new(
+            HashMap::from([("key".to_owned(), budgeted("0.01"))]),
+            HashMap::from([
+                (("a".to_owned(), "m".to_owned()), pricing("0", "0.000001")),
+                (("b".to_owned(), "m".to_owned()), pricing("0", "0.00002")),
+            ]),
+            HashMap::new(),
+        );
+        let ticket = admission
+            .reserve(&claim("key", "a", "m", 0, Some(1000)))
+            .await
+            .expect("a's estimate fits");
+        let refused = admission
+            .rekey(&ticket, "b", "m")
+            .await
+            .expect_err("b's estimate alone would exceed the budget");
+        assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+
+        // Nothing moved: a's estimate still fits beside the untouched
+        // reservation.
+        let second = admission
+            .reserve(&claim("key", "a", "m", 0, Some(1000)))
+            .await
+            .expect("the refused rekey left the reservation at a's estimate");
+        // A later settle refunds the original estimate.
+        admission.settle(
+            &ticket,
+            &AdmissionOutcome {
+                succeeded: false,
+                usage: None,
+                cost: None,
+            },
+        );
+        admission
+            .reserve(&claim("key", "a", "m", 0, Some(1000)))
+            .await
+            .expect("the refund restored the original reservation");
+        admission.settle(
+            &second,
+            &AdmissionOutcome {
+                succeeded: false,
+                usage: None,
+                cost: None,
+            },
+        );
+    }
+
+    #[tokio::test]
     async fn two_admissions_over_one_backend_share_one_budget() {
         // The plan 09 property, at the seam: two PolicyAdmission instances
         // (two replicas) built over one shared backend enforce one budget
@@ -990,5 +1234,71 @@ mod tests {
         );
         assert!(empty.is_noop());
         assert!(!admission(budgeted("1")).is_noop());
+    }
+
+    #[tokio::test]
+    async fn a_seeded_day_budget_refuses_when_spent() {
+        // Fixed epoch for both the seed and the windows, so the day
+        // boundary cannot move under the test (midnight UTC or otherwise).
+        const NOW: i64 = 1_700_000_000;
+        let today = OffsetDateTime::from_unix_timestamp(NOW).expect("timestamp");
+        let backend = Arc::new(MemoryAdmissionBackend::new());
+        // Startup seeding: today's ledger already shows the whole 1 USD
+        // budget spent (1_000_000 micro-USD) across 4 requests.
+        backend.seed_day(today, "key", 4, 1_000_000);
+        let admission = PolicyAdmission::over_backend(
+            HashMap::from([("key".to_owned(), budgeted("1"))]),
+            HashMap::from([(("p".to_owned(), "m".to_owned()), pricing("0.001", "0.001"))]),
+            HashMap::new(),
+            Arc::clone(&backend) as Arc<dyn AdmissionBackend>,
+        )
+        .with_clock(move || OffsetDateTime::from_unix_timestamp(NOW).expect("timestamp"));
+
+        let refused = admission
+            .reserve(&claim("key", "p", "m", 500, Some(500)))
+            .await
+            .expect_err("the seeded spend consumed the whole day budget");
+        assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+        assert_eq!(refused.status_code(), 402);
+
+        // The same seed dated yesterday rolls over: today starts empty.
+        backend.seed_day(
+            today - std::time::Duration::from_secs(86_400),
+            "key",
+            4,
+            1_000_000,
+        );
+        admission
+            .reserve(&claim("key", "p", "m", 500, Some(500)))
+            .await
+            .expect("yesterday's seeded spend must not carry into today");
+
+        // The seeded request count feeds the rpd window: at its cap, refuse.
+        let counted = Arc::new(MemoryAdmissionBackend::new());
+        counted.seed_day(today, "key", 3, 0);
+        let limited = PolicyAdmission::over_backend(
+            HashMap::from([(
+                "key".to_owned(),
+                KeyPolicy {
+                    limits: KeyWindowLimits {
+                        rpd: Some(3),
+                        ..KeyWindowLimits::default()
+                    },
+                    ..KeyPolicy::default()
+                },
+            )]),
+            HashMap::new(),
+            HashMap::new(),
+            Arc::clone(&counted) as Arc<dyn AdmissionBackend>,
+        )
+        .with_clock(move || OffsetDateTime::from_unix_timestamp(NOW).expect("timestamp"));
+        let refused = limited
+            .reserve(&claim("key", "p", "m", 10, Some(10)))
+            .await
+            .expect_err("the seeded day already used every rpd slot");
+        assert!(
+            matches!(&refused, EngineError::RateLimited { message, .. } if message.contains("rpd")),
+            "expected the seeded rpd counter to refuse, got {refused:?}"
+        );
     }
 }
