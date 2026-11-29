@@ -119,10 +119,26 @@ fn compute_cost(usage: &Usage, pricing: &ModelPricing) -> Cost {
 
     let input = priced(usage.input_tokens, pricing.input);
     let output = priced(usage.output_tokens, pricing.output);
-    let cache_creation = priced(
-        usage.cache_creation_input_tokens.unwrap_or(0),
-        pricing.cache_creation,
-    );
+    // A reported 1-hour share of the cache writes is priced apart: at the
+    // 1-hour price when the model quotes one, otherwise as an ordinary
+    // write. The rest of the total is 5-minute writes.
+    let cache_creation = match usage.cache_creation_1h_input_tokens {
+        None => priced(
+            usage.cache_creation_input_tokens.unwrap_or(0),
+            pricing.cache_creation,
+        ),
+        Some(one_hour) => {
+            let price_1h = pricing.cache_creation_1h.unwrap_or(pricing.cache_creation);
+            let five_minute = usage
+                .cache_creation_input_tokens
+                .unwrap_or(0)
+                .saturating_sub(one_hour);
+            sum(
+                priced(five_minute, pricing.cache_creation),
+                priced(one_hour, price_1h),
+            )
+        }
+    };
     let cache_read = priced(
         usage.cache_read_input_tokens.unwrap_or(0),
         pricing.cache_read,
@@ -1008,6 +1024,7 @@ fn record_served_copy(
             cost: None,
             stop_reason: served.stop_reason.clone(),
             latency_ms,
+            ttft_ms: Some(latency_ms),
             credential_id: None,
             cache_hit: true,
         }));
@@ -1432,6 +1449,7 @@ async fn run_ladder_once(
 
             let latency = req.start.elapsed();
             core_resp.cost = cost.clone();
+            let latency_ms = latency.as_millis().try_into().unwrap_or(u64::MAX);
 
             emit_attempt(
                 inner,
@@ -1492,7 +1510,10 @@ async fn run_ladder_once(
                     usage: resp_usage,
                     cost,
                     stop_reason: resp_stop_reason,
-                    latency_ms: latency.as_millis().try_into().unwrap_or(u64::MAX),
+                    latency_ms,
+                    // A non-streaming answer arrives whole: its first token
+                    // is its last.
+                    ttft_ms: Some(latency_ms),
                     credential_id,
                     cache_hit: false,
                 }));
@@ -1849,6 +1870,9 @@ struct StreamContext {
     /// usage at the end.
     affinity: AffinityConfig,
     session_id: Option<String>,
+    /// Milliseconds from the request's start to the first event that was not
+    /// an `Error`, once one has been captured.
+    ttft_ms: Option<u64>,
 }
 
 impl StreamContext {
@@ -1886,6 +1910,7 @@ impl StreamContext {
             share: None,
             affinity: AffinityConfig::default(),
             session_id: None,
+            ttft_ms: None,
         }
     }
 
@@ -1951,6 +1976,15 @@ fn capture_lifecycle(ctx: &mut StreamContext, event: &CoreEvent) {
     if let Some(share) = &ctx.share {
         share.record(event);
     }
+    if ctx.ttft_ms.is_none() && !matches!(event, CoreEvent::Error { .. }) {
+        ctx.ttft_ms = Some(
+            ctx.start
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        );
+    }
     match event {
         CoreEvent::MessageStart { id: Some(id), .. } => {
             ctx.upstream_message_id = Some(id.clone());
@@ -2009,6 +2043,7 @@ fn record_stream_success(inner: &EngineInner, ctx: &StreamContext) {
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
+            ttft_ms: ctx.ttft_ms,
             credential_id: ctx.credential_id.clone(),
             cache_hit: false,
         }));
@@ -3208,6 +3243,8 @@ struct StreamReplay {
     /// drop otherwise (failures are not stored). An idempotent replay of
     /// stored events never carries one — its key already holds the outcome.
     idempotency: Option<IdempotencyClaim>,
+    /// Milliseconds from the request's start to the first event handed out.
+    ttft_ms: Option<u64>,
 }
 
 enum ReplayPhase {
@@ -3267,6 +3304,7 @@ impl StreamReplay {
                     .as_millis()
                     .try_into()
                     .unwrap_or(u64::MAX),
+                ttft_ms: self.ttft_ms,
                 credential_id: None,
                 cache_hit: true,
             }));
@@ -3380,7 +3418,19 @@ async fn replay_next(mut state: StreamReplay) -> Option<(CoreEvent, StreamReplay
         return None;
     };
     match events.next() {
-        Some(event) => Some((event, state)),
+        Some(event) => {
+            if state.ttft_ms.is_none() {
+                state.ttft_ms = Some(
+                    state
+                        .start
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX),
+                );
+            }
+            Some((event, state))
+        }
         None => {
             state.record_terminal_row();
             state.phase = ReplayPhase::Done;
@@ -3426,6 +3476,7 @@ fn joined_stream(
                 failure: None,
                 recorded: false,
                 idempotency,
+                ttft_ms: None,
             },
             replay_next,
         )
@@ -3455,6 +3506,7 @@ fn replay_events_stream(
                 failure: None,
                 recorded: false,
                 idempotency: None,
+                ttft_ms: None,
             },
             replay_next,
         )
@@ -3602,5 +3654,48 @@ mod tests {
             None,
             "with no attempt left the ladder moves on"
         );
+    }
+
+    fn cache_write_cost(total: i32, one_hour: Option<i32>, pricing: &ModelPricing) -> Cost {
+        let usage = Usage {
+            cache_creation_input_tokens: Some(total),
+            cache_creation_1h_input_tokens: one_hour,
+            provenance: UsageProvenance::ProviderReported,
+            ..Usage::default()
+        };
+        billed_cost(&usage, Some(pricing)).expect("provider-reported usage is priced")
+    }
+
+    /// Cache writes at $3 per million, and at $5 when `one_hour_price` is
+    /// set. Every product below is exact at six decimal places.
+    fn writes_at_5m_and_1h(one_hour_price: bool) -> ModelPricing {
+        ModelPricing {
+            cache_creation: Decimal::new(3, 6),
+            cache_creation_1h: one_hour_price.then(|| Decimal::new(5, 6)),
+            ..ModelPricing::default()
+        }
+    }
+
+    #[test]
+    fn the_1h_share_of_cache_writes_costs_the_1h_price_and_the_rest_the_5m_one() {
+        let four_5m = Decimal::new(12, 6);
+        let six_1h = Decimal::new(30, 6);
+        let ten_5m = Decimal::new(30, 6);
+        let cost = cache_write_cost(10, Some(6), &writes_at_5m_and_1h(true));
+        assert_eq!(cost.cache_creation, four_5m + six_1h);
+        assert_eq!(cost.total, cost.cache_creation, "nothing else was used");
+
+        assert_eq!(
+            cache_write_cost(10, Some(6), &writes_at_5m_and_1h(false)).cache_creation,
+            ten_5m,
+            "with no 1-hour price every write is an ordinary one"
+        );
+        for with_1h_price in [true, false] {
+            assert_eq!(
+                cache_write_cost(10, None, &writes_at_5m_and_1h(with_1h_price)).cache_creation,
+                ten_5m,
+                "a report with no split is priced whole, whatever the 1-hour price"
+            );
+        }
     }
 }

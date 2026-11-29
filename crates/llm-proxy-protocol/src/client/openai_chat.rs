@@ -1525,6 +1525,7 @@ mod tests {
             output_tokens: 200,
             reasoning_tokens: None,
             cache_creation_input_tokens: Some(10),
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: Some(5),
             provenance: UsageProvenance::ProviderReported,
         };

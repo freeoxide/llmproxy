@@ -180,6 +180,8 @@ fn pricing_entries(catalogue: &Value, models_dev_id: &str) -> Result<Vec<(String
                 input: input.unwrap_or(Decimal::ZERO),
                 output: output.unwrap_or(Decimal::ZERO),
                 cache_creation: per_token(cost.get("cache_write"))?.unwrap_or(Decimal::ZERO),
+                // models.dev quotes no 1-hour cache price, so the sync writes none.
+                cache_creation_1h: None,
                 cache_read: per_token(cost.get("cache_read"))?.unwrap_or(Decimal::ZERO),
                 reasoning: Decimal::ZERO,
             },
@@ -402,6 +404,7 @@ models_dev_id = "anthropic"
                 input: "0.000003".parse().expect("decimal"),
                 output: "0.000015".parse().expect("decimal"),
                 cache_creation: "0.00000375".parse().expect("decimal"),
+                cache_creation_1h: None,
                 cache_read: "0.0000003".parse().expect("decimal"),
                 reasoning: Decimal::ZERO,
             },
@@ -461,6 +464,14 @@ models_dev_id = "anthropic"
             assert_eq!(pricing.output, expected.output, "{model:?}");
             assert_eq!(pricing.cache_read, expected.cache_read, "{model:?}");
             assert_eq!(pricing.cache_creation, expected.cache_creation, "{model:?}");
+            assert!(
+                pricing.cache_creation_1h.is_none(),
+                "models.dev has no 1-hour cache price, so the sync writes none: {model:?}"
+            );
         }
+        assert!(
+            !rewritten.contains("cache_creation_1h"),
+            "the rewrite never emits a 1-hour cache price: {rewritten}"
+        );
     }
 }

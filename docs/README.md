@@ -11,6 +11,7 @@ Finished plans are linked under Completed below.
 | # | Plan | Status | Depends on |
 |---|---|---|---|
 | 12 | [Fix brief: finish every completed plan](fix-brief/README.md) | Open | 01–11, remodel |
+| 13 | [Ledger and guardrails](plan-13-ledger-and-guardrails.md) | Open | 04, 05, 07 |
 
 How to use them:
 

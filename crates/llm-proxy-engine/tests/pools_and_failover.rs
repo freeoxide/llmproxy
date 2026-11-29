@@ -4064,10 +4064,11 @@ async fn a_served_copy_takes_no_turn_from_the_pool() {
 
         let shared = || saying("copies", "shared", keyed.then_some("key"), stream);
         let (first, second) = if joins {
-            futures::future::join(
+            // Boxed: the pair is over clippy's 16 KiB limit for one future.
+            Box::pin(futures::future::join(
                 answered_by(engine.clone(), shared()),
                 answered_by(engine.clone(), shared()),
-            )
+            ))
             .await
         } else {
             (

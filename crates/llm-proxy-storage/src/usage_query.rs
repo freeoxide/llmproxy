@@ -84,6 +84,10 @@ pub struct TokenCounts {
     pub cache_read: i64,
     /// Cache-creation tokens.
     pub cache_creation: i64,
+    /// The part of `cache_creation` written to 1-hour cache entries, as the
+    /// provider reported it. `None` when no row in the window reported the
+    /// split; it is a share of the total, never a bucket beside it.
+    pub cache_creation_1h: Option<i64>,
 }
 
 /// Cost totals over a summary window, as decimal strings.
@@ -169,6 +173,10 @@ pub struct RequestRow {
     pub http_status: Option<i64>,
     /// Request latency in milliseconds.
     pub latency_ms: Option<i64>,
+    /// Milliseconds from the request's start to its first token, when the
+    /// row recorded one (`None` for failed rows, for surfaces that generate
+    /// nothing, and for rows written before it was recorded).
+    pub ttft_ms: Option<i64>,
     /// SHA-256 of the raw client body.
     pub body_hash: Option<String>,
     /// Whether the response came from the response cache.
@@ -371,7 +379,8 @@ fn summary_sync(
     // Served copies (`cache_hit = 1`) count as requests and hits but never
     // as consumed tokens, cost or unpriced completions: their one upstream
     // call's usage and cost live on the row of the request that made it
-    // (plan 05 step 6 — cache hits charge nothing).
+    // (plan 05 step 6 — cache hits charge nothing). The 1-hour share is
+    // summed the same way, and a group where no row reported it has none.
     let sql = format!(
         "SELECT {key} AS k, COUNT(*), \
          SUM(CASE WHEN error_kind IS NOT NULL THEN 1 ELSE 0 END), \
@@ -387,7 +396,11 @@ fn summary_sync(
                 THEN COALESCE(cache_creation_tokens, 0) ELSE 0 END), 0), \
          COALESCE(SUM(CASE WHEN error_kind IS NULL AND input_tokens IS NOT NULL \
                 AND cost_total IS NULL AND COALESCE(cache_hit, 0) = 0 THEN 1 ELSE 0 END), 0), \
-         COALESCE(SUM(CASE WHEN COALESCE(cache_hit, 0) = 1 THEN 1 ELSE 0 END), 0) \
+         COALESCE(SUM(CASE WHEN COALESCE(cache_hit, 0) = 1 THEN 1 ELSE 0 END), 0), \
+         CASE WHEN COUNT(CASE WHEN COALESCE(cache_hit, 0) = 0 \
+                THEN cache_creation_1h_tokens END) = 0 THEN NULL \
+              ELSE SUM(CASE WHEN COALESCE(cache_hit, 0) = 0 \
+                THEN cache_creation_1h_tokens END) END \
          FROM requests \
          WHERE COALESCE(received_at, completed_at) >= ?1 \
          GROUP BY {key} ORDER BY 2 DESC"
@@ -406,6 +419,7 @@ fn summary_sync(
                     reasoning: row.get(5)?,
                     cache_read: row.get(6)?,
                     cache_creation: row.get(7)?,
+                    cache_creation_1h: row.get(10)?,
                 },
                 cost: None,
                 unpriced: row.get(8)?,
@@ -494,12 +508,15 @@ fn map_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(RequestRow, i64
     let cost_reasoning: Option<String> = row.get(20)?;
     let cost_total: Option<String> = row.get(21)?;
     let streaming: Option<i64> = row.get(7)?;
+    let ttft_ms: Option<i64> = row.get(31)?;
+    let cache_creation_1h: Option<i64> = row.get(32)?;
     let tokens = input.map(|input| TokenCounts {
         input,
         output: output.unwrap_or(0),
         reasoning: reasoning.unwrap_or(0),
         cache_read: cache_read.unwrap_or(0),
         cache_creation: cache_creation.unwrap_or(0),
+        cache_creation_1h,
     });
     let cost = cost_total.map(|total| CostTotals {
         input: cost_input.unwrap_or_else(|| "0".to_owned()),
@@ -531,6 +548,7 @@ fn map_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(RequestRow, i64
         error_kind: row.get(23)?,
         http_status: row.get(24)?,
         latency_ms: row.get(25)?,
+        ttft_ms,
         body_hash: row.get(26)?,
         cache_hit: row.get::<_, Option<i64>>(27)?.map(|flag| flag != 0),
         state,
@@ -573,6 +591,8 @@ fn requests_sync(path: &Path, filter: &RequestFilter) -> Result<RequestsPage, Us
     } else {
         format!("WHERE {}", clauses.join(" AND "))
     };
+    // `map_request_row` reads the columns by position: a new column goes at
+    // the end of the list.
     let sql = format!(
         "SELECT request_id, received_at, completed_at, caller, provider, route_kind, \
          client_protocol, streaming, model_requested, model_upstream, input_tokens, \
@@ -583,7 +603,8 @@ fn requests_sync(path: &Path, filter: &RequestFilter) -> Result<RequestsPage, Us
          CASE WHEN completed_at IS NULL THEN 'in_flight' \
               WHEN error_kind IS NOT NULL THEN 'failed' \
               ELSE 'completed' END AS state, \
-         CASE WHEN completed_at IS NULL THEN {now_ms} - received_at ELSE NULL END AS elapsed_ms \
+         CASE WHEN completed_at IS NULL THEN {now_ms} - received_at ELSE NULL END AS elapsed_ms, \
+         ttft_ms, cache_creation_1h_tokens \
          FROM requests {where_sql} \
          ORDER BY ts DESC, request_id DESC \
          LIMIT ?"
@@ -815,6 +836,7 @@ mod tests {
                     }),
                     stop_reason: StopReason::EndTurn,
                     latency_ms: 4,
+                    ttft_ms: None,
                     credential_id: None,
                     cache_hit: false,
                 })
@@ -829,6 +851,7 @@ mod tests {
                 cost: None,
                 stop_reason: StopReason::EndTurn,
                 latency_ms: 1,
+                ttft_ms: None,
                 credential_id: None,
                 cache_hit: true,
             }),

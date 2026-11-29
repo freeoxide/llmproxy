@@ -372,6 +372,51 @@ async fn identical_concurrent_requests_share_one_upstream_call() {
 }
 
 #[tokio::test]
+async fn a_non_streaming_served_copy_shows_its_own_latency_as_its_ttft() {
+    // One 150 ms upstream call, joined by a second request: the joiner's
+    // answer arrives whole too, when the leader's does.
+    let upstream = CountingUpstream::new(Duration::from_millis(150));
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_engine(endpoint, Arc::clone(&bus), None);
+
+    let (leader, joiner) = futures::future::join(
+        engine.execute(
+            engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-lead"),
+        ),
+        engine.execute(
+            engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-join"),
+        ),
+    )
+    .await;
+    leader.expect("the leader is answered");
+    joiner.expect("the joiner shares the leader's answer");
+
+    let rows: Vec<llm_proxy_storage::ResponseCompleted> = bus
+        .snapshot()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::ResponseCompleted(row) => Some(row),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 2, "one row per request: {rows:?}");
+    assert_eq!(
+        rows.iter().filter(|row| row.cache_hit).count(),
+        1,
+        "the joiner is the served copy: {rows:?}"
+    );
+    for row in &rows {
+        assert!(row.latency_ms > 0, "both waited for the upstream: {row:?}");
+        assert_eq!(
+            row.ttft_ms,
+            Some(row.latency_ms),
+            "an answer that arrives whole shows its first token with its last: {row:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn single_flight_is_scoped_to_the_caller() {
     let upstream = CountingUpstream::new(Duration::from_millis(150));
     let endpoint = spawn_upstream(upstream.router()).await;
@@ -790,9 +835,10 @@ async fn without_the_opt_in_the_idempotency_header_is_ignored() {
     );
 }
 
-#[tokio::test]
-async fn a_streaming_outcome_replays_as_a_stream_for_a_matching_retry() {
-    let app = Router::new().route(
+/// A clean three-chunk Anthropic stream whose first chunk comes 40 ms after
+/// the request.
+fn delayed_clean_stream_router() -> Router {
+    Router::new().route(
         "/{*path}",
         axum::routing::post(|| async {
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -818,8 +864,12 @@ async fn a_streaming_outcome_replays_as_a_stream_for_a_matching_retry() {
             )
                 .into_response()
         }),
-    );
-    let endpoint = spawn_upstream(app).await;
+    )
+}
+
+#[tokio::test]
+async fn a_streaming_outcome_replays_as_a_stream_for_a_matching_retry() {
+    let endpoint = spawn_upstream(delayed_clean_stream_router()).await;
     let bus = Arc::new(RecordingBus::new());
     let engine = build_idempotent_engine(endpoint, Arc::clone(&bus));
 
@@ -861,6 +911,74 @@ async fn a_streaming_outcome_replays_as_a_stream_for_a_matching_retry() {
     let rows = completed_rows(&bus);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows.iter().filter(|(hit, _)| *hit).count(), 1);
+}
+
+#[tokio::test]
+async fn a_replayed_stream_records_when_its_first_event_was_handed_out() {
+    let endpoint = spawn_upstream(delayed_clean_stream_router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_idempotent_engine(endpoint, Arc::clone(&bus));
+
+    let first = engine
+        .execute_stream(engine_request(
+            true,
+            "stream idem",
+            "caller-a",
+            Some("key-s"),
+        ))
+        .await
+        .expect("first streams");
+    let stored = first.head.len() + first.tail.count().await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let replay = engine
+        .execute_stream(engine_request(
+            true,
+            "stream idem",
+            "caller-a",
+            Some("key-s"),
+        ))
+        .await
+        .expect("matching streaming retry replays the stored events");
+    // The replay's caller takes its first event at once, then stalls.
+    let mut tail = replay.tail;
+    assert!(
+        tail.next().await.is_some(),
+        "the replay hands out its stored events"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rest = tail.count().await;
+    assert_eq!(
+        replay.head.len() + 1 + rest,
+        stored,
+        "the whole stored stream is handed out"
+    );
+
+    let rows: Vec<llm_proxy_storage::ResponseCompleted> = bus
+        .snapshot()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::ResponseCompleted(row) => Some(row),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 2, "the request and its replay each have a row");
+    let replayed = rows
+        .into_iter()
+        .find(|row| row.cache_hit)
+        .expect("the replay's row");
+    let ttft_ms = replayed
+        .ttft_ms
+        .expect("a replay records when its first event was handed out");
+    assert!(
+        ttft_ms < 300,
+        "the first event of a replay is handed out at once, not at its end: ttft {ttft_ms} ms"
+    );
+    assert!(
+        replayed.latency_ms >= 300,
+        "the latency runs to the end of the replay: {} ms",
+        replayed.latency_ms
+    );
 }
 
 /// A streaming upstream that commits the caller with one valid event and

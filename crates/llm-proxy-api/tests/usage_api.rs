@@ -68,6 +68,8 @@ mod tests {
                 output_tokens: 50,
                 reasoning_tokens: Some(7),
                 cache_creation_input_tokens: Some(30),
+                // 12 of the 30 cache writes went to 1-hour entries.
+                cache_creation_1h_input_tokens: Some(12),
                 cache_read_input_tokens: Some(200),
                 provenance: UsageProvenance::ProviderReported,
             },
@@ -81,6 +83,7 @@ mod tests {
             }),
             stop_reason: StopReason::EndTurn,
             latency_ms: 4321,
+            ttft_ms: Some(432),
             credential_id: None,
             cache_hit: false,
         })
@@ -267,6 +270,10 @@ mod tests {
         );
         assert_eq!(group["tokens"]["output"], 50);
         assert_eq!(
+            group["tokens"]["cache_creation_1h"], 12,
+            "a served copy's 1-hour share is not its own either"
+        );
+        assert_eq!(
             group["cost"]["total"], "0.1000000000000000000000001",
             "one upstream call's cost, not three"
         );
@@ -431,6 +438,56 @@ mod tests {
         assert_eq!(null_group["errors"], 1);
 
         assert_eq!(body["group_by"], "provider");
+    }
+
+    #[tokio::test]
+    async fn rows_carry_the_ttft_and_the_1h_cache_share_and_groups_sum_the_share() {
+        let ledger = seed().await;
+        let (_, body) = get_json(app_for(&ledger.path), "/usage/requests", Some(ADMIN_TOKEN)).await;
+        let rows = body["rows"].as_array().expect("rows");
+        let row = |id: &str| {
+            rows.iter()
+                .find(|row| row["request_id"] == id)
+                .unwrap_or_else(|| panic!("{id} missing: {rows:?}"))
+        };
+        let completed = row("req-1");
+        assert_eq!(completed["ttft_ms"], 432, "a completed row shows its ttft");
+        assert_eq!(completed["tokens"]["cache_creation"], 30);
+        assert_eq!(
+            completed["tokens"]["cache_creation_1h"], 12,
+            "beside the total, as the share of it that went to 1-hour entries"
+        );
+        assert_eq!(
+            row("req-3")["ttft_ms"],
+            Value::Null,
+            "a request that failed before any token has none"
+        );
+        assert!(row("req-3")["tokens"].is_null(), "nor any tokens");
+
+        let (_, body) = get_json(
+            app_for(&ledger.path),
+            "/usage/summary?group_by=provider",
+            Some(ADMIN_TOKEN),
+        )
+        .await;
+        let groups = body["groups"].as_array().expect("groups");
+        let group = |key: &str| {
+            groups
+                .iter()
+                .find(|g| g["key"] == key)
+                .unwrap_or_else(|| panic!("group {key} missing: {groups:?}"))
+        };
+        assert_eq!(
+            group("prov-a")["tokens"]["cache_creation_1h"],
+            24,
+            "req-1 and req-2 reported 12 each"
+        );
+        assert_eq!(group("prov-free")["tokens"]["cache_creation_1h"], 12);
+        assert_eq!(
+            group("prov-b")["tokens"]["cache_creation_1h"],
+            Value::Null,
+            "a group whose only row is a failure reports no share"
+        );
     }
 
     #[tokio::test]

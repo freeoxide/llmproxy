@@ -760,6 +760,7 @@ fn build_responses_usage(usage: &ResponsesUsage) -> Usage {
             .as_ref()
             .and_then(|d| d.reasoning_tokens),
         cache_creation_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         cache_read_input_tokens: cache_read,
         provenance: UsageProvenance::ProviderReported,
     }

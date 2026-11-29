@@ -148,7 +148,9 @@ CREATE TABLE IF NOT EXISTS requests (
     body_hash             TEXT,
     session_id            TEXT,
     credential_id         TEXT,
-    cache_hit             INTEGER
+    cache_hit             INTEGER,
+    ttft_ms               INTEGER,
+    cache_creation_1h_tokens INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_requests_timestamp
     ON requests (received_at);
@@ -184,6 +186,8 @@ const REQUESTS_COLUMNS_ADDED: &[(&str, &str)] = &[
     ("session_id", "TEXT"),
     ("credential_id", "TEXT"),
     ("cache_hit", "INTEGER"),
+    ("ttft_ms", "INTEGER"),
+    ("cache_creation_1h_tokens", "INTEGER"),
 ];
 
 fn open_connection(path: &Path) -> Result<Connection, StorageError> {
@@ -326,9 +330,9 @@ fn upsert_response_completed(
                      cache_read_tokens, cache_creation_tokens, usage_provenance,
                      cost_input, cost_output, cost_cache_creation, cost_cache_read,
                      cost_reasoning, cost_total, stop_reason, latency_ms,
-                     credential_id, cache_hit
+                     credential_id, cache_hit, ttft_ms, cache_creation_1h_tokens
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
                  ON CONFLICT(request_id) DO UPDATE SET
                      completed_at = excluded.completed_at,
                      provider = excluded.provider,
@@ -349,7 +353,9 @@ fn upsert_response_completed(
                      stop_reason = excluded.stop_reason,
                      latency_ms = excluded.latency_ms,
                      credential_id = excluded.credential_id,
-                     cache_hit = excluded.cache_hit",
+                     cache_hit = excluded.cache_hit,
+                     ttft_ms = excluded.ttft_ms,
+                     cache_creation_1h_tokens = excluded.cache_creation_1h_tokens",
         rusqlite::params![
             e.request_id,
             unix_millis(e.timestamp),
@@ -372,6 +378,8 @@ fn upsert_response_completed(
             i64::try_from(e.latency_ms).unwrap_or(i64::MAX),
             e.credential_id,
             i64::from(e.cache_hit),
+            e.ttft_ms.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+            e.usage.cache_creation_1h_input_tokens.map(i64::from),
         ],
     )?;
     Ok(())
@@ -787,6 +795,7 @@ mod tests {
                 output_tokens: 50,
                 reasoning_tokens: Some(7),
                 cache_creation_input_tokens: Some(30),
+                cache_creation_1h_input_tokens: Some(12),
                 cache_read_input_tokens: Some(200),
                 provenance: UsageProvenance::ProviderReported,
             },
@@ -802,6 +811,7 @@ mod tests {
             }),
             stop_reason: StopReason::Unknown("weird-finish".to_owned()),
             latency_ms: 4321,
+            ttft_ms: Some(240),
             credential_id: None,
             cache_hit: false,
         })
@@ -1064,6 +1074,217 @@ CREATE INDEX IF NOT EXISTS idx_requests_caller_timestamp
         );
     }
 
+    /// The `requests` table as the build before `ttft_ms` and the 1-hour
+    /// cache share created it. That build's indexes and `attempts` table are
+    /// today's, and `SCHEMA_SQL` creates them on open.
+    const PRE_L4_SCHEMA_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS requests (
+    request_id            TEXT PRIMARY KEY,
+    received_at           INTEGER,
+    completed_at          INTEGER,
+    caller                TEXT,
+    provider              TEXT,
+    route_kind            TEXT,
+    client_protocol       TEXT,
+    streaming             INTEGER,
+    model_requested       TEXT,
+    model_upstream        TEXT,
+    input_tokens          INTEGER,
+    output_tokens         INTEGER,
+    reasoning_tokens      INTEGER,
+    cache_read_tokens     INTEGER,
+    cache_creation_tokens INTEGER,
+    usage_provenance      TEXT,
+    cost_input            TEXT,
+    cost_output           TEXT,
+    cost_cache_creation   TEXT,
+    cost_cache_read       TEXT,
+    cost_reasoning        TEXT,
+    cost_total            TEXT,
+    stop_reason           TEXT,
+    error_kind            TEXT,
+    http_status           INTEGER,
+    latency_ms            INTEGER,
+    body_hash             TEXT,
+    session_id            TEXT,
+    credential_id         TEXT,
+    cache_hit             INTEGER
+);
+";
+
+    fn readdress(event: ProxyEvent, provider: &str) -> ProxyEvent {
+        match event {
+            ProxyEvent::RequestReceived(mut received) => {
+                received.provider = provider.to_owned();
+                ProxyEvent::RequestReceived(received)
+            }
+            ProxyEvent::ResponseCompleted(mut done) => {
+                done.provider = provider.to_owned();
+                ProxyEvent::ResponseCompleted(done)
+            }
+            other => other,
+        }
+    }
+
+    /// `completed_event` with no 1-hour share in its usage.
+    fn completed_without_a_share(id: &str) -> ProxyEvent {
+        let ProxyEvent::ResponseCompleted(mut done) = completed_event(id) else {
+            panic!("completed_event builds a ResponseCompleted");
+        };
+        done.usage.cache_creation_1h_input_tokens = None;
+        ProxyEvent::ResponseCompleted(done)
+    }
+
+    /// A served copy whose stored usage claims a 1-hour share.
+    fn served_copy_claiming_a_share(id: &str) -> ProxyEvent {
+        let ProxyEvent::ResponseCompleted(mut done) = completed_event(id) else {
+            panic!("completed_event builds a ResponseCompleted");
+        };
+        done.cache_hit = true;
+        done.usage.cache_creation_1h_input_tokens = Some(99);
+        ProxyEvent::ResponseCompleted(done)
+    }
+
+    /// Three rows through a writer on `db`: for `prov-a`, one that reports a
+    /// ttft and a 1-hour share and one that reports no share; for `prov-b`, a
+    /// served copy that claims a share. Closes the writer and returns it, for
+    /// its drop count.
+    async fn record_rows_around_the_split(db: &Path) -> Arc<SqliteEventBus> {
+        let bus = Arc::new(SqliteEventBus::open(db, unbounded()).expect("open ledger"));
+        bus.emit(&received_event("req-new", "laptop"));
+        bus.emit(&completed_event("req-new"));
+        bus.emit(&received_event("req-plain", "laptop"));
+        bus.emit(&completed_without_a_share("req-plain"));
+        bus.emit(&readdress(received_event("req-copy", "laptop"), "prov-b"));
+        bus.emit(&readdress(
+            served_copy_claiming_a_share("req-copy"),
+            "prov-b",
+        ));
+        let closer = Arc::clone(&bus);
+        tokio::task::spawn_blocking(move || closer.close())
+            .await
+            .expect("close");
+        bus
+    }
+
+    /// One row's ttft and its cache writes (total, 1-hour share).
+    fn ttft_and_cache_writes(
+        rows: &[crate::RequestRow],
+        id: &str,
+    ) -> (Option<i64>, Option<(i64, Option<i64>)>) {
+        rows.iter()
+            .find(|row| row.request_id == id)
+            .map(|row| {
+                (
+                    row.ttft_ms,
+                    row.tokens
+                        .as_ref()
+                        .map(|tokens| (tokens.cache_creation, tokens.cache_creation_1h)),
+                )
+            })
+            .unwrap_or_else(|| panic!("{id} missing: {rows:?}"))
+    }
+
+    #[tokio::test]
+    async fn opening_a_ledger_from_before_ttft_and_the_cache_split_keeps_its_rows_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        {
+            let legacy = Connection::open(&db).expect("create legacy ledger");
+            legacy
+                .execute_batch(PRE_L4_SCHEMA_SQL)
+                .expect("legacy schema");
+            legacy
+                .execute(
+                    "INSERT INTO requests (request_id, received_at, completed_at, provider,
+                                            input_tokens, cache_creation_tokens)
+                     VALUES ('req-legacy', ?1, ?2, 'prov-a', 100, 30)",
+                    rusqlite::params![RECEIVED_MS, COMPLETED_MS],
+                )
+                .expect("legacy completed row");
+        }
+
+        let bus = record_rows_around_the_split(&db).await;
+        assert_eq!(
+            bus.dropped_events(),
+            0,
+            "no batch may be lost to the legacy schema"
+        );
+        assert_eq!(
+            scalar(
+                &reader(&db),
+                "SELECT COUNT(*) FROM requests WHERE request_id = 'req-legacy'
+                  AND ttft_ms IS NULL AND cache_creation_1h_tokens IS NULL"
+            ),
+            1,
+            "the old row is kept as it was, with nothing backfilled"
+        );
+
+        let rows = crate::UsageReader::new(&db)
+            .requests(crate::RequestFilter {
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("rows read")
+            .rows;
+        assert_eq!(rows.len(), 4, "one row per request: {rows:?}");
+        assert_eq!(
+            ttft_and_cache_writes(&rows, "req-legacy"),
+            (None, Some((30, None))),
+            "a row written before either existed reads with neither"
+        );
+        assert_eq!(
+            ttft_and_cache_writes(&rows, "req-new"),
+            (Some(240), Some((30, Some(12)))),
+            "the total keeps the whole split, and the share sits beside it"
+        );
+        assert_eq!(
+            ttft_and_cache_writes(&rows, "req-plain"),
+            (Some(240), Some((30, None)))
+        );
+        assert_eq!(
+            ttft_and_cache_writes(&rows, "req-copy"),
+            (Some(240), Some((30, Some(99)))),
+            "a row shows what it carries; the summary is what leaves a copy out"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_summary_sums_the_1h_share_over_the_rows_that_reported_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        record_rows_around_the_split(&db).await;
+
+        let groups = crate::UsageReader::new(&db)
+            .summary(0, crate::GroupBy::Provider)
+            .await
+            .expect("summary read");
+        let totals = |key: &str| {
+            groups
+                .iter()
+                .find(|group| group.key.as_deref() == Some(key))
+                .map(|group| {
+                    (
+                        group.requests,
+                        group.tokens.cache_creation,
+                        group.tokens.cache_creation_1h,
+                    )
+                })
+                .unwrap_or_else(|| panic!("group {key} missing: {groups:?}"))
+        };
+        assert_eq!(
+            totals("prov-a"),
+            (2, 60, Some(12)),
+            "both totals count, and only the row that reported a share adds to it"
+        );
+        assert_eq!(
+            totals("prov-b"),
+            (1, 0, None),
+            "a served copy's tokens are not its own, so its share counts for nothing"
+        );
+    }
+
     #[tokio::test]
     async fn reopening_a_current_ledger_leaves_its_schema_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1080,9 +1301,10 @@ CREATE INDEX IF NOT EXISTS idx_requests_caller_timestamp
             scalar(
                 &conn,
                 "SELECT COUNT(*) FROM pragma_table_info('requests')
-                 WHERE name IN ('session_id', 'credential_id')"
+                 WHERE name IN ('session_id', 'credential_id', 'ttft_ms',
+                                'cache_creation_1h_tokens')"
             ),
-            2,
+            4,
             "each added column exists exactly once after a second open"
         );
     }
@@ -1292,6 +1514,24 @@ CREATE INDEX IF NOT EXISTS idx_requests_caller_timestamp
                 "SELECT cache_creation_tokens FROM requests WHERE request_id = 'req-2'"
             ),
             30
+        );
+        let (ttft_ms, one_hour): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT ttft_ms, cache_creation_1h_tokens FROM requests
+                 WHERE request_id = 'req-2'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("ttft and the 1-hour share");
+        assert_eq!(
+            ttft_ms,
+            Some(240),
+            "the time to first token lands on the row"
+        );
+        assert_eq!(
+            one_hour,
+            Some(12),
+            "the 1-hour share lands beside its total"
         );
         assert_eq!(
             text_column(

@@ -508,6 +508,7 @@ pub(crate) fn build_usage_from_openai(usage: &llm_proxy_protocol::openai::UsageI
         output_tokens: usage.completion_tokens,
         reasoning_tokens,
         cache_creation_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         cache_read_input_tokens: cache_read,
         provenance: llm_proxy_protocol::core::UsageProvenance::ProviderReported,
     }

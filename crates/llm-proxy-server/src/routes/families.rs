@@ -501,6 +501,7 @@ async fn account(
                     cost,
                     stop_reason: llm_proxy_protocol::core::StopReason::EndTurn,
                     latency_ms: elapsed_ms(ctx.start),
+                    ttft_ms: None,
                     credential_id: None,
                     cache_hit: false,
                 }));

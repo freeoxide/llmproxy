@@ -1908,6 +1908,200 @@ mod tests {
         assert_eq!(cost.total.normalize().to_string(), "0.000105");
     }
 
+    /// An Anthropic answer with 10 input and 5 output tokens and 10 cache
+    /// writes, reported as a plain total or with Anthropic's 5m/1h split.
+    fn anthropic_response_with_cache_writes(split: bool) -> Vec<u8> {
+        let mut usage = json!({
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_creation_input_tokens": 10
+        });
+        if split {
+            usage["cache_creation"] = json!({
+                "ephemeral_5m_input_tokens": 4,
+                "ephemeral_1h_input_tokens": 6
+            });
+        }
+        serde_json::to_vec(&json!({
+            "id": "msg_split",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "Hello from mock!" }],
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": usage
+        }))
+        .unwrap()
+    }
+
+    /// $3 per million 5-minute cache writes, and `one_hour` per million
+    /// 1-hour ones when the model quotes a price for them.
+    fn cache_write_pricing(
+        one_hour: Option<&str>,
+    ) -> HashMap<llm_proxy_core::ModelId, llm_proxy_core::ModelPricing> {
+        HashMap::from([(
+            llm_proxy_core::ModelId::new("claude-sonnet-4-6"),
+            llm_proxy_core::ModelPricing {
+                cache_creation: "0.000003".parse().unwrap(),
+                cache_creation_1h: one_hour.map(|price| price.parse().unwrap()),
+                ..Default::default()
+            },
+        )])
+    }
+
+    #[tokio::test]
+    async fn cache_writes_cost_the_1h_price_only_where_it_is_quoted_and_reported() {
+        use std::sync::Arc;
+
+        use llm_proxy_storage::{ProxyEvent, RecordingBus};
+
+        // 4 x $3/M + 6 x $5/M, and 10 x $3/M.
+        for (split, one_hour, expected) in [
+            (true, Some("0.000005"), "0.000042"),
+            (true, None, "0.00003"),
+            (false, Some("0.000005"), "0.00003"),
+        ] {
+            let mock_url = spawn_mock_server(
+                anthropic_response_with_cache_writes(split),
+                "application/json",
+            )
+            .await;
+            let bus = Arc::new(RecordingBus::new());
+            let state =
+                state_with_anthropic_provider_priced(&mock_url, cache_write_pricing(one_hour))
+                    .with_event_bus(Arc::<RecordingBus>::clone(&bus));
+            let app = build_router(state);
+
+            let body = make_messages_body("claude-sonnet-4-6", false);
+            let resp = app.oneshot(messages_request(&body)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+
+            let rc = bus
+                .snapshot()
+                .into_iter()
+                .find_map(|e| match e {
+                    ProxyEvent::ResponseCompleted(rc) => Some(rc),
+                    _ => None,
+                })
+                .expect("ResponseCompleted emitted");
+            let case = format!("split reported: {split}, 1-hour price: {one_hour:?}");
+            assert_eq!(rc.usage.cache_creation_input_tokens, Some(10), "{case}");
+            assert_eq!(
+                rc.usage.cache_creation_1h_input_tokens,
+                split.then_some(6),
+                "{case}"
+            );
+            let cost = rc.cost.expect("priced");
+            assert_eq!(
+                cost.cache_creation.normalize().to_string(),
+                expected,
+                "the cache writes are priced by their reported split: {case}"
+            );
+            assert_eq!(
+                cost.total.normalize().to_string(),
+                expected,
+                "the cache writes are the whole bill: {case}"
+            );
+            assert_eq!(rc.ttft_ms, Some(rc.latency_ms), "{case}");
+        }
+    }
+
+    /// The documented stream with the cache split on `message_start`'s usage.
+    async fn spawn_mock_anthropic_stream_with_a_cache_split() -> String {
+        let app = Router::new().route(
+            "/{*path}",
+            post(|| async move {
+                let events = vec![
+                    Event::default()
+                        .event("message_start")
+                        .data(r#"{"type":"message_start","message":{"id":"msg_split","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}}}}"#),
+                    Event::default()
+                        .event("content_block_delta")
+                        .data(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#),
+                    Event::default()
+                        .event("message_delta")
+                        .data(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}"#),
+                    Event::default()
+                        .event("message_stop")
+                        .data(r#"{"type":"message_stop"}"#),
+                ];
+                let stream = futures::stream::iter(events.into_iter().map(Ok::<_, std::convert::Infallible>));
+                let sse = Sse::new(stream).keep_alive(KeepAlive::default());
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    sse.into_response(),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        spawn_mock_serve(listener, app);
+        wait_for_ready(addr).await;
+        format!("http://{}/providers/mock-provider/v1/messages", addr)
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_client_sees_the_cache_split_a_stream_reported() {
+        use std::sync::Arc;
+
+        use llm_proxy_storage::{ProxyEvent, RecordingBus};
+
+        let mock_url = spawn_mock_anthropic_stream_with_a_cache_split().await;
+        let bus = Arc::new(RecordingBus::new());
+        let state = state_with_anthropic_provider(&mock_url)
+            .with_event_bus(Arc::<RecordingBus>::clone(&bus));
+        let app = build_router(state);
+
+        let body = make_messages_body("claude-sonnet-4-6", true);
+        let resp = app.oneshot(messages_request(&body)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+
+        let delta = text
+            .lines()
+            .filter(|line| line.starts_with("data:"))
+            .map(|line| line.trim_start_matches("data:").trim())
+            .map(|data| serde_json::from_str::<Value>(data).expect("a JSON event"))
+            .find(|event| event["type"] == "message_delta")
+            .expect("a terminal message_delta");
+        assert_eq!(
+            delta["usage"]["cache_creation_input_tokens"], 10,
+            "the client keeps the total: {delta}"
+        );
+        assert_eq!(
+            delta["usage"]["cache_creation"]["ephemeral_5m_input_tokens"],
+            4
+        );
+        assert_eq!(
+            delta["usage"]["cache_creation"]["ephemeral_1h_input_tokens"],
+            6
+        );
+
+        let completed = bus
+            .snapshot()
+            .into_iter()
+            .find_map(|e| match e {
+                ProxyEvent::ResponseCompleted(c) => Some(c),
+                _ => None,
+            })
+            .expect("the stream completes with its usage");
+        assert_eq!(completed.usage.cache_creation_input_tokens, Some(10));
+        assert_eq!(completed.usage.cache_creation_1h_input_tokens, Some(6));
+        let ttft_ms = completed
+            .ttft_ms
+            .expect("a stream records when its first event came");
+        assert!(
+            ttft_ms <= completed.latency_ms,
+            "the first event cannot follow the last: ttft {ttft_ms} ms, latency {} ms",
+            completed.latency_ms
+        );
+    }
+
     #[tokio::test]
     async fn stream_multi_event_first_frame_emits_all_without_loss_or_duplication() {
         let body = anthropic_sse_body("msg_multi", "");

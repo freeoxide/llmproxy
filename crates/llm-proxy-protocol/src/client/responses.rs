@@ -1382,6 +1382,7 @@ mod tests {
             output_tokens: 6,
             reasoning_tokens: None,
             cache_creation_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: Some(8),
             provenance: UsageProvenance::ProviderReported,
         };
@@ -1398,6 +1399,7 @@ mod tests {
             output_tokens: 5,
             reasoning_tokens: None,
             cache_creation_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
             provenance: UsageProvenance::ProviderReported,
         };

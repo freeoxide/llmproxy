@@ -1622,7 +1622,8 @@ impl ModelId {
 ///
 /// All fields are USD per token as [`Decimal`] to avoid floating-point money. A
 /// price of `0` means "unmetered". `cache_creation`, `cache_read`, and
-/// `reasoning` default to `0` and may be omitted.
+/// `reasoning` default to `0` and may be omitted. `cache_creation_1h` is
+/// optional too: unset, 1-hour cache writes are priced at `cache_creation`.
 ///
 /// **Operators must always quote decimal values in TOML** (e.g.
 /// `input = "0.0000014"`). An unquoted `0.0000014` is parsed by TOML as an
@@ -1638,6 +1639,11 @@ pub struct ModelPricing {
     /// USD per cache-creation input token.
     #[serde(default)]
     pub cache_creation: Decimal,
+    /// USD per cache-creation input token written to a 1-hour cache entry,
+    /// for the providers that report that split. `None` prices every cache
+    /// write at `cache_creation`.
+    #[serde(default)]
+    pub cache_creation_1h: Option<Decimal>,
     /// USD per cache-read input token.
     #[serde(default)]
     pub cache_read: Decimal,
@@ -2651,7 +2657,13 @@ fn validate_pricing(provider: &ProviderConfig, name: &str) -> Result<(), ConfigV
             ("cache_creation", pricing.cache_creation),
             ("cache_read", pricing.cache_read),
             ("reasoning", pricing.reasoning),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            pricing
+                .cache_creation_1h
+                .map(|value| ("cache_creation_1h", value)),
+        ) {
             if value < Decimal::ZERO {
                 return Err(ConfigValidationError::InvalidPricing {
                     provider: name.to_owned(),
@@ -6106,6 +6118,7 @@ auth_style = "bearer"
 input = "0.0000025"
 output = "0.000010"
 cache_creation = "0.000003"
+cache_creation_1h = "0.00000625"
 cache_read = "0.00000125"
 reasoning = "0.000010"
 "#;
@@ -6118,8 +6131,64 @@ reasoning = "0.000010"
         assert_eq!(pricing.input.to_string(), "0.0000025");
         assert_eq!(pricing.output.to_string(), "0.000010");
         assert_eq!(pricing.cache_creation.to_string(), "0.000003");
+        assert_eq!(
+            pricing
+                .cache_creation_1h
+                .map(|price| price.to_string())
+                .as_deref(),
+            Some("0.00000625")
+        );
         assert_eq!(pricing.cache_read.to_string(), "0.00000125");
         assert_eq!(pricing.reasoning.to_string(), "0.000010");
+    }
+
+    #[test]
+    fn the_1h_cache_price_stays_unset_until_configured_and_is_checked_when_it_is() {
+        let provider_with_1h_price = |cache_creation_1h: Option<&str>| {
+            let line = cache_creation_1h
+                .map(|price| format!("cache_creation_1h = \"{price}\"\n"))
+                .unwrap_or_default();
+            let raw = format!(
+                r#"[provider]
+name = "test"
+api_key = "key"
+auth_style = "bearer"
+
+[provider.pricing."gpt-4o"]
+input = "0.0000025"
+output = "0.000010"
+cache_creation = "0.000003"
+{line}"#
+            );
+            toml::from_str::<ProviderFile>(&raw)
+                .expect("parses")
+                .provider
+        };
+        let provider = provider_with_1h_price(None);
+        let pricing = provider
+            .pricing
+            .get(&ModelId::new("gpt-4o"))
+            .expect("pricing for gpt-4o");
+        assert_eq!(
+            pricing.cache_creation_1h, None,
+            "an unset 1-hour price is no price: a zero would make 1-hour writes free"
+        );
+        validate_provider_config(&provider, None).expect("no 1-hour price is a valid table");
+
+        validate_provider_config(&provider_with_1h_price(Some("0.00000625")), None)
+            .expect("a realistic 1-hour price is valid");
+        for (price, complaint) in [
+            ("-0.000001", "negative cache_creation_1h price"),
+            ("1000000", "upper bound"),
+        ] {
+            match validate_provider_config(&provider_with_1h_price(Some(price)), None) {
+                Err(ConfigValidationError::InvalidPricing { message, .. }) => assert!(
+                    message.contains(complaint),
+                    "expected {complaint:?} for {price}, got: {message}"
+                ),
+                other => panic!("expected InvalidPricing for {price}, got: {other:?}"),
+            }
+        }
     }
 
     #[test]

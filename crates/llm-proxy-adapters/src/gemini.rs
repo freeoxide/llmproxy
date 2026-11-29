@@ -718,6 +718,7 @@ fn build_gemini_usage(usage: &GeminiUsage) -> Usage {
         output_tokens: usage.candidates_token_count,
         reasoning_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         cache_read_input_tokens: None,
         provenance: UsageProvenance::ProviderReported,
     }
