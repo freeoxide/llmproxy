@@ -753,6 +753,12 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
     );
 }
 
+/// The instant as Postgres hands it back: a `TIMESTAMPTZ` keeps the whole
+/// microseconds of what was written.
+fn at_micros(at: OffsetDateTime) -> i128 {
+    at.unix_timestamp_nanos().div_euclid(1_000)
+}
+
 /// What one replica rests, the other lists with the reason, earliest
 /// recovery first. An earlier reset leaves the later one and its reason
 /// standing; a reset that has passed is not listed.
@@ -765,14 +771,23 @@ async fn resting_cooldowns_cross_replicas_with_their_reason() {
     let now = OffsetDateTime::now_utc();
     let second = Duration::from_secs(1);
     let name = format!("member-{}", now.unix_timestamp_nanos());
-
-    let resting = |resting: Vec<RestingCooldown>| -> Vec<(Option<String>, Option<CooldownReason>)> {
+    // The database is shared with every other test's rows: read this
+    // member's alone.
+    let ours = |resting: Vec<RestingCooldown>| -> Vec<RestingCooldown> {
         resting
             .into_iter()
             .filter(|entry| entry.provider == name)
-            .map(|entry| (entry.credential_id, entry.reason))
             .collect()
     };
+    let pairs = |rows: &[RestingCooldown]| -> Vec<(Option<String>, Option<CooldownReason>)> {
+        rows.iter()
+            .map(|entry| (entry.credential_id.clone(), entry.reason))
+            .collect()
+    };
+    let key_first = [
+        (Some("key-0".to_owned()), Some(CooldownReason::AuthRejected)),
+        (None, Some(CooldownReason::RateLimited)),
+    ];
 
     a.cooldown_provider(&name, now + 30 * second, CooldownReason::RateLimited)
         .await;
@@ -783,33 +798,30 @@ async fn resting_cooldowns_cross_replicas_with_their_reason() {
         CooldownReason::AuthRejected,
     )
     .await;
-    let listed = b.resting(now).await;
+    let listed = ours(b.resting(now).await);
     assert_eq!(
-        resting(listed.clone()),
-        [
-            (Some("key-0".to_owned()), Some(CooldownReason::AuthRejected)),
-            (None, Some(CooldownReason::RateLimited)),
-        ],
+        pairs(&listed),
+        key_first,
         "the key recovers first, each with the reason of its failure"
     );
     assert_eq!(
-        listed.iter().map(|entry| entry.until).collect::<Vec<_>>(),
-        [now + 10 * second, now + 30 * second]
+        listed
+            .iter()
+            .map(|entry| at_micros(entry.until))
+            .collect::<Vec<_>>(),
+        [at_micros(now + 10 * second), at_micros(now + 30 * second)]
     );
 
     a.cooldown_provider(&name, now + 5 * second, CooldownReason::UpstreamError)
         .await;
     assert_eq!(
-        resting(b.resting(now).await),
-        [
-            (Some("key-0".to_owned()), Some(CooldownReason::AuthRejected)),
-            (None, Some(CooldownReason::RateLimited)),
-        ],
+        pairs(&ours(b.resting(now).await)),
+        key_first,
         "an earlier reset replaces neither the later one nor its reason"
     );
 
     assert!(
-        resting(b.resting(now + 31 * second).await).is_empty(),
+        ours(b.resting(now + 31 * second).await).is_empty(),
         "nothing of the member rests once every reset has passed"
     );
 }

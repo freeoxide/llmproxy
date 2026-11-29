@@ -1,6 +1,7 @@
 //! A minimal in-process Redis server for tests: the command subset the
-//! store actually issues (strings, hashes, sets and streams), executed with real Redis command semantics
-//! (single-threaded per command, integer counters, lazy key expiry) over a
+//! store actually issues (strings, hashes, sets, streams and `MULTI`/`EXEC`
+//! transactions), executed with real Redis command semantics (one command
+//! or one transaction at a time, integer counters, lazy key expiry) over a
 //! real TCP socket on loopback, speaking RESP2.
 //!
 //! This exists so the store's client code runs against the real wire
@@ -26,12 +27,15 @@ pub struct TestRedis {
     _threads: Vec<std::thread::JoinHandle<()>>,
 }
 
+#[derive(Default)]
 struct Db {
     strings: Mutex<HashMap<String, (String, Option<u64>)>>,
     hashes: Mutex<HashMap<String, (Vec<(String, String)>, Option<u64>)>>,
     sets: Mutex<HashMap<String, Vec<String>>>,
     streams: Mutex<HashMap<String, Vec<String>>>,
     stream_seq: Mutex<u64>,
+    /// Held while one command, or one transaction's queued commands, run.
+    gate: Mutex<()>,
     /// The faults a test armed, in the order they fire.
     drops: Mutex<Vec<Dropped>>,
 }
@@ -68,14 +72,7 @@ impl TestRedis {
     pub fn start() -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        let db = Arc::new(Db {
-            strings: Mutex::new(HashMap::new()),
-            hashes: Mutex::new(HashMap::new()),
-            sets: Mutex::new(HashMap::new()),
-            streams: Mutex::new(HashMap::new()),
-            stream_seq: Mutex::new(0),
-            drops: Mutex::new(Vec::new()),
-        });
+        let db = Arc::new(Db::default());
         let mut threads = Vec::new();
         // A bounded pool of connection threads is plenty for tests.
         for _ in 0..4 {
@@ -108,8 +105,9 @@ impl TestRedis {
 
     /// Close the connection instead of answering the next `command` whose
     /// key ends with `key_suffix`: what a dropped connection looks like to
-    /// the client, with every command before it already applied. Armed
-    /// faults fire one at a time, each on the next command that matches.
+    /// the client, with every command before it already applied, unless it
+    /// sat in a transaction that never reached `EXEC`. Armed faults fire
+    /// one at a time, each on the next command that matches.
     pub fn drop_next(&self, command: &str, key_suffix: &str) {
         self.db
             .drops
@@ -165,6 +163,8 @@ fn serve_connection(stream: TcpStream, db: &Arc<Db>) {
         Err(_) => return,
     });
     let mut writer = stream;
+    // What a `MULTI` on this connection queued, run at its `EXEC`.
+    let mut queued: Option<Vec<Vec<String>>> = None;
     loop {
         let args = match read_command(&mut reader) {
             Some(args) => args,
@@ -173,10 +173,44 @@ fn serve_connection(stream: TcpStream, db: &Arc<Db>) {
         if drops(db, &args) {
             return;
         }
-        let reply = handle(&args, db);
+        let reply = {
+            let _one_at_a_time = db
+                .gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            step(&mut queued, &args, db)
+        };
         if writer.write_all(reply.as_bytes()).is_err() {
             return;
         }
+    }
+}
+
+/// One command's reply for a connection whose open transaction, if any,
+/// holds `queued`: a command inside one waits there, and `EXEC` runs the
+/// queue one command after another and answers with their replies.
+fn step(queued: &mut Option<Vec<Vec<String>>>, args: &[String], db: &Arc<Db>) -> String {
+    let name = args.first().map(String::as_str).unwrap_or_default();
+    if name.eq_ignore_ascii_case("MULTI") {
+        if queued.is_some() {
+            return error("MULTI calls can not be nested");
+        }
+        *queued = Some(Vec::new());
+        return simple("OK");
+    }
+    if name.eq_ignore_ascii_case("EXEC") {
+        let Some(batch) = queued.take() else {
+            return error("EXEC without MULTI");
+        };
+        let replies: Vec<String> = batch.iter().map(|args| handle(args, db)).collect();
+        return format!("*{}\r\n{}", replies.len(), replies.concat());
+    }
+    match queued {
+        Some(batch) => {
+            batch.push(args.to_vec());
+            simple("QUEUED")
+        }
+        None => handle(args, db),
     }
 }
 
@@ -575,5 +609,56 @@ fn handle(args: &[String], db: &Arc<Db>) -> String {
             simple(&format!("0-{seq}"))
         }
         other => error(&format!("unknown command '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    /// A transaction answers its commands at `EXEC`, every one of them, and
+    /// they are in place for the next command.
+    #[test]
+    fn a_multi_exec_transaction_runs_its_queue_whole() {
+        let db = Arc::new(Db::default());
+        let mut queued = None;
+        assert_eq!(
+            step(&mut queued, &command(&["EXEC"]), &db),
+            "-ERR EXEC without MULTI\r\n"
+        );
+        assert_eq!(step(&mut queued, &command(&["MULTI"]), &db), "+OK\r\n");
+        assert_eq!(
+            step(&mut queued, &command(&["MULTI"]), &db),
+            "-ERR MULTI calls can not be nested\r\n"
+        );
+        assert_eq!(
+            step(&mut queued, &command(&["SETEX", "reset", "9", "42"]), &db),
+            "+QUEUED\r\n"
+        );
+        assert_eq!(
+            step(
+                &mut queued,
+                &command(&["SETEX", "why", "9", "rate_limited"]),
+                &db
+            ),
+            "+QUEUED\r\n"
+        );
+        assert_eq!(
+            step(&mut queued, &command(&["EXEC"]), &db),
+            "*2\r\n+OK\r\n+OK\r\n"
+        );
+        assert!(queued.is_none(), "EXEC closes the transaction");
+        assert_eq!(
+            step(&mut queued, &command(&["GET", "reset"]), &db),
+            "$2\r\n42\r\n"
+        );
+        assert_eq!(
+            step(&mut queued, &command(&["GET", "why"]), &db),
+            "$12\r\nrate_limited\r\n"
+        );
     }
 }

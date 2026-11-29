@@ -74,10 +74,10 @@ pub struct AppState {
     pub(crate) runtime_issued_keys: Arc<[String]>,
     /// Shared by every clone of this state: axum hands each request its own
     /// `AppState` clone, and the engine carries process-wide state (response
-    /// cache, single-flight, idempotency, cooldowns), so a per-clone cell
-    /// would give every request a fresh, empty engine. The slot itself can be
-    /// swapped by a hot reload (plan 07 step 11); requests already holding an
-    /// engine clone finish on it.
+    /// cache, single-flight, idempotency), so a per-clone cell would give
+    /// every request a fresh, empty engine. The slot itself can be swapped
+    /// by a hot reload (plan 07 step 11); requests already holding an engine
+    /// clone finish on it.
     engine: Arc<EngineSlot>,
 }
 

@@ -572,6 +572,40 @@ async fn a_cooldown_without_a_usable_reason_is_listed_without_one() {
     );
 }
 
+/// A cooldown's reset and its reason are written together or not at all: a
+/// connection dropped inside the write leaves neither key behind.
+#[tokio::test]
+async fn a_cooldown_write_is_whole_or_nothing() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let cooldowns = RedisCooldowns::new(
+        RedisStore::connect(&server.url(), "test")
+            .await
+            .expect("connect"),
+    );
+    let now = OffsetDateTime::now_utc();
+    // The reason's write is where the connection goes.
+    server.drop_next("SETEX", ":cd:why:p:member");
+
+    cooldowns
+        .cooldown_provider(
+            "member",
+            now + Duration::from_secs(30),
+            CooldownReason::RateLimited,
+        )
+        .await;
+
+    assert_eq!(
+        server.get("test:cd:p:member"),
+        None,
+        "a reset never stands without the reason it was written with"
+    );
+    assert_eq!(server.get("test:cd:why:p:member"), None);
+    assert!(
+        cooldowns.resting(now).await.is_empty(),
+        "nothing rests after a write that did not land"
+    );
+}
+
 #[tokio::test]
 async fn a_pin_recorded_by_one_replica_holds_on_another_and_is_kept_for_a_day() {
     let server = TestRedis::start().expect("bind the in-process test Redis");

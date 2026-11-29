@@ -108,9 +108,10 @@ credential the cooldown store is resting, why, and when it recovers.
   builds. A single node's cooldowns now survive a hot reload; before this
   section the rebuilt engine started with an empty store.
 - The replica stores keep the reason: Redis in a sibling key with the same
-  TTL as the reset, the reset key keeping its bare unix-ms value; Postgres
-  in a `reason` column the connect-time schema batch adds. A later reset
-  replaces both, an equal or earlier one leaves the record as it is.
+  TTL as the reset, the two written in one transaction and the reset key
+  keeping its bare unix-ms value; Postgres in a `reason` column the
+  connect-time schema batch adds. A later reset replaces both, an equal or
+  earlier one leaves the record as it is.
 
 ### Done when
 
@@ -146,8 +147,10 @@ credential the cooldown store is resting, why, and when it recovers.
   reset is not listed (`resting_cooldowns_cross_replicas_with_their_reason`).
   A record that kept no reason, or keeps one this build does not know, is
   listed without one, and clearing a member drops its reason with its reset
-  (`a_cooldown_without_a_usable_reason_is_listed_without_one`). Both run
-  against the in-repo Redis server.
+  (`a_cooldown_without_a_usable_reason_is_listed_without_one`). A connection
+  dropped inside a write leaves neither the reset nor its reason behind
+  (`a_cooldown_write_is_whole_or_nothing`). All three run against the
+  in-repo Redis server.
 
 ### Not verified
 
@@ -161,5 +164,8 @@ credential the cooldown store is resting, why, and when it recovers.
 - No test runs a mixed fleet. A replica of the previous build that extends
   a cooldown does not touch the reason key, so the reason listed stays the
   earlier one until that key expires.
+- A store that fails while it is read answers an empty or partial list and
+  logs a warning. `Cooldowns::resting` returns a plain list, so the route
+  cannot tell an outage from a store with nothing resting.
 - The full workspace test suite was not run as part of this section; the
   crates it changed were run on their own.
