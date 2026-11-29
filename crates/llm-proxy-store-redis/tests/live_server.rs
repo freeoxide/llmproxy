@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use llm_proxy_core::{KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy};
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, Cooldowns, EngineError, KeyPolicy,
+    Admission, AdmissionClaim, AdmissionOutcome, CooldownReason, Cooldowns, EngineError, KeyPolicy,
 };
 use llm_proxy_protocol::core::ModelRef;
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived};
@@ -188,14 +188,23 @@ async fn rate_windows_and_cooldowns_are_shared_through_the_real_server() {
     let b = RedisCooldowns::new(store);
     let now = OffsetDateTime::now_utc();
     let member = fresh_caller("member");
-    a.cooldown_provider(&member, now + Duration::from_secs(30))
-        .await;
+    a.cooldown_provider(
+        &member,
+        now + Duration::from_secs(30),
+        CooldownReason::RateLimited,
+    )
+    .await;
     assert!(
         !b.provider_available(&member, now).await,
         "the other replica sees the cooldown"
     );
-    a.cooldown_credential(&member, "key-0", now + Duration::from_secs(10))
-        .await;
+    a.cooldown_credential(
+        &member,
+        "key-0",
+        now + Duration::from_secs(10),
+        CooldownReason::AuthRejected,
+    )
+    .await;
     assert_eq!(
         b.cooling_credentials(&member, now).await,
         vec!["key-0".to_owned()],

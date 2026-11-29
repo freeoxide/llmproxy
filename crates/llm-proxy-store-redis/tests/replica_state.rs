@@ -21,8 +21,8 @@ use llm_proxy_core::{
     WindowMetric,
 };
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, Affinity, Cooldowns, EngineError, KeyPolicy,
-    LeaseId, LimitWindow, Settlement, WindowRule,
+    Admission, AdmissionClaim, AdmissionOutcome, Affinity, CooldownReason, Cooldowns, EngineError,
+    KeyPolicy, LeaseId, LimitWindow, RestingCooldown, Settlement, WindowRule,
 };
 use llm_proxy_storage::{EventBus, ProxyEvent};
 use llm_proxy_store_redis::{
@@ -367,8 +367,12 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
 
     let now = OffsetDateTime::now_utc();
     assert!(a.provider_available("member", now).await);
-    a.cooldown_provider("member", now + Duration::from_secs(30))
-        .await;
+    a.cooldown_provider(
+        "member",
+        now + Duration::from_secs(30),
+        CooldownReason::RateLimited,
+    )
+    .await;
     assert!(
         !b.provider_available("member", now).await,
         "the other replica sees the cooldown"
@@ -378,8 +382,13 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
             .await
     );
 
-    a.cooldown_credential("member", "key-0", now + Duration::from_secs(10))
-        .await;
+    a.cooldown_credential(
+        "member",
+        "key-0",
+        now + Duration::from_secs(10),
+        CooldownReason::AuthRejected,
+    )
+    .await;
     assert_eq!(
         b.cooling_credentials("member", now).await,
         vec!["key-0".to_owned()],
@@ -387,6 +396,180 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
     );
     b.clear_provider("member").await;
     assert!(a.provider_available("member", now).await);
+}
+
+/// The unix-ms a record stores for `at`, and the instant a record holding
+/// `until_ms` hands back.
+fn unix_ms(at: OffsetDateTime) -> i64 {
+    at.unix_timestamp_nanos().div_euclid(1_000_000) as i64
+}
+
+fn at_ms(until_ms: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(until_ms) * 1_000_000)
+        .expect("a stored reset is an instant")
+}
+
+fn listed(resting: &[RestingCooldown]) -> Vec<(String, Option<String>, Option<CooldownReason>)> {
+    resting
+        .iter()
+        .map(|entry| {
+            (
+                entry.provider.clone(),
+                entry.credential_id.clone(),
+                entry.reason,
+            )
+        })
+        .collect()
+}
+
+/// What one replica rests, the other lists with the reason and the instant
+/// it recovers, earliest first. An earlier reset leaves the later one and
+/// its reason standing; a reset that has passed is not listed.
+#[tokio::test]
+async fn resting_cooldowns_cross_replicas_with_their_reason() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let a = RedisCooldowns::new(store.clone());
+    let b = RedisCooldowns::new(store);
+    let now = OffsetDateTime::now_utc();
+    let second = Duration::from_secs(1);
+
+    a.cooldown_provider("late", now + 30 * second, CooldownReason::RateLimited)
+        .await;
+    a.cooldown_credential(
+        "late",
+        "key-0",
+        now + 10 * second,
+        CooldownReason::AuthRejected,
+    )
+    .await;
+    a.cooldown_provider("gone", now - second, CooldownReason::UpstreamError)
+        .await;
+
+    let resting = b.resting(now).await;
+    assert_eq!(
+        listed(&resting),
+        [
+            (
+                "late".to_owned(),
+                Some("key-0".to_owned()),
+                Some(CooldownReason::AuthRejected)
+            ),
+            ("late".to_owned(), None, Some(CooldownReason::RateLimited)),
+        ],
+        "the member's key recovers first; the passed reset is left out"
+    );
+    assert_eq!(
+        resting.iter().map(|entry| entry.until).collect::<Vec<_>>(),
+        [
+            at_ms(unix_ms(now + 10 * second)),
+            at_ms(unix_ms(now + 30 * second))
+        ]
+    );
+    // A replica from before reasons were kept still reads the reset key.
+    assert_eq!(
+        server
+            .get("test:cd:p:late")
+            .and_then(|value| value.parse::<i64>().ok()),
+        Some(unix_ms(now + 30 * second)),
+        "the reset key holds a bare unix-ms integer"
+    );
+
+    a.cooldown_provider("late", now + 5 * second, CooldownReason::UpstreamError)
+        .await;
+    assert_eq!(
+        listed(&b.resting(now).await),
+        [
+            (
+                "late".to_owned(),
+                Some("key-0".to_owned()),
+                Some(CooldownReason::AuthRejected)
+            ),
+            ("late".to_owned(), None, Some(CooldownReason::RateLimited)),
+        ],
+        "an earlier reset replaces neither the later one nor its reason"
+    );
+
+    assert!(
+        b.resting(now + 31 * second).await.is_empty(),
+        "nothing rests once every reset has passed"
+    );
+}
+
+/// A record that kept no reason, or keeps one this build does not know, is
+/// listed without one. Clearing a member's cooldown drops its reason with
+/// its reset and leaves its keys' cooldowns alone.
+#[tokio::test]
+async fn a_cooldown_without_a_usable_reason_is_listed_without_one() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let a = RedisCooldowns::new(store.clone());
+    let b = RedisCooldowns::new(store);
+    let now = OffsetDateTime::now_utc();
+    let second = Duration::from_secs(1);
+
+    // What a write whose reason half failed leaves: a reset with nothing
+    // beside it, and the name the first half did not get to record.
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: () = raw
+        .set("test:cd:p:legacy", unix_ms(now + 20 * second))
+        .await
+        .expect("a reset with no reason beside it");
+    let _: usize = raw.sadd("test:cd:providers", "legacy").await.expect("SADD");
+    // A reason from a build that knows one this build does not.
+    a.cooldown_provider("spent", now + 25 * second, CooldownReason::RateLimited)
+        .await;
+    let _: () = raw
+        .set("test:cd:why:p:spent", "spent_quota")
+        .await
+        .expect("a reason this build does not know");
+    a.cooldown_credential(
+        "late",
+        "key-0",
+        now + 10 * second,
+        CooldownReason::AuthRejected,
+    )
+    .await;
+    assert_eq!(
+        listed(&b.resting(now).await),
+        [
+            (
+                "late".to_owned(),
+                Some("key-0".to_owned()),
+                Some(CooldownReason::AuthRejected)
+            ),
+            ("legacy".to_owned(), None, None),
+            ("spent".to_owned(), None, None),
+        ],
+        "resting is reported whatever the reason says"
+    );
+
+    b.clear_provider("spent").await;
+    assert_eq!(
+        server.get("test:cd:why:p:spent"),
+        None,
+        "the reason goes with the reset it belonged to"
+    );
+    assert_eq!(
+        listed(&b.resting(now).await),
+        [
+            (
+                "late".to_owned(),
+                Some("key-0".to_owned()),
+                Some(CooldownReason::AuthRejected)
+            ),
+            ("legacy".to_owned(), None, None),
+        ],
+        "a cleared member is no longer listed"
+    );
 }
 
 #[tokio::test]

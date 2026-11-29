@@ -1,6 +1,7 @@
 //! The admin REST routes and their JSON handlers (shared verbatim with
 //! the MCP tools): key management, the sanitized config view, and the
-//! read-only usage views over the ledger.
+//! read-only usage views over the ledger. `/usage/cooldowns` reads the
+//! cooldown store.
 
 use std::sync::Arc;
 
@@ -10,7 +11,9 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use llm_proxy_engine::CooldownReason;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
@@ -28,10 +31,11 @@ pub(crate) struct AdminState {
 
 pub(crate) fn router(surface: AdminSurface) -> Router {
     let auth = Arc::clone(&surface.auth);
+    let has_cooldowns = surface.cooldowns_ref().is_some();
     let state = AdminState {
         surface: Arc::new(surface),
     };
-    Router::new()
+    let mut router = Router::new()
         .route("/", get(ui::index))
         .route("/keys", get(list_keys).post(create_key))
         .route("/keys/{key_id}/revoke", post(revoke_key))
@@ -39,7 +43,11 @@ pub(crate) fn router(surface: AdminSurface) -> Router {
         .route("/usage/summary", get(usage_summary))
         .route("/usage/requests", get(usage_requests))
         .route("/usage/keys", get(usage_keys))
-        .route("/mcp", post(mcp::endpoint))
+        .route("/mcp", post(mcp::endpoint));
+    if has_cooldowns {
+        router = router.route("/usage/cooldowns", get(usage_cooldowns));
+    }
+    router
         .layer(from_fn_with_state(auth, crate::auth::require_admin))
         .layer(TraceLayer::new_for_http())
         .layer(SetResponseHeaderLayer::overriding(
@@ -309,6 +317,42 @@ async fn usage_keys(State(state): State<AdminState>) -> Response {
         Ok(callers) => (StatusCode::OK, axum::Json(json!({ "callers": callers }))).into_response(),
         Err(error) => admin_error(format!("the usage ledger query failed: {error}")),
     }
+}
+
+fn unix_millis(at: OffsetDateTime) -> i64 {
+    at.unix_timestamp()
+        .saturating_mul(1000)
+        .saturating_add(i64::from(at.millisecond()))
+}
+
+/// The same JSON as the `/usage` API's `/usage/cooldowns`: what the store
+/// is resting, the reason and the moment it recovers, in unix milliseconds.
+async fn usage_cooldowns(State(state): State<AdminState>) -> Response {
+    let Some(cooldowns) = state.surface.cooldowns_ref() else {
+        return admin_error("no cooldown store was attached to this surface".to_owned());
+    };
+    let now = OffsetDateTime::now_utc();
+    let now_ms = unix_millis(now);
+    let resting = cooldowns
+        .resting(now)
+        .await
+        .into_iter()
+        .map(|entry| {
+            let until_ms = unix_millis(entry.until);
+            json!({
+                "provider": entry.provider,
+                "credential_id": entry.credential_id,
+                "until_ms": until_ms,
+                "remaining_ms": until_ms - now_ms,
+                "reason": entry.reason.map(CooldownReason::as_str),
+            })
+        })
+        .collect::<Vec<Value>>();
+    (
+        StatusCode::OK,
+        axum::Json(json!({ "now_ms": now_ms, "resting": resting })),
+    )
+        .into_response()
 }
 
 fn admin_error(message: impl Into<String>) -> Response {

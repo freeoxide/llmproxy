@@ -73,7 +73,9 @@ pub use error::{
 };
 pub use error_policy::{STATUS_POLICY, StatusCodePolicy, policy_for};
 pub use headers::select_forwarded_headers;
-pub use health::{Affinity, AffinityPin, AffinityTable, CooldownStore, Cooldowns};
+pub use health::{
+    Affinity, AffinityPin, AffinityTable, CooldownReason, CooldownStore, Cooldowns, RestingCooldown,
+};
 pub use traits::{
     Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, AllowAllAdmission, Cache,
     CacheEntry, CacheKey, ConfigCredentialSource, ConfigSource, CredentialFeedback, CredentialPick,

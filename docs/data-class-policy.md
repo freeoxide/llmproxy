@@ -120,7 +120,8 @@ features)
   per-caller request counts, token reservations, micro-USD spend and
   reservations, in-flight slot counts, lease records (caller, member,
   model, reserved amounts, and the budget windows a lease holds),
-  cooldown reset times, session pins (session id, member name, the time
+  cooldown reset times and reasons (rate-limited, upstream error or
+  rejected credential), session pins (session id, member name, the time
   the member last served the session and the cache token count that answer
   reported), and usage events as JSON (the same ledger rows, no prompt or
   response bytes). A budget window adds its own counters,

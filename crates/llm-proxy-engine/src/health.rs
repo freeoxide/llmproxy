@@ -18,6 +18,55 @@ use async_trait::async_trait;
 use llm_proxy_core::AffinityConfig;
 use time::OffsetDateTime;
 
+/// Why a provider or one of its credentials rests, from the failure that
+/// cooled it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CooldownReason {
+    /// The upstream throttled it (a 429).
+    RateLimited,
+    /// Any other upstream fault: a 5xx, a timeout or a connection failure.
+    UpstreamError,
+    /// The upstream rejected its credential (a 401 or a 403).
+    AuthRejected,
+}
+
+impl CooldownReason {
+    /// The spelling the replica stores keep a reason as.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate_limited",
+            Self::UpstreamError => "upstream_error",
+            Self::AuthRejected => "auth_rejected",
+        }
+    }
+
+    /// Reads back a stored spelling; `None` for one this build does not know.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "rate_limited" => Some(Self::RateLimited),
+            "upstream_error" => Some(Self::UpstreamError),
+            "auth_rejected" => Some(Self::AuthRejected),
+            _ => None,
+        }
+    }
+}
+
+/// One provider or one of its credentials resting: skipped for new attempts
+/// until `until`. Ordered by `until`, then provider, then credential, the
+/// order [`Cooldowns::resting`] answers in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RestingCooldown {
+    /// When it takes requests again.
+    pub until: OffsetDateTime,
+    /// The provider. A pool member is a provider to the store.
+    pub provider: String,
+    /// The credential resting, or `None` for the provider itself.
+    pub credential_id: Option<String>,
+    /// Why it rests. `None` for a cooldown recorded before reasons were
+    /// kept, or with one this build does not know.
+    pub reason: Option<CooldownReason>,
+}
+
 /// Cooldown bookkeeping for providers and individual credentials
 /// (backlog 20: passive health tracking from real reset times).
 ///
@@ -25,13 +74,30 @@ use time::OffsetDateTime;
 /// takes `now`, so implementations are not tied to one process's clock.
 #[async_trait]
 pub trait Cooldowns: std::fmt::Debug + Send + Sync {
-    /// Skip `provider` for new attempts until `until`.
-    async fn cooldown_provider(&self, provider: &str, until: OffsetDateTime);
+    /// Skip `provider` for new attempts until `until`, resting for
+    /// `reason`. A later `until` replaces the record; an earlier one leaves
+    /// it standing.
+    async fn cooldown_provider(
+        &self,
+        provider: &str,
+        until: OffsetDateTime,
+        reason: CooldownReason,
+    );
 
     /// Skip credential `credential_id` of `provider` until `until`
     /// (backlog 31: a key that just 429'd or 401'd yields to its
-    /// siblings).
-    async fn cooldown_credential(&self, provider: &str, credential_id: &str, until: OffsetDateTime);
+    /// siblings), resting for `reason`.
+    async fn cooldown_credential(
+        &self,
+        provider: &str,
+        credential_id: &str,
+        until: OffsetDateTime,
+        reason: CooldownReason,
+    );
+
+    /// Every provider and credential resting at `now`, in
+    /// [`RestingCooldown`]'s order.
+    async fn resting(&self, now: OffsetDateTime) -> Vec<RestingCooldown>;
 
     /// Ends `provider`'s cooldown now (a successful health probe):
     /// capacity returns immediately instead of when the advertised reset
@@ -61,8 +127,25 @@ pub trait Cooldowns: std::fmt::Debug + Send + Sync {
 /// [`EngineBuilder::cooldowns`](crate::EngineBuilder::cooldowns).
 #[derive(Debug, Default)]
 pub struct CooldownStore {
-    providers: Mutex<HashMap<String, OffsetDateTime>>,
-    credentials: Mutex<HashMap<(String, String), OffsetDateTime>>,
+    providers: Mutex<HashMap<String, Cooldown>>,
+    credentials: Mutex<HashMap<(String, String), Cooldown>>,
+}
+
+/// One record: when the cooldown lifts, and why it rests.
+#[derive(Debug, Clone, Copy)]
+struct Cooldown {
+    until: OffsetDateTime,
+    reason: CooldownReason,
+}
+
+impl Cooldown {
+    /// Moves the reset later only: an earlier or equal `until` leaves the
+    /// record, and so its reason, standing.
+    fn extend(&mut self, until: OffsetDateTime, reason: CooldownReason) {
+        if until > self.until {
+            *self = Self { until, reason };
+        }
+    }
 }
 
 impl CooldownStore {
@@ -75,12 +158,17 @@ impl CooldownStore {
 
 #[async_trait]
 impl Cooldowns for CooldownStore {
-    async fn cooldown_provider(&self, provider: &str, until: OffsetDateTime) {
+    async fn cooldown_provider(
+        &self,
+        provider: &str,
+        until: OffsetDateTime,
+        reason: CooldownReason,
+    ) {
         let mut guard = self.providers.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(provider.to_owned()).or_insert(until);
-        if until > *entry {
-            *entry = until;
-        }
+        guard
+            .entry(provider.to_owned())
+            .and_modify(|record| record.extend(until, reason))
+            .or_insert(Cooldown { until, reason });
     }
 
     async fn cooldown_credential(
@@ -88,14 +176,44 @@ impl Cooldowns for CooldownStore {
         provider: &str,
         credential_id: &str,
         until: OffsetDateTime,
+        reason: CooldownReason,
     ) {
         let mut guard = self.credentials.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard
+        guard
             .entry((provider.to_owned(), credential_id.to_owned()))
-            .or_insert(until);
-        if until > *entry {
-            *entry = until;
-        }
+            .and_modify(|record| record.extend(until, reason))
+            .or_insert(Cooldown { until, reason });
+    }
+
+    async fn resting(&self, now: OffsetDateTime) -> Vec<RestingCooldown> {
+        let mut resting: Vec<RestingCooldown> = self
+            .providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, record)| now < record.until)
+            .map(|(provider, record)| RestingCooldown {
+                until: record.until,
+                provider: provider.clone(),
+                credential_id: None,
+                reason: Some(record.reason),
+            })
+            .collect();
+        resting.extend(
+            self.credentials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(_, record)| now < record.until)
+                .map(|((provider, id), record)| RestingCooldown {
+                    until: record.until,
+                    provider: provider.clone(),
+                    credential_id: Some(id.clone()),
+                    reason: Some(record.reason),
+                }),
+        );
+        resting.sort();
+        resting
     }
 
     async fn clear_provider(&self, provider: &str) {
@@ -105,14 +223,14 @@ impl Cooldowns for CooldownStore {
 
     async fn provider_available(&self, provider: &str, now: OffsetDateTime) -> bool {
         let guard = self.providers.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(provider).is_none_or(|until| now >= *until)
+        guard.get(provider).is_none_or(|record| now >= record.until)
     }
 
     async fn cooling_credentials(&self, provider: &str, now: OffsetDateTime) -> Vec<String> {
         let guard = self.credentials.lock().unwrap_or_else(|e| e.into_inner());
         let mut cooling: Vec<String> = guard
             .iter()
-            .filter(|((owner, _), until)| owner == provider && now < **until)
+            .filter(|((owner, _), record)| owner == provider && now < record.until)
             .map(|((_, id), _)| id.clone())
             .collect();
         cooling.sort();
@@ -121,16 +239,18 @@ impl Cooldowns for CooldownStore {
 
     async fn provider_remaining(&self, provider: &str, now: OffsetDateTime) -> Option<Duration> {
         let guard = self.providers.lock().unwrap_or_else(|e| e.into_inner());
-        let until = guard.get(provider)?;
-        (*until - now).try_into().ok()
+        let record = guard.get(provider)?;
+        (record.until - now).try_into().ok()
     }
 
     async fn soonest_reset(&self, providers: &[&str], now: OffsetDateTime) -> Option<Duration> {
         let guard = self.providers.lock().unwrap_or_else(|e| e.into_inner());
         providers
             .iter()
-            .filter_map(|name| guard.get(*name).copied())
-            .filter_map(|until| -> Option<std::time::Duration> { (until - now).try_into().ok() })
+            .filter_map(|name| guard.get(*name))
+            .filter_map(|record| -> Option<std::time::Duration> {
+                (record.until - now).try_into().ok()
+            })
             .min()
     }
 }
@@ -297,7 +417,9 @@ mod tests {
     async fn provider_cooldown_blocks_then_expires() {
         let store = CooldownStore::new();
         let now = base();
-        store.cooldown_provider("p1", at(now, 10)).await;
+        store
+            .cooldown_provider("p1", at(now, 10), CooldownReason::RateLimited)
+            .await;
         assert!(!store.provider_available("p1", now).await);
         assert!(store.provider_available("p1", at(now, 11)).await);
         assert!(store.provider_available("never-cooled", now).await);
@@ -312,11 +434,162 @@ mod tests {
     async fn cooldown_extends_never_shortens() {
         let store = CooldownStore::new();
         let now = base();
-        store.cooldown_provider("p", at(now, 60)).await;
-        store.cooldown_provider("p", at(now, 5)).await;
+        store
+            .cooldown_provider("p", at(now, 60), CooldownReason::RateLimited)
+            .await;
+        store
+            .cooldown_provider("p", at(now, 5), CooldownReason::UpstreamError)
+            .await;
         assert!(
             !store.provider_available("p", at(now, 30)).await,
             "a shorter later cooldown must not shorten an active one"
+        );
+    }
+
+    /// What the store holds for `p` and for its key `key-0` at `now`: each
+    /// one's reset and reason, or nothing once it is no longer resting.
+    async fn recorded(store: &CooldownStore, now: OffsetDateTime) -> Vec<RestingCooldown> {
+        store
+            .resting(now)
+            .await
+            .into_iter()
+            .filter(|entry| entry.provider == "p")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_later_reset_takes_its_reason_along_and_an_earlier_or_equal_one_leaves_the_record() {
+        let store = CooldownStore::new();
+        let now = base();
+        // Each write, then what the provider's record and the key's must
+        // hold afterwards.
+        let ladder = [
+            (
+                (60, CooldownReason::RateLimited),
+                60,
+                CooldownReason::RateLimited,
+            ),
+            (
+                (5, CooldownReason::AuthRejected),
+                60,
+                CooldownReason::RateLimited,
+            ),
+            (
+                (60, CooldownReason::UpstreamError),
+                60,
+                CooldownReason::RateLimited,
+            ),
+            (
+                (120, CooldownReason::UpstreamError),
+                120,
+                CooldownReason::UpstreamError,
+            ),
+            (
+                (90, CooldownReason::AuthRejected),
+                120,
+                CooldownReason::UpstreamError,
+            ),
+        ];
+        for ((written, reason), held_secs, held) in ladder {
+            store.cooldown_provider("p", at(now, written), reason).await;
+            store
+                .cooldown_credential("p", "key-0", at(now, written), reason)
+                .await;
+            assert_eq!(
+                recorded(&store, now).await,
+                vec![
+                    RestingCooldown {
+                        until: at(now, held_secs),
+                        provider: "p".to_owned(),
+                        credential_id: None,
+                        reason: Some(held),
+                    },
+                    RestingCooldown {
+                        until: at(now, held_secs),
+                        provider: "p".to_owned(),
+                        credential_id: Some("key-0".to_owned()),
+                        reason: Some(held),
+                    },
+                ],
+                "after a cooldown until +{written}s written as {reason:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resting_lists_what_is_cooling_and_leaves_out_what_never_cooled_or_has_passed() {
+        let store = CooldownStore::new();
+        let now = base();
+        let entry =
+            |provider: &str, credential_id: Option<&str>, secs: i64, reason| RestingCooldown {
+                until: at(now, secs),
+                provider: provider.to_owned(),
+                credential_id: credential_id.map(str::to_owned),
+                reason: Some(reason),
+            };
+        store
+            .cooldown_provider("late", at(now, 30), CooldownReason::RateLimited)
+            .await;
+        store
+            .cooldown_credential("early", "key-0", at(now, 10), CooldownReason::AuthRejected)
+            .await;
+        store
+            .cooldown_provider("brief", at(now, 1), CooldownReason::UpstreamError)
+            .await;
+
+        // Earliest recovery first; `never-cooled` and `early` itself are
+        // not resting.
+        assert_eq!(
+            store.resting(now).await,
+            vec![
+                entry("brief", None, 1, CooldownReason::UpstreamError),
+                entry("early", Some("key-0"), 10, CooldownReason::AuthRejected),
+                entry("late", None, 30, CooldownReason::RateLimited),
+            ]
+        );
+        assert_eq!(
+            store.resting(at(now, 2)).await,
+            vec![
+                entry("early", Some("key-0"), 10, CooldownReason::AuthRejected),
+                entry("late", None, 30, CooldownReason::RateLimited),
+            ],
+            "a reset that has passed is no longer resting"
+        );
+        assert_eq!(
+            store.resting(at(now, 31)).await,
+            Vec::new(),
+            "nothing rests once every reset has passed"
+        );
+    }
+
+    #[tokio::test]
+    async fn resting_breaks_a_tie_by_provider_then_credential() {
+        let store = CooldownStore::new();
+        let now = base();
+        let reason = CooldownReason::AuthRejected;
+        store.cooldown_provider("zeta", at(now, 10), reason).await;
+        store.cooldown_provider("alpha", at(now, 10), reason).await;
+        store
+            .cooldown_credential("alpha", "key-1", at(now, 10), reason)
+            .await;
+        store
+            .cooldown_credential("alpha", "key-0", at(now, 10), reason)
+            .await;
+        let listed: Vec<(String, Option<String>)> = store
+            .resting(now)
+            .await
+            .into_iter()
+            .map(|entry| (entry.provider, entry.credential_id))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("alpha".to_owned(), None),
+                ("alpha".to_owned(), Some("key-0".to_owned())),
+                ("alpha".to_owned(), Some("key-1".to_owned())),
+                ("zeta".to_owned(), None),
+            ],
+            "one reset for all four: the provider comes before its credentials"
         );
     }
 
@@ -324,7 +597,9 @@ mod tests {
     async fn credential_cooldowns_are_per_key() {
         let store = CooldownStore::new();
         let now = base();
-        store.cooldown_credential("p", "key-0", at(now, 10)).await;
+        store
+            .cooldown_credential("p", "key-0", at(now, 10), CooldownReason::AuthRejected)
+            .await;
         assert_eq!(
             store.cooling_credentials("p", now).await,
             vec!["key-0".to_owned()],
@@ -344,7 +619,9 @@ mod tests {
     async fn clear_ends_a_cooldown_immediately() {
         let store = CooldownStore::new();
         let now = base();
-        store.cooldown_provider("p", at(now, 600)).await;
+        store
+            .cooldown_provider("p", at(now, 600), CooldownReason::RateLimited)
+            .await;
         assert!(!store.provider_available("p", now).await);
         store.clear_provider("p").await;
         assert!(store.provider_available("p", now).await);
@@ -354,8 +631,12 @@ mod tests {
     async fn soonest_reset_reports_the_minimum_wait() {
         let store = CooldownStore::new();
         let now = base();
-        store.cooldown_provider("a", at(now, 30)).await;
-        store.cooldown_provider("b", at(now, 5)).await;
+        store
+            .cooldown_provider("a", at(now, 30), CooldownReason::RateLimited)
+            .await;
+        store
+            .cooldown_provider("b", at(now, 5), CooldownReason::UpstreamError)
+            .await;
         assert_eq!(
             store.soonest_reset(&["a", "b", "c"], now).await,
             Some(Duration::from_secs(5))

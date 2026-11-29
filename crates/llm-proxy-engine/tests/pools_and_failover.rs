@@ -24,8 +24,8 @@ use llm_proxy_core::{
     ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
 use llm_proxy_engine::{
-    Affinity, AffinityTable, ClientDialect, CooldownStore, Cooldowns, Engine, EngineBuilder,
-    EngineError, EngineRequest, MemoryCache,
+    Affinity, AffinityTable, ClientDialect, CooldownReason, CooldownStore, Cooldowns, Engine,
+    EngineBuilder, EngineError, EngineRequest, MemoryCache, RestingCooldown,
 };
 use llm_proxy_protocol::core::{
     CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
@@ -1518,6 +1518,149 @@ async fn a_rejected_key_cools_the_key_not_the_member() {
     assert_eq!(rows[2].credential_id.as_deref(), Some("key-1"));
 }
 
+/// What rests for `member` at `cooldowns`: each resting credential's id and
+/// reason, or the member's own entry with no credential.
+async fn resting_for(
+    cooldowns: &CooldownStore,
+    member: &str,
+) -> Vec<(Option<String>, Option<CooldownReason>)> {
+    cooldowns
+        .resting(time::OffsetDateTime::now_utc())
+        .await
+        .into_iter()
+        .filter(|entry| entry.provider == member)
+        .map(|entry| (entry.credential_id, entry.reason))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_throttled_member_rests_as_rate_limited_and_a_faulty_one_as_an_upstream_error() {
+    let cooldowns = Arc::new(CooldownStore::new());
+    let long = one_attempt(Duration::from_secs(30));
+
+    let limited = spawn_upstream(upstream_429_with_retry_after("2")).await;
+    let spare = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let (engine, _) = build_engine_on(
+        vec![
+            member("limited", limited, None),
+            member("spare", spare, None),
+        ],
+        vec![pool(
+            "throttled",
+            vec!["limited", "spare"],
+            long.clone(),
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+    engine
+        .execute(engine_request("throttled", false))
+        .await
+        .expect("the spare serves");
+    assert_eq!(
+        resting_for(&cooldowns, "limited").await,
+        vec![(None, Some(CooldownReason::RateLimited))],
+        "a 429 rests its member as rate-limited"
+    );
+    assert!(
+        resting_for(&cooldowns, "spare").await.is_empty(),
+        "the member that served rests nothing"
+    );
+
+    let broken = spawn_upstream(upstream_json(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        r#"{"type":"error","error":{"type":"api_error","message":"boom"}}"#,
+    ))
+    .await;
+    let standby = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let (engine, _) = build_engine_on(
+        vec![
+            member("broken", broken, None),
+            member("standby", standby, None),
+        ],
+        vec![pool(
+            "faulty",
+            vec!["broken", "standby"],
+            long,
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+    engine
+        .execute(engine_request("faulty", false))
+        .await
+        .expect("the standby serves");
+    assert_eq!(
+        resting_for(&cooldowns, "broken").await,
+        vec![(None, Some(CooldownReason::UpstreamError))],
+        "a 500 rests its member as an upstream error"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_key_rests_as_auth_rejected_while_its_member_keeps_serving() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let upstream = spawn_upstream(upstream_key_check("good-key", Arc::clone(&seen))).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, _) = build_engine_on(
+        vec![member("keys", upstream, Some(vec!["good-key"]))],
+        vec![pool(
+            "keyed",
+            vec!["keys"],
+            RetryConfig {
+                max_attempts: 3,
+                backoff: Duration::from_millis(5),
+                cooldown: Duration::from_secs(30),
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+    engine
+        .execute(engine_request("keyed", false))
+        .await
+        .expect("the working key serves");
+    assert_eq!(
+        resting_for(&cooldowns, "keys").await,
+        vec![(Some("key-0".to_owned()), Some(CooldownReason::AuthRejected))],
+        "only the rejected key rests, as auth-rejected: its member still has a key"
+    );
+}
+
+#[tokio::test]
+async fn a_client_fault_rests_nothing() {
+    let (router, _calls) = upstream_tagged_failing_with("faulty", 1, StatusCode::BAD_REQUEST);
+    let faulty = spawn_upstream(router).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, _) = build_engine_on(
+        vec![member("faulty", faulty, None)],
+        vec![pool(
+            "blamed",
+            vec!["faulty"],
+            one_attempt(Duration::from_secs(30)),
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+    let error = engine
+        .execute(engine_request("blamed", false))
+        .await
+        .expect_err("a 400 is terminal");
+    assert!(
+        matches!(error, EngineError::Upstream { status: 400, .. }),
+        "got {error:?}"
+    );
+    assert!(
+        cooldowns
+            .resting(time::OffsetDateTime::now_utc())
+            .await
+            .is_empty(),
+        "a request's own fault rests neither the member nor a key"
+    );
+}
+
 fn strict_pool() -> PoolConfig {
     pool(
         "strict",
@@ -2033,6 +2176,12 @@ async fn a_body_named_reset_fails_over_at_once_and_cools_the_member_until_it() {
     assert!(
         left > Duration::from_millis(1500) && left <= Duration::from_secs(3),
         "cooled for {left:?}"
+    );
+    // A spent quota is a throttle to the store: it rests until the reset
+    // the body named, under the reason of its 429.
+    assert_eq!(
+        resting_for(&cooldowns, "spent").await,
+        vec![(None, Some(CooldownReason::RateLimited))]
     );
     assert!(
         remaining(&cooldowns, "spare").await.is_none(),
@@ -3518,8 +3667,13 @@ struct CountingCooldowns {
 
 #[async_trait]
 impl Cooldowns for CountingCooldowns {
-    async fn cooldown_provider(&self, provider: &str, until: time::OffsetDateTime) {
-        self.store.cooldown_provider(provider, until).await;
+    async fn cooldown_provider(
+        &self,
+        provider: &str,
+        until: time::OffsetDateTime,
+        reason: CooldownReason,
+    ) {
+        self.store.cooldown_provider(provider, until, reason).await;
     }
 
     async fn cooldown_credential(
@@ -3527,10 +3681,15 @@ impl Cooldowns for CountingCooldowns {
         provider: &str,
         credential_id: &str,
         until: time::OffsetDateTime,
+        reason: CooldownReason,
     ) {
         self.store
-            .cooldown_credential(provider, credential_id, until)
+            .cooldown_credential(provider, credential_id, until, reason)
             .await;
+    }
+
+    async fn resting(&self, now: time::OffsetDateTime) -> Vec<RestingCooldown> {
+        self.store.resting(now).await
     }
 
     async fn clear_provider(&self, provider: &str) {

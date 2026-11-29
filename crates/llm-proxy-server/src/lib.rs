@@ -41,7 +41,8 @@ pub fn build_router(state: AppState) -> Router {
 /// Returns `None` when no `[auth.admin]` token or `[storage]` is configured
 /// or the `admin` cargo feature is off; every route is a read-only `GET`.
 /// With metrics attached the same surface serves `/metrics` (Prometheus
-/// exposition, plan 07 step 7) behind the same token.
+/// exposition, plan 07 step 7) behind the same token. `/usage/cooldowns`
+/// lists what the state's cooldown store is resting, why, and until when.
 #[must_use = "the Router must be used with a server"]
 pub fn admin_router(state: &AppState) -> Option<Router> {
     #[cfg(feature = "admin")]
@@ -52,6 +53,7 @@ pub fn admin_router(state: &AppState) -> Option<Router> {
         Some(
             llm_proxy_api::UsageApi::new(storage.path.clone(), admin.token.expose_secret())
                 .with_metrics(std::sync::Arc::clone(state.metrics()))
+                .with_cooldowns(std::sync::Arc::clone(state.cooldowns()))
                 .router(),
         )
     }

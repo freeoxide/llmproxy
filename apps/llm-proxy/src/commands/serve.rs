@@ -386,6 +386,7 @@ async fn bind_admin_listener(
             surface = surface.usage(llm_proxy_storage::UsageReader::new(storage.path.clone()));
         }
         surface
+            .cooldowns(std::sync::Arc::clone(state.cooldowns()))
             .config(std::sync::Arc::clone(&state.app_config_arc()))
             .router()
     };

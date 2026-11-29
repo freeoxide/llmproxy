@@ -35,6 +35,7 @@ use crate::cache::{
 use crate::classification::{ErrorClass, classify, longest_advised, next_wait};
 use crate::error::{AuthOwner, EngineError, map_provider_error, sanitize_upstream_error_body};
 use crate::headers::select_forwarded_headers;
+use crate::health::CooldownReason;
 use crate::traits::{
     AdmissionOutcome, AdmissionTicket, CacheEntry, CacheKey, CredentialFeedback, CredentialPick,
     CredentialQuery, GuardDecision, ResolvedTarget, RoutePlan, RouteQuery, UnsettledLeaseGuard,
@@ -705,15 +706,34 @@ async fn apply_cooldowns(
         _ => None,
     };
     let until = now + advised.unwrap_or(ladder.plan.retry.cooldown);
+    let reason = cooldown_reason(error);
     let credential_id = ladder.current_credential.as_deref();
     if feedback == CredentialFeedback::Rejected
         && let Some(id) = credential_id
     {
-        inner.health.cooldown_credential(provider, id, until).await;
+        inner
+            .health
+            .cooldown_credential(provider, id, until, reason)
+            .await;
     }
     let another_key = another_key_available(inner, provider, credential_id, now).await;
     if member_cooldown_applies(class, error, feedback, another_key) {
-        inner.health.cooldown_provider(provider, until).await;
+        inner
+            .health
+            .cooldown_provider(provider, until, reason)
+            .await;
+    }
+}
+
+/// Why the failure rests what it cools: the status says, and the upstream's
+/// error text is never read for it.
+fn cooldown_reason(error: &EngineError) -> CooldownReason {
+    match error {
+        EngineError::Upstream { status: 429, .. } => CooldownReason::RateLimited,
+        EngineError::Upstream {
+            status: 401 | 403, ..
+        } => CooldownReason::AuthRejected,
+        _ => CooldownReason::UpstreamError,
     }
 }
 

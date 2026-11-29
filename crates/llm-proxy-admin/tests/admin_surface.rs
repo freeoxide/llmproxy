@@ -11,6 +11,9 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use llm_proxy_admin::{AdminSurface, KeyPolicyInput, ManagedKeys};
+use llm_proxy_engine::{CooldownReason, Cooldowns};
+use std::time::Duration;
+use time::OffsetDateTime;
 use tower::ServiceExt;
 
 const ADMIN_TOKEN: &str = "admin-secret";
@@ -88,6 +91,135 @@ async fn every_route_requires_the_admin_token() {
         .await
         .expect("response");
     assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// A cooldown store resting `prov-a` for 30 seconds and one of `prov-b`'s
+/// keys for 10, from the instant it hands back.
+async fn rested_store() -> (Arc<dyn Cooldowns>, OffsetDateTime) {
+    let store: Arc<dyn Cooldowns> = Arc::new(llm_proxy_engine::CooldownStore::new());
+    let written = OffsetDateTime::now_utc();
+    let second = Duration::from_secs(1);
+    store
+        .cooldown_provider("prov-a", written + 30 * second, CooldownReason::RateLimited)
+        .await;
+    store
+        .cooldown_credential(
+            "prov-b",
+            "key-1",
+            written + 10 * second,
+            CooldownReason::AuthRejected,
+        )
+        .await;
+    (store, written)
+}
+
+/// `/usage/cooldowns` answers the `/usage` API's JSON over the cooldown
+/// store attached to the surface: what it is resting, the reason and the
+/// moment it recovers, behind the same admin token.
+#[tokio::test]
+async fn usage_cooldowns_lists_what_the_store_is_resting() {
+    let (store, written) = rested_store().await;
+    let second = Duration::from_secs(1);
+    let app = AdminSurface::new(ADMIN_TOKEN)
+        .usage(llm_proxy_storage::UsageReader::new(":memory:"))
+        .cooldowns(Arc::clone(&store))
+        .router();
+
+    let refused = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/usage/cooldowns")
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(
+        refused.status(),
+        StatusCode::UNAUTHORIZED,
+        "/usage/cooldowns must sit behind the admin token"
+    );
+
+    let response = app
+        .oneshot(get("/usage/cooldowns"))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let body = json_body(response).await;
+    let mut top: Vec<&str> = body
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    top.sort_unstable();
+    assert_eq!(top, ["now_ms", "resting"], "{body}");
+    let now_ms = body["now_ms"].as_i64().expect("now_ms");
+    let rows = body["resting"].as_array().expect("resting array");
+    assert_eq!(rows.len(), 2, "earliest recovery first: {body}");
+    let unix_millis = |at: OffsetDateTime| {
+        at.unix_timestamp()
+            .saturating_mul(1000)
+            .saturating_add(i64::from(at.millisecond()))
+    };
+    for (row, provider, credential, reason, waits) in [
+        (
+            &rows[0],
+            "prov-b",
+            Some("key-1"),
+            "auth_rejected",
+            10 * second,
+        ),
+        (&rows[1], "prov-a", None, "rate_limited", 30 * second),
+    ] {
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .expect("a row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "credential_id",
+                "provider",
+                "reason",
+                "remaining_ms",
+                "until_ms"
+            ],
+            "the same row as the /usage API: {row}"
+        );
+        assert_eq!(row["provider"], provider, "{row}");
+        assert_eq!(row["credential_id"].as_str(), credential, "{row}");
+        assert_eq!(row["reason"], reason, "{row}");
+        let until_ms = row["until_ms"].as_i64().expect("until_ms");
+        assert_eq!(until_ms, unix_millis(written + waits), "{row}");
+        assert_eq!(
+            row["remaining_ms"].as_i64().expect("remaining_ms"),
+            until_ms - now_ms
+        );
+    }
+}
+
+/// Without a cooldown store attached, the surface has no route to serve.
+#[tokio::test]
+async fn without_a_cooldown_store_the_admin_surface_has_no_cooldowns_route() {
+    let bare = AdminSurface::new(ADMIN_TOKEN).router();
+    let response = bare
+        .oneshot(get("/usage/cooldowns"))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

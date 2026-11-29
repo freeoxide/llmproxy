@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS cooldowns (
     PRIMARY KEY (scope, name)
 );
 
+ALTER TABLE cooldowns ADD COLUMN IF NOT EXISTS reason TEXT;
+
 CREATE TABLE IF NOT EXISTS affinity_pins (
     session      TEXT        NOT NULL PRIMARY KEY,
     member       TEXT        NOT NULL,

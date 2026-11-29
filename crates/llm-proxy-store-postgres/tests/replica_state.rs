@@ -25,8 +25,8 @@ use llm_proxy_core::{
     WindowMetric,
 };
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, Affinity, Cooldowns, EngineError, KeyPolicy,
-    LimitWindow, Settlement, WindowRule,
+    Admission, AdmissionClaim, AdmissionOutcome, Affinity, CooldownReason, Cooldowns, EngineError,
+    KeyPolicy, LimitWindow, RestingCooldown, Settlement, WindowRule,
 };
 use llm_proxy_protocol::core::ModelRef;
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived};
@@ -740,12 +740,77 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
     let b = PostgresCooldowns::new(store);
     let now = OffsetDateTime::now_utc();
     let name = format!("member-{}", now.unix_timestamp_nanos());
-    a.cooldown_provider(&name, now + Duration::from_secs(30))
-        .await;
+    a.cooldown_provider(
+        &name,
+        now + Duration::from_secs(30),
+        CooldownReason::RateLimited,
+    )
+    .await;
     assert!(!b.provider_available(&name, now).await);
     assert!(
         b.provider_available(&name, now + Duration::from_secs(31))
             .await
+    );
+}
+
+/// What one replica rests, the other lists with the reason, earliest
+/// recovery first. An earlier reset leaves the later one and its reason
+/// standing; a reset that has passed is not listed.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn resting_cooldowns_cross_replicas_with_their_reason() {
+    let store = store().await;
+    let a = PostgresCooldowns::new(store.clone());
+    let b = PostgresCooldowns::new(store);
+    let now = OffsetDateTime::now_utc();
+    let second = Duration::from_secs(1);
+    let name = format!("member-{}", now.unix_timestamp_nanos());
+
+    let resting = |resting: Vec<RestingCooldown>| -> Vec<(Option<String>, Option<CooldownReason>)> {
+        resting
+            .into_iter()
+            .filter(|entry| entry.provider == name)
+            .map(|entry| (entry.credential_id, entry.reason))
+            .collect()
+    };
+
+    a.cooldown_provider(&name, now + 30 * second, CooldownReason::RateLimited)
+        .await;
+    a.cooldown_credential(
+        &name,
+        "key-0",
+        now + 10 * second,
+        CooldownReason::AuthRejected,
+    )
+    .await;
+    let listed = b.resting(now).await;
+    assert_eq!(
+        resting(listed.clone()),
+        [
+            (Some("key-0".to_owned()), Some(CooldownReason::AuthRejected)),
+            (None, Some(CooldownReason::RateLimited)),
+        ],
+        "the key recovers first, each with the reason of its failure"
+    );
+    assert_eq!(
+        listed.iter().map(|entry| entry.until).collect::<Vec<_>>(),
+        [now + 10 * second, now + 30 * second]
+    );
+
+    a.cooldown_provider(&name, now + 5 * second, CooldownReason::UpstreamError)
+        .await;
+    assert_eq!(
+        resting(b.resting(now).await),
+        [
+            (Some("key-0".to_owned()), Some(CooldownReason::AuthRejected)),
+            (None, Some(CooldownReason::RateLimited)),
+        ],
+        "an earlier reset replaces neither the later one nor its reason"
+    );
+
+    assert!(
+        resting(b.resting(now + 31 * second).await).is_empty(),
+        "nothing of the member rests once every reset has passed"
     );
 }
 

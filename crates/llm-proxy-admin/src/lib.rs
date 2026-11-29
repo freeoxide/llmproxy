@@ -5,7 +5,9 @@
 //!
 //! Everything answers to `Authorization: Bearer <admin-token>` — the MCP
 //! endpoint reuses the admin API's auth, it does not have its own — and
-//! every response is `Cache-Control: no-store` (backlog 37).
+//! every response is `Cache-Control: no-store` (backlog 37). With a
+//! cooldown store attached, `/usage/cooldowns` lists what it is resting,
+//! why, and until when.
 //!
 //! The crate is opt-in: `llm-proxy-server` and the daemon build without
 //! it, and it never becomes a dependency of the engine.
@@ -32,13 +34,15 @@ use crate::auth::AdminAuth;
 
 /// The admin surface: what it serves depends on which pieces the builder
 /// was given — keys always need a [`ManagedKeys`], the usage views need
-/// the ledger reader, the config view needs the running [`AppConfig`].
+/// the ledger reader, the cooldown view the cooldown store, and the config
+/// view the running [`AppConfig`].
 #[derive(Clone)]
 pub struct AdminSurface {
     pub(crate) auth: Arc<AdminAuth>,
     pub(crate) keys: Option<Arc<ManagedKeys>>,
     pub(crate) config: Option<Arc<llm_proxy_core::AppConfig>>,
     pub(crate) usage: Option<Arc<UsageReader>>,
+    pub(crate) cooldowns: Option<Arc<dyn llm_proxy_engine::Cooldowns>>,
 }
 
 impl std::fmt::Debug for AdminSurface {
@@ -47,6 +51,7 @@ impl std::fmt::Debug for AdminSurface {
             .field("has_keys", &self.keys.is_some())
             .field("has_config", &self.config.is_some())
             .field("has_usage", &self.usage.is_some())
+            .field("has_cooldowns", &self.cooldowns.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -60,6 +65,7 @@ impl AdminSurface {
             keys: None,
             config: None,
             usage: None,
+            cooldowns: None,
         }
     }
 
@@ -84,10 +90,19 @@ impl AdminSurface {
         self
     }
 
+    /// Serve `/usage/cooldowns` over this store: what it is resting, why,
+    /// and until when.
+    #[must_use]
+    pub fn cooldowns(mut self, cooldowns: Arc<dyn llm_proxy_engine::Cooldowns>) -> Self {
+        self.cooldowns = Some(cooldowns);
+        self
+    }
+
     /// The admin router: the web UI at `/`, key management under `/keys`,
-    /// `/config`, the usage views under `/usage/*`, and the MCP tools
-    /// endpoint at `/mcp`. Admin auth, `no-store` and panic-catching are
-    /// applied here; every route is read-only except key management.
+    /// `/config`, the usage views under `/usage/*` (cooldowns when a store
+    /// is attached), and the MCP tools endpoint at `/mcp`. Admin auth,
+    /// `no-store` and panic-catching are applied here; every route is
+    /// read-only except key management.
     #[must_use = "the Router must be used with a server or merged into one"]
     pub fn router(self) -> Router {
         routes::router(self)
@@ -103,5 +118,9 @@ impl AdminSurface {
 
     pub(crate) fn usage_ref(&self) -> Option<&Arc<UsageReader>> {
         self.usage.as_ref()
+    }
+
+    pub(crate) fn cooldowns_ref(&self) -> Option<&Arc<dyn llm_proxy_engine::Cooldowns>> {
+        self.cooldowns.as_ref()
     }
 }

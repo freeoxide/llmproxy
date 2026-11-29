@@ -1038,3 +1038,248 @@ mod in_flight_visibility {
         assert!(sad["elapsed_ms"].is_null(), "row: {sad}");
     }
 }
+
+#[cfg(test)]
+mod cooldowns_route {
+    use super::tests::{ADMIN_TOKEN, app_for, seed};
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request, StatusCode, header};
+    use llm_proxy_engine::{CooldownReason, CooldownStore, Cooldowns};
+    use serde_json::Value;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use time::OffsetDateTime;
+    use tower::ServiceExt;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn app_for_cooldowns(path: &std::path::Path, store: Arc<CooldownStore>) -> axum::Router {
+        llm_proxy_api::UsageApi::new(path.to_owned(), ADMIN_TOKEN)
+            .with_cooldowns(store)
+            .router()
+    }
+
+    async fn get(app: axum::Router, token: Option<&str>) -> (StatusCode, HeaderMap, Value) {
+        let mut builder = Request::builder().uri("/usage/cooldowns");
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .oneshot(builder.body(Body::empty()).expect("request builds"))
+            .await
+            .expect("oneshot");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json = serde_json::from_slice(&bytes).expect("body is JSON");
+        (status, headers, json)
+    }
+
+    fn unix_millis(at: OffsetDateTime) -> i64 {
+        at.unix_timestamp()
+            .saturating_mul(1000)
+            .saturating_add(i64::from(at.millisecond()))
+    }
+
+    /// Who rests, in order: provider, credential and the reason's spelling.
+    fn listed(body: &Value) -> Vec<(String, Option<String>, Option<String>)> {
+        body["resting"]
+            .as_array()
+            .expect("resting is an array")
+            .iter()
+            .map(|row| {
+                (
+                    row["provider"].as_str().expect("provider").to_owned(),
+                    row["credential_id"].as_str().map(str::to_owned),
+                    row["reason"].as_str().map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    /// A row's `until_ms` and `remaining_ms`, after checking it carries the
+    /// keys every row of this route carries.
+    fn times(row: &Value) -> (i64, i64) {
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .expect("a row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "credential_id",
+                "provider",
+                "reason",
+                "remaining_ms",
+                "until_ms"
+            ],
+            "{row}"
+        );
+        (
+            row["until_ms"].as_i64().expect("until_ms"),
+            row["remaining_ms"].as_i64().expect("remaining_ms"),
+        )
+    }
+
+    /// A store resting `prov-a` for 30 seconds, one of `prov-b`'s keys for
+    /// 10 and another for 1, all from the instant it hands back.
+    async fn rested_store() -> (Arc<CooldownStore>, OffsetDateTime) {
+        let store = Arc::new(CooldownStore::new());
+        let written = OffsetDateTime::now_utc();
+        store
+            .cooldown_provider("prov-a", written + 30 * SECOND, CooldownReason::RateLimited)
+            .await;
+        store
+            .cooldown_credential(
+                "prov-b",
+                "key-1",
+                written + 10 * SECOND,
+                CooldownReason::AuthRejected,
+            )
+            .await;
+        store
+            .cooldown_credential(
+                "prov-b",
+                "key-2",
+                written + SECOND,
+                CooldownReason::UpstreamError,
+            )
+            .await;
+        (store, written)
+    }
+
+    /// `/usage/cooldowns` lists what the store rests with the reason and the
+    /// moment it recovers, earliest first, behind the admin token.
+    #[tokio::test]
+    async fn cooldowns_list_what_is_resting_with_its_reason_and_recovery() {
+        let ledger = seed().await;
+        let (store, written) = rested_store().await;
+        let app = app_for_cooldowns(&ledger.path, Arc::clone(&store));
+
+        // No or wrong token: the same 401 as every other admin route, and
+        // no token echoed.
+        for token in [None, Some("wrong-token")] {
+            let (status, _, body) = get(app.clone(), token).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+            assert_eq!(body["error"]["message"], "missing or invalid admin token");
+            let text = body.to_string();
+            assert!(!text.contains("wrong-token") && !text.contains(ADMIN_TOKEN));
+        }
+
+        let (status, headers, body) = get(app, Some(ADMIN_TOKEN)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let mut top: Vec<&str> = body
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        top.sort_unstable();
+        assert_eq!(top, ["now_ms", "resting"], "{body}");
+        let now_ms = body["now_ms"].as_i64().expect("now_ms");
+        assert!(
+            now_ms >= unix_millis(written),
+            "now_ms is read after the cooldowns were written: {now_ms}"
+        );
+        // prov-free served the ledger and never cooled: it is not listed.
+        assert_eq!(
+            listed(&body),
+            [
+                (
+                    "prov-b".to_owned(),
+                    Some("key-2".to_owned()),
+                    Some("upstream_error".to_owned())
+                ),
+                (
+                    "prov-b".to_owned(),
+                    Some("key-1".to_owned()),
+                    Some("auth_rejected".to_owned())
+                ),
+                ("prov-a".to_owned(), None, Some("rate_limited".to_owned())),
+            ],
+            "earliest recovery first; a provider's own cooldown has no credential: {body}"
+        );
+        let rows = body["resting"].as_array().expect("resting is an array");
+        for (row, waits) in
+            [&rows[0], &rows[1], &rows[2]]
+                .into_iter()
+                .zip([SECOND, 10 * SECOND, 30 * SECOND])
+        {
+            let (until_ms, remaining_ms) = times(row);
+            assert_eq!(until_ms, unix_millis(written + waits), "{row}");
+            assert_eq!(remaining_ms, until_ms - now_ms, "{row}");
+            let length = i64::try_from(waits.as_millis()).expect("a count of milliseconds");
+            assert!(
+                remaining_ms > 0 && remaining_ms <= length,
+                "inside (0, the cooldown's length): {row}"
+            );
+        }
+    }
+
+    /// A reset that has passed is no longer listed, and a store with nothing
+    /// resting answers an empty list.
+    #[tokio::test]
+    async fn cooldowns_leave_out_a_reset_that_has_passed() {
+        let ledger = seed().await;
+        let (store, written) = rested_store().await;
+        let brief = Arc::new(CooldownStore::new());
+        brief
+            .cooldown_provider("prov-c", written + SECOND, CooldownReason::RateLimited)
+            .await;
+        let app = app_for_cooldowns(&ledger.path, Arc::clone(&store));
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+
+        let (status, _, later) = get(app, Some(ADMIN_TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed(&later),
+            [
+                (
+                    "prov-b".to_owned(),
+                    Some("key-1".to_owned()),
+                    Some("auth_rejected".to_owned())
+                ),
+                ("prov-a".to_owned(), None, Some("rate_limited".to_owned())),
+            ],
+            "a reset that has passed is no longer listed: {later}"
+        );
+        let (status, _, empty) =
+            get(app_for_cooldowns(&ledger.path, brief), Some(ADMIN_TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            listed(&empty),
+            Vec::new(),
+            "nothing rests once every reset has passed: {empty}"
+        );
+    }
+
+    /// Without a cooldown store attached there is no `/usage/cooldowns`
+    /// route: the surface keeps its exact shape unless a store was wired.
+    #[tokio::test]
+    async fn without_a_cooldown_store_attached_the_route_does_not_exist() {
+        let ledger = seed().await;
+        let app = app_for(&ledger.path);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/usage/cooldowns")
+                    .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+}

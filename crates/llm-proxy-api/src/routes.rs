@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Query, State};
@@ -8,11 +9,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Deserialize;
 use serde::Serialize;
+use time::OffsetDateTime;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::auth::{AdminAuth, require_admin};
+use llm_proxy_engine::{CooldownReason, Cooldowns};
 use llm_proxy_storage::{GroupBy, MAX_PAGE_LIMIT, RequestFilter, UsageReader, now_unix_millis};
 
 const DEFAULT_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
@@ -21,14 +24,16 @@ const DEFAULT_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 
 pub(crate) struct UsageState {
     pub(crate) reader: UsageReader,
     pub(crate) admin: AdminAuth,
-    pub(crate) metrics: Option<std::sync::Arc<llm_proxy_core::Metrics>>,
+    pub(crate) metrics: Option<Arc<llm_proxy_core::Metrics>>,
+    pub(crate) cooldowns: Option<Arc<dyn Cooldowns>>,
 }
 
 /// Read-only, admin-authenticated `/usage` query surface over the usage
 /// ledger: every route is a `GET` behind the admin bearer token, and no
 /// response carries request bodies. With metrics attached, the same surface
 /// also serves `/metrics` (Prometheus exposition of the runtime counters,
-/// plan 07 step 7) behind the same token.
+/// plan 07 step 7) behind the same token; with a cooldown store attached,
+/// `/usage/cooldowns`.
 #[derive(Debug)]
 pub struct UsageApi {
     state: UsageState,
@@ -44,6 +49,7 @@ impl UsageApi {
                 reader: UsageReader::new(db_path),
                 admin: AdminAuth::new(admin_token),
                 metrics: None,
+                cooldowns: None,
             },
         }
     }
@@ -51,8 +57,15 @@ impl UsageApi {
     /// Attach the runtime metrics registry, enabling the `/metrics` route
     /// (backlog 21).
     #[must_use]
-    pub fn with_metrics(mut self, metrics: std::sync::Arc<llm_proxy_core::Metrics>) -> Self {
+    pub fn with_metrics(mut self, metrics: Arc<llm_proxy_core::Metrics>) -> Self {
         self.state.metrics = Some(metrics);
+        self
+    }
+
+    /// Attach the cooldown store, enabling the `/usage/cooldowns` route.
+    #[must_use]
+    pub fn with_cooldowns(mut self, cooldowns: Arc<dyn Cooldowns>) -> Self {
+        self.state.cooldowns = Some(cooldowns);
         self
     }
 
@@ -68,6 +81,9 @@ impl UsageApi {
             .route("/usage/keys", get(keys));
         if state.metrics.is_some() {
             routes = routes.route("/metrics", get(prometheus_metrics));
+        }
+        if state.cooldowns.is_some() {
+            routes = routes.route("/usage/cooldowns", get(cooldowns));
         }
         routes
             .layer(from_fn_with_state(state.clone(), require_admin))
@@ -115,6 +131,56 @@ async fn prometheus_metrics(
         body,
     )
         .into_response())
+}
+
+#[derive(Serialize)]
+struct CooldownsBody {
+    now_ms: i64,
+    resting: Vec<RestingBody>,
+}
+
+#[derive(Serialize)]
+struct RestingBody {
+    provider: String,
+    credential_id: Option<String>,
+    until_ms: i64,
+    remaining_ms: i64,
+    reason: Option<&'static str>,
+}
+
+fn unix_millis(at: OffsetDateTime) -> i64 {
+    at.unix_timestamp()
+        .saturating_mul(1000)
+        .saturating_add(i64::from(at.millisecond()))
+}
+
+/// What the cooldown store is resting: every provider and credential, the
+/// reason it rests and the moment it recovers. The ledger routes' unit,
+/// unix milliseconds.
+async fn cooldowns(State(state): State<UsageState>) -> Result<Json<CooldownsBody>, UsageApiError> {
+    let Some(cooldowns) = state.cooldowns.as_ref() else {
+        return Err(UsageApiError::InvalidParam(
+            "no cooldown store is attached to this surface".to_owned(),
+        ));
+    };
+    let now = OffsetDateTime::now_utc();
+    let now_ms = unix_millis(now);
+    let resting = cooldowns
+        .resting(now)
+        .await
+        .into_iter()
+        .map(|entry| {
+            let until_ms = unix_millis(entry.until);
+            RestingBody {
+                provider: entry.provider,
+                credential_id: entry.credential_id,
+                until_ms,
+                remaining_ms: until_ms - now_ms,
+                reason: entry.reason.map(CooldownReason::as_str),
+            }
+        })
+        .collect();
+    Ok(Json(CooldownsBody { now_ms, resting }))
 }
 
 #[derive(Debug)]

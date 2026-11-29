@@ -214,6 +214,52 @@ mod tests {
         );
     }
 
+    /// `/usage/cooldowns` reads the state's cooldown store, the one its
+    /// engines rest members in, on both mounts.
+    #[cfg(feature = "admin")]
+    #[tokio::test]
+    async fn cooldowns_on_both_mounts_come_from_the_states_store() {
+        use llm_proxy_engine::CooldownReason;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = seeded_ledger_path(&dir).await;
+        let state = make_state(make_config(
+            path,
+            Some(llm_proxy_core::AdminAuthConfig {
+                token: secrecy::SecretString::from(ADMIN_TOKEN),
+                key_store: None,
+            }),
+            true,
+        ));
+        let until = time::OffsetDateTime::now_utc() + Duration::from_secs(30);
+        state
+            .cooldowns()
+            .cooldown_provider("prov-a", until, CooldownReason::RateLimited)
+            .await;
+
+        let main = build_router(state.clone());
+        let (status, _) = get(main, "/usage/cooldowns", None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "the main-listener mount keeps the admin token"
+        );
+        let dedicated = admin_router(&state).expect("admin router with [auth.admin]");
+        for (mount, app) in [("main", build_router(state)), ("dedicated", dedicated)] {
+            let (status, body) = get(app, "/usage/cooldowns", Some(ADMIN_TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{mount}: {body}");
+            let body: serde_json::Value = serde_json::from_str(&body).expect("JSON body");
+            assert_eq!(
+                body["resting"].as_array().expect("resting array").len(),
+                1,
+                "{mount}: {}",
+                body["resting"]
+            );
+            assert_eq!(body["resting"][0]["provider"], "prov-a", "{mount}");
+            assert_eq!(body["resting"][0]["reason"], "rate_limited", "{mount}");
+        }
+    }
+
     #[tokio::test]
     async fn admin_router_is_none_without_admin_config() {
         let dir = tempfile::tempdir().unwrap();

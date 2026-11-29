@@ -1,17 +1,18 @@
 //! Shared upstream cooldowns in Redis (plan 09 step 1): one replica's
 //! cooldown is every replica's cooldown.
 //!
-//! Cooldown records are plain string keys (value: unix-ms reset). One
-//! residual race is documented here rather than hidden: extending an
-//! existing cooldown is read-max-write, so two replicas writing
-//! concurrently can leave the shorter of the two extensions in place —
-//! availability is restored slightly early, never withheld. Reads delete
-//! expired records lazily, so storage stays bounded.
+//! A cooldown record is two plain string keys that expire together: the
+//! reset (value: unix-ms) and the reason beside it. One residual race is
+//! documented here rather than hidden: extending an existing cooldown is
+//! read-max-write, so two replicas writing concurrently can leave the
+//! shorter of the two extensions in place — availability is restored
+//! slightly early, never withheld. Reads delete expired records lazily,
+//! so storage stays bounded.
 
 use std::time::Duration;
 
 use async_trait::async_trait;
-use llm_proxy_engine::Cooldowns;
+use llm_proxy_engine::{CooldownReason, Cooldowns, RestingCooldown};
 use time::OffsetDateTime;
 
 use crate::RedisStore;
@@ -25,12 +26,30 @@ fn unix_ms(at: OffsetDateTime) -> i64 {
     at.unix_timestamp_nanos().div_euclid(1_000_000) as i64
 }
 
+fn from_unix_ms(until_ms: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(until_ms) * 1_000_000).ok()
+}
+
 fn provider_key(prefix: &str, provider: &str) -> String {
     format!("{prefix}:cd:p:{provider}")
 }
 
+fn provider_why_key(prefix: &str, provider: &str) -> String {
+    format!("{prefix}:cd:why:p:{provider}")
+}
+
 fn credential_key(prefix: &str, provider: &str, credential_id: &str) -> String {
     format!("{prefix}:cd:c:{provider}:{credential_id}")
+}
+
+fn credential_why_key(prefix: &str, provider: &str, credential_id: &str) -> String {
+    format!("{prefix}:cd:why:c:{provider}:{credential_id}")
+}
+
+/// The providers that ever took a cooldown, their own or a key's (SADD is
+/// idempotent); bounded by the configured names. `resting` enumerates it.
+fn providers_key(prefix: &str) -> String {
+    format!("{prefix}:cd:providers")
 }
 
 /// The ids that ever cooled for a provider (SADD is idempotent); bounded
@@ -71,8 +90,15 @@ impl RedisCooldowns {
 
     /// Writes `until` unless a later reset is already stored (extend,
     /// never shorten — modulo the concurrent-writer race in the module
-    /// docs).
-    async fn write_until(&self, key: &str, until: OffsetDateTime) {
+    /// docs). The reason follows the reset that won: an equal or earlier
+    /// one leaves the stored pair standing.
+    async fn write_until(
+        &self,
+        key: &str,
+        why_key: &str,
+        until: OffsetDateTime,
+        reason: CooldownReason,
+    ) {
         use redis::AsyncCommands;
         let now = OffsetDateTime::now_utc();
         let mut conn = self.store.conn.clone();
@@ -80,67 +106,48 @@ impl RedisCooldowns {
         if existing.is_some_and(|current| current >= unix_ms(until)) {
             return;
         }
-        let ttl = ttl_until(until, now);
+        // One TTL for both keys, so the reason expires with its reset.
+        let ttl = ttl_until(until, now).as_secs().max(1);
         let result: std::result::Result<(), redis::RedisError> =
-            conn.set_ex(key, unix_ms(until), ttl.as_secs().max(1)).await;
+            conn.set_ex(key, unix_ms(until), ttl).await;
         if let Err(error) = result {
             tracing::warn!(%error, "writing cooldown to Redis failed");
+            return;
+        }
+        let result: std::result::Result<(), redis::RedisError> =
+            conn.set_ex(why_key, reason.as_str(), ttl).await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "writing a cooldown's reason to Redis failed");
         }
     }
-}
 
-fn ttl_until(until: OffsetDateTime, now: OffsetDateTime) -> Duration {
-    let remaining = (until - now).whole_milliseconds().max(0) + i128::from(COOLDOWN_GRACE_MS);
-    Duration::from_millis(u64::try_from(remaining).unwrap_or(COOLDOWN_GRACE_MS))
-}
-
-#[async_trait]
-impl Cooldowns for RedisCooldowns {
-    async fn cooldown_provider(&self, provider: &str, until: OffsetDateTime) {
-        self.write_until(&provider_key(&self.store.prefix, provider), until)
-            .await;
+    /// Records `provider` among the names that ever took a cooldown, so
+    /// [`Cooldowns::resting`] can enumerate it.
+    async fn note_provider(&self, provider: &str) {
+        use redis::AsyncCommands;
+        let mut conn = self.store.conn.clone();
+        let result: std::result::Result<usize, redis::RedisError> =
+            conn.sadd(providers_key(&self.store.prefix), provider).await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "recording a provider cooldown name failed");
+        }
     }
 
-    async fn cooldown_credential(
+    /// The reason stored beside a cooldown record; `None` when it kept none
+    /// or keeps one this build does not know.
+    async fn read_reason(&self, why_key: &str) -> Option<CooldownReason> {
+        use redis::AsyncCommands;
+        let stored: Option<String> = self.store.conn.clone().get(why_key).await.ok().flatten();
+        stored.as_deref().and_then(CooldownReason::parse)
+    }
+
+    /// The credentials of `provider` cooling at `now`, sorted by id, each
+    /// with its stored reset.
+    async fn cooling_credentials_until(
         &self,
         provider: &str,
-        credential_id: &str,
-        until: OffsetDateTime,
-    ) {
-        use redis::AsyncCommands;
-        let mut conn = self.store.conn.clone();
-        if let Err(error) = conn
-            .sadd::<_, _, usize>(
-                credential_ids_key(&self.store.prefix, provider),
-                credential_id,
-            )
-            .await
-        {
-            tracing::warn!(%error, "recording a credential cooldown id failed");
-        }
-        self.write_until(
-            &credential_key(&self.store.prefix, provider, credential_id),
-            until,
-        )
-        .await;
-    }
-
-    async fn clear_provider(&self, provider: &str) {
-        use redis::AsyncCommands;
-        let key = provider_key(&self.store.prefix, provider);
-        let mut conn = self.store.conn.clone();
-        let result: std::result::Result<i64, redis::RedisError> = conn.del(key).await;
-        if let Err(error) = result {
-            tracing::warn!(%error, "clearing provider cooldown in Redis failed");
-        }
-    }
-
-    async fn provider_available(&self, provider: &str, now: OffsetDateTime) -> bool {
-        let key = provider_key(&self.store.prefix, provider);
-        self.read_until(&key, now).await.is_none()
-    }
-
-    async fn cooling_credentials(&self, provider: &str, now: OffsetDateTime) -> Vec<String> {
+        now: OffsetDateTime,
+    ) -> Vec<(String, i64)> {
         use redis::AsyncCommands;
         let mut conn = self.store.conn.clone();
         let ids: Vec<String> = conn
@@ -152,12 +159,141 @@ impl Cooldowns for RedisCooldowns {
         for id in ids {
             let key = credential_key(&self.store.prefix, provider, &id);
             let until: Option<i64> = conn.get(key).await.ok().flatten();
-            if until.is_some_and(|until_ms| until_ms > now_ms) {
-                cooling.push(id);
+            if let Some(until_ms) = until
+                && until_ms > now_ms
+            {
+                cooling.push((id, until_ms));
             }
         }
         cooling.sort();
         cooling
+    }
+}
+
+fn ttl_until(until: OffsetDateTime, now: OffsetDateTime) -> Duration {
+    let remaining = (until - now).whole_milliseconds().max(0) + i128::from(COOLDOWN_GRACE_MS);
+    Duration::from_millis(u64::try_from(remaining).unwrap_or(COOLDOWN_GRACE_MS))
+}
+
+#[async_trait]
+impl Cooldowns for RedisCooldowns {
+    async fn cooldown_provider(
+        &self,
+        provider: &str,
+        until: OffsetDateTime,
+        reason: CooldownReason,
+    ) {
+        let prefix = &self.store.prefix;
+        self.note_provider(provider).await;
+        self.write_until(
+            &provider_key(prefix, provider),
+            &provider_why_key(prefix, provider),
+            until,
+            reason,
+        )
+        .await;
+    }
+
+    async fn cooldown_credential(
+        &self,
+        provider: &str,
+        credential_id: &str,
+        until: OffsetDateTime,
+        reason: CooldownReason,
+    ) {
+        use redis::AsyncCommands;
+        let prefix = &self.store.prefix;
+        let mut conn = self.store.conn.clone();
+        if let Err(error) = conn
+            .sadd::<_, _, usize>(credential_ids_key(prefix, provider), credential_id)
+            .await
+        {
+            tracing::warn!(%error, "recording a credential cooldown id failed");
+        }
+        self.note_provider(provider).await;
+        self.write_until(
+            &credential_key(prefix, provider, credential_id),
+            &credential_why_key(prefix, provider, credential_id),
+            until,
+            reason,
+        )
+        .await;
+    }
+
+    async fn resting(&self, now: OffsetDateTime) -> Vec<RestingCooldown> {
+        use redis::AsyncCommands;
+        let prefix = &self.store.prefix;
+        let providers: Vec<String> = match self
+            .store
+            .conn
+            .clone()
+            .smembers(providers_key(prefix))
+            .await
+        {
+            Ok(providers) => providers,
+            Err(error) => {
+                tracing::warn!(%error, "listing the providers that cooled in Redis failed");
+                Vec::new()
+            }
+        };
+        let mut resting = Vec::new();
+        for provider in providers {
+            let until = self
+                .read_until(&provider_key(prefix, &provider), now)
+                .await
+                .and_then(from_unix_ms);
+            if let Some(until) = until {
+                let why_key = provider_why_key(prefix, &provider);
+                resting.push(RestingCooldown {
+                    until,
+                    provider: provider.clone(),
+                    credential_id: None,
+                    reason: self.read_reason(&why_key).await,
+                });
+            }
+            for (id, until_ms) in self.cooling_credentials_until(&provider, now).await {
+                let Some(until) = from_unix_ms(until_ms) else {
+                    continue;
+                };
+                let why_key = credential_why_key(prefix, &provider, &id);
+                resting.push(RestingCooldown {
+                    until,
+                    provider: provider.clone(),
+                    credential_id: Some(id),
+                    reason: self.read_reason(&why_key).await,
+                });
+            }
+        }
+        resting.sort();
+        resting
+    }
+
+    async fn clear_provider(&self, provider: &str) {
+        use redis::AsyncCommands;
+        let prefix = &self.store.prefix;
+        let mut conn = self.store.conn.clone();
+        let result: std::result::Result<i64, redis::RedisError> = conn
+            .del(&[
+                provider_key(prefix, provider),
+                provider_why_key(prefix, provider),
+            ])
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "clearing provider cooldown in Redis failed");
+        }
+    }
+
+    async fn provider_available(&self, provider: &str, now: OffsetDateTime) -> bool {
+        let key = provider_key(&self.store.prefix, provider);
+        self.read_until(&key, now).await.is_none()
+    }
+
+    async fn cooling_credentials(&self, provider: &str, now: OffsetDateTime) -> Vec<String> {
+        self.cooling_credentials_until(provider, now)
+            .await
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
     }
 
     async fn provider_remaining(&self, provider: &str, now: OffsetDateTime) -> Option<Duration> {

@@ -56,9 +56,12 @@ pub struct AppState {
     /// daemon when `[replica]` is configured: it replaces the in-process
     /// one wholesale — the rules are the same, the counters are shared.
     pub(crate) admission_override: Option<Arc<dyn llm_proxy_engine::Admission>>,
-    /// Replica-shared cooldowns (plan 09 step 1): one replica's cooldown is
-    /// every replica's.
-    pub(crate) cooldowns_override: Option<Arc<dyn llm_proxy_engine::Cooldowns>>,
+    /// Upstream cooldowns, held by the state so every engine it builds rests
+    /// members in the same store: a hot reload keeps the cooldowns the
+    /// serving engine wrote. This process's own until a replica deployment
+    /// swaps in the shared one through [`Self::with_cooldowns`] (plan 09
+    /// step 1).
+    cooldowns: Arc<dyn llm_proxy_engine::Cooldowns>,
     /// Sticky-session pins (plan 04 step 10), held by the state so every
     /// engine it builds reads and writes the same ones: a hot reload keeps
     /// the pins the serving engine made. A replica deployment replaces the
@@ -213,7 +216,7 @@ impl AppState {
             client_auth,
             config_source,
             admission_override: None,
-            cooldowns_override: None,
+            cooldowns: Arc::new(llm_proxy_engine::CooldownStore::new()),
             affinity: Arc::new(llm_proxy_engine::AffinityTable::default()),
             runtime_issued_keys: Arc::from(Vec::new()),
             engine: Arc::new(EngineSlot::default()),
@@ -304,12 +307,20 @@ impl AppState {
         self
     }
 
-    /// Replace the cooldown view with a replica-shared one (plan 09 step
-    /// 1).
+    /// Replace this process's cooldown store with a replica-shared one
+    /// (plan 09 step 1), so a cooldown one replica wrote rests the member
+    /// on every engine this state builds.
     #[must_use]
     pub fn with_cooldowns(mut self, cooldowns: Arc<dyn llm_proxy_engine::Cooldowns>) -> Self {
-        self.cooldowns_override = Some(cooldowns);
+        self.cooldowns = cooldowns;
         self
+    }
+
+    /// The cooldown store every engine this state builds rests providers
+    /// in, for a reader to list what is resting.
+    #[must_use]
+    pub fn cooldowns(&self) -> &Arc<dyn llm_proxy_engine::Cooldowns> {
+        &self.cooldowns
     }
 
     /// Replace the local pin table with a replica-shared one, so a pin made
@@ -468,11 +479,9 @@ impl AppState {
                 builder = builder.admission(Arc::new(admission));
             }
         }
-        if let Some(cooldowns) = self.cooldowns_override.clone() {
-            builder = builder.cooldowns(cooldowns);
-        }
-        // Always the state's own pins: a rebuilt engine must keep the
-        // sessions the last one pinned.
+        // Always the state's own cooldowns and pins: a rebuilt engine must
+        // keep the members the last one rested and the sessions it pinned.
+        builder = builder.cooldowns(Arc::clone(&self.cooldowns));
         builder = builder.affinity(Arc::clone(&self.affinity));
         // The opt-in response cache (plan 06): off by default, so with
         // no [server.cache] the engine keeps its store-nothing default.
@@ -548,6 +557,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm_proxy_storage::{AttemptOutcome, ProxyEvent, RecordingBus};
     use std::net::SocketAddr;
 
     fn make_app_config() -> AppConfig {
@@ -1147,7 +1157,6 @@ mod tests {
     #[tokio::test]
     async fn an_engine_rebuilt_by_the_state_keeps_the_sessions_pinned() {
         use llm_proxy_core::{AffinityConfig, PoolConfig, RetryConfig};
-        use llm_proxy_storage::{AttemptOutcome, EventBus, ProxyEvent, RecordingBus};
 
         let live = messages_member("live", cache_warm_upstream().await);
         // Port 9 refuses connections: the pool's first member never answers.
@@ -1197,8 +1206,10 @@ mod tests {
             .await
             .expect("served by live");
 
-        // A rebuilt engine's cooldowns start empty, so dead is its first
-        // candidate again: only the pin keeps the session on live.
+        // The state's store still rests dead. Ended there, as a successful
+        // probe would end it, dead is the rebuilt engine's first candidate
+        // again: only the pin keeps the session on live.
+        state.cooldowns().clear_provider("dead").await;
         let second = state
             .build_engine_from_parts(&registry, HashMap::new())
             .expect("the rebuilt engine builds");
@@ -1215,19 +1226,8 @@ mod tests {
             .await
             .expect("served by live");
 
-        let walked = |request_id: &str| -> Vec<(String, AttemptOutcome)> {
-            bus.snapshot()
-                .into_iter()
-                .filter_map(|event| match event {
-                    ProxyEvent::AttemptCompleted(row) if row.request_id == request_id => {
-                        Some((row.provider, row.outcome))
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
         assert_eq!(
-            walked("pinned-first"),
+            walked(&bus, "pinned-first"),
             [
                 ("dead".to_owned(), AttemptOutcome::Failed),
                 ("live".to_owned(), AttemptOutcome::Succeeded),
@@ -1235,17 +1235,121 @@ mod tests {
             "the first engine fails over to live, whose answer pins the session"
         );
         assert_eq!(
-            walked("pinned-again"),
+            walked(&bus, "pinned-again"),
             [("live".to_owned(), AttemptOutcome::Succeeded)],
             "the rebuilt engine goes straight to the pinned member"
         );
         assert_eq!(
-            walked("anonymous"),
+            walked(&bus, "anonymous"),
             [
                 ("dead".to_owned(), AttemptOutcome::Failed),
                 ("live".to_owned(), AttemptOutcome::Succeeded),
             ],
             "without a session the rebuilt engine takes the configured order"
+        );
+    }
+
+    /// Which members `request` tried, in order, and how each attempt ended.
+    fn walked(bus: &RecordingBus, request_id: &str) -> Vec<(String, AttemptOutcome)> {
+        bus.snapshot()
+            .into_iter()
+            .filter_map(|event| match event {
+                ProxyEvent::AttemptCompleted(row) if row.request_id == request_id => {
+                    Some((row.provider, row.outcome))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The hot reload builds its engine through
+    /// [`AppState::build_engine_from_parts_with_config`] and swaps it in. A
+    /// rebuilt engine rests members in the state's store, so a cooldown the
+    /// last engine wrote still holds.
+    #[tokio::test]
+    async fn a_rebuilt_engine_keeps_the_cooldowns_the_last_one_wrote() {
+        use llm_proxy_core::{PoolConfig, RetryConfig};
+        use llm_proxy_engine::CooldownReason;
+
+        let live = messages_member("live", cache_warm_upstream().await);
+        // Port 9 refuses connections: the member fails at once and rests
+        // for the pool's cooldown.
+        let dead = messages_member("dead", "http://127.0.0.1:9/v1/messages".to_owned());
+        let pool = PoolConfig {
+            name: "pooled".to_owned(),
+            members: vec!["dead".to_owned(), "live".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
+            retry: RetryConfig {
+                max_attempts: 1,
+                backoff: Duration::from_millis(5),
+                cooldown: Duration::from_secs(30),
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            affinity: Default::default(),
+            health: Default::default(),
+        };
+        let registry = ProviderRegistry::from_parts(vec![dead, live], vec![pool])
+            .expect("registry with pools");
+        let bus = Arc::new(RecordingBus::new());
+        let state = AppState::new(
+            make_app_config(),
+            registry,
+            ProviderAdapterRegistry::builtin(),
+            ProxyClient::new(),
+            make_build_info(),
+        )
+        .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
+        // The first engine serves from the state's slot, as the daemon's does.
+        let first = state.engine().expect("the engine builds");
+        first
+            .execute(session_request("pooled", None, "before-reload"))
+            .await
+            .expect("served by live");
+        let registry = state.providers();
+
+        let second = state
+            .build_engine_from_parts_with_config(&registry, HashMap::new(), &make_app_config())
+            .expect("the reloaded engine builds");
+        let previous = state
+            .swap_engine(Arc::clone(&second))
+            .expect("the serving engine is what a swap hands back");
+        assert!(
+            Arc::ptr_eq(&previous, &first),
+            "requests still holding the first engine finish on it"
+        );
+        state
+            .engine()
+            .expect("the engine slot holds the swapped-in engine")
+            .execute(session_request("pooled", None, "after-reload"))
+            .await
+            .expect("served by live");
+
+        assert_eq!(
+            walked(&bus, "before-reload"),
+            [
+                ("dead".to_owned(), AttemptOutcome::Failed),
+                ("live".to_owned(), AttemptOutcome::Succeeded),
+            ],
+            "the first engine finds dead down"
+        );
+        assert_eq!(
+            walked(&bus, "after-reload"),
+            [("live".to_owned(), AttemptOutcome::Succeeded)],
+            "the rebuilt engine skips the member the last one rested, without asking it"
+        );
+        let resting: Vec<(String, Option<CooldownReason>)> = state
+            .cooldowns()
+            .resting(time::OffsetDateTime::now_utc())
+            .await
+            .into_iter()
+            .map(|entry| (entry.provider, entry.reason))
+            .collect();
+        assert_eq!(
+            resting,
+            [("dead".to_owned(), Some(CooldownReason::UpstreamError))],
+            "the store a reader lists is the one both engines rested members in"
         );
     }
 
