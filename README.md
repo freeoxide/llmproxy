@@ -15,7 +15,7 @@ crates/llm-proxy-transport     HTTP egress, credentials, discovery
 crates/llm-proxy-engine        request lifecycle (no HTTP) + traits
 crates/llm-proxy-bridge        JSON surface the Python/Node bindings wrap
 crates/llm-proxy-storage       usage ledger
-crates/llm-proxy-api           read-only /usage API
+crates/llm-proxy-api           admin /usage API: queries and the reported-usage ingest
 crates/llm-proxy-server        axum routes and error mapping
 crates/llm-proxy-sdk           facade crate (published as llm-proxy-sdk)
 

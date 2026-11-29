@@ -8,11 +8,32 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
+use rusqlite::OptionalExtension;
 use rusqlite::types::Value as SqlValue;
 use serde::Serialize;
 use time::OffsetDateTime;
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The rows the proxy wrote about its own requests: a `source` that is NULL
+/// belongs to a row from before the column existed, or one the proxy has
+/// only received or failed, and reads as observed.
+const OBSERVED_ROWS: &str = "COALESCE(source, 'observed') = 'observed'";
+
+/// The columns of a request row as [`map_request_row`] reads them, by
+/// position. A new column goes at the end. `{now_ms}` stands for the query
+/// time, which [`columns_at`] fills in.
+const REQUEST_COLUMNS: &str = "request_id, received_at, completed_at, caller, provider, \
+     route_kind, client_protocol, streaming, model_requested, model_upstream, input_tokens, \
+     output_tokens, reasoning_tokens, cache_read_tokens, cache_creation_tokens, \
+     usage_provenance, cost_input, cost_output, cost_cache_creation, cost_cache_read, \
+     cost_reasoning, cost_total, stop_reason, error_kind, http_status, latency_ms, \
+     body_hash, cache_hit, COALESCE(received_at, completed_at) AS ts, \
+     CASE WHEN completed_at IS NULL THEN 'in_flight' \
+          WHEN error_kind IS NOT NULL THEN 'failed' \
+          ELSE 'completed' END AS state, \
+     CASE WHEN completed_at IS NULL THEN {now_ms} - received_at ELSE NULL END AS elapsed_ms, \
+     ttft_ms, cache_creation_1h_tokens, source";
 
 /// Ceiling on the number of rows one `/usage/requests` page may return.
 pub const MAX_PAGE_LIMIT: i64 = 1000;
@@ -69,6 +90,85 @@ impl GroupBy {
             Self::Caller => "caller",
         }
     }
+}
+
+/// Where a ledger row came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowSource {
+    /// The proxy wrote it about a request it handled.
+    Observed,
+    /// An app posted it for a call it made straight to a vendor.
+    Reported,
+}
+
+impl RowSource {
+    /// The spelling stored in the `source` column and served on a row.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::Reported => "reported",
+        }
+    }
+
+    /// The source a stored `source` value names. Nothing but `reported` is
+    /// reported, so a NULL from an older file is observed.
+    pub(crate) fn of_column(value: Option<&str>) -> Self {
+        match value {
+            Some("reported") => Self::Reported,
+            _ => Self::Observed,
+        }
+    }
+}
+
+/// Which rows a ledger query covers, by [`RowSource`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SourceFilter {
+    /// Only the rows the proxy wrote about its own requests.
+    #[default]
+    Observed,
+    /// Only the rows apps reported.
+    Reported,
+    /// Both kinds.
+    All,
+}
+
+impl SourceFilter {
+    /// The query-parameter spelling (`observed`, `reported`, `all`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "observed" => Some(Self::Observed),
+            "reported" => Some(Self::Reported),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+
+    /// The query-parameter spelling of this filter.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::Reported => "reported",
+            Self::All => "all",
+        }
+    }
+
+    /// The SQL that keeps the rows this filter covers, or `None` for every
+    /// row. Constant text, so it binds no parameter.
+    pub(crate) fn predicate(self) -> Option<&'static str> {
+        match self {
+            Self::Observed => Some(OBSERVED_ROWS),
+            Self::Reported => Some("source = 'reported'"),
+            Self::All => None,
+        }
+    }
+}
+
+/// ` AND ` and the SQL that keeps one kind of row; empty for both kinds.
+fn scope_sql(source: SourceFilter) -> String {
+    source
+        .predicate()
+        .map_or_else(String::new, |predicate| format!(" AND {predicate}"))
 }
 
 /// Token totals over a summary window.
@@ -190,6 +290,8 @@ pub struct RequestRow {
     /// measured at query time. `None` for settled rows (`latency_ms` is the
     /// settled fact there).
     pub elapsed_ms: Option<i64>,
+    /// Where the row came from.
+    pub source: RowSource,
 }
 
 /// One page of request rows plus the cursor for the next page.
@@ -268,6 +370,8 @@ pub struct RequestFilter {
     /// Cursor: `(received_at_ms, request_id)` of the last row of the
     /// previous page.
     pub cursor: Option<(i64, String)>,
+    /// Which rows the page covers by source: observed only, by default.
+    pub source: SourceFilter,
 }
 
 /// Read-only query interface over the SQLite usage ledger.
@@ -293,7 +397,14 @@ impl UsageReader {
         Self { path: path.into() }
     }
 
-    /// Aggregated usage grouped by `group` since `since_ms`.
+    /// Path of the backing database file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Aggregated usage grouped by `group` since `since_ms`, over the rows
+    /// `source` covers.
     ///
     /// # Errors
     ///
@@ -302,12 +413,13 @@ impl UsageReader {
         &self,
         since_ms: i64,
         group: GroupBy,
+        source: SourceFilter,
     ) -> Result<Vec<SummaryGroup>, UsageQueryError> {
         let path = self.path.clone();
-        run_blocking(move || summary_sync(&path, since_ms, group)).await
+        run_blocking(move || summary_sync(&path, since_ms, group, source)).await
     }
 
-    /// One page of request rows matching `filter`.
+    /// One page of the request rows matching `filter`.
     ///
     /// # Errors
     ///
@@ -317,7 +429,8 @@ impl UsageReader {
         run_blocking(move || requests_sync(&path, &filter)).await
     }
 
-    /// Per-caller totals.
+    /// Per-caller totals over the rows the proxy wrote: a reported caller
+    /// is a label an app chose, not a key.
     ///
     /// # Errors
     ///
@@ -373,9 +486,11 @@ fn summary_sync(
     path: &Path,
     since_ms: i64,
     group: GroupBy,
+    source: SourceFilter,
 ) -> Result<Vec<SummaryGroup>, UsageQueryError> {
     let conn = UsageReader::open(path)?;
     let key = group.column();
+    let scope = scope_sql(source);
     // Served copies (`cache_hit = 1`) count as requests and hits but never
     // as consumed tokens, cost or unpriced completions: their one upstream
     // call's usage and cost live on the row of the request that made it
@@ -402,7 +517,7 @@ fn summary_sync(
               ELSE SUM(CASE WHEN COALESCE(cache_hit, 0) = 0 \
                 THEN cache_creation_1h_tokens END) END \
          FROM requests \
-         WHERE COALESCE(received_at, completed_at) >= ?1 \
+         WHERE COALESCE(received_at, completed_at) >= ?1{scope} \
          GROUP BY {key} ORDER BY 2 DESC"
     );
     let mut groups: Vec<SummaryGroup> = Vec::new();
@@ -432,7 +547,7 @@ fn summary_sync(
     }
     // Only groups with at least one priced row get cost totals; a group of
     // unpriced rows keeps `cost: None` instead of a fabricated $0.
-    let costs = sum_costs_by_group(&conn, key, since_ms)?;
+    let costs = sum_costs_by_group(&conn, key, since_ms, source)?;
     for (group_key, total) in costs {
         if let Some(group_row) = groups.iter_mut().find(|g| g.key == group_key) {
             group_row.cost = Some(cost_totals_from(total));
@@ -445,12 +560,14 @@ fn sum_costs_by_group(
     conn: &Connection,
     key: &str,
     since_ms: i64,
+    source: SourceFilter,
 ) -> Result<HashMap<Option<String>, [rust_decimal::Decimal; 6]>, UsageQueryError> {
+    let scope = scope_sql(source);
     let sql = format!(
         "SELECT {key} AS k, cost_input, cost_output, cost_cache_read, \
          cost_cache_creation, cost_reasoning, cost_total \
          FROM requests \
-         WHERE COALESCE(received_at, completed_at) >= ?1 AND cost_total IS NOT NULL"
+         WHERE COALESCE(received_at, completed_at) >= ?1{scope} AND cost_total IS NOT NULL"
     );
     let mut sums: HashMap<Option<String>, [rust_decimal::Decimal; 6]> = HashMap::new();
     let mut stmt = conn.prepare(&sql)?;
@@ -510,6 +627,7 @@ fn map_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(RequestRow, i64
     let streaming: Option<i64> = row.get(7)?;
     let ttft_ms: Option<i64> = row.get(31)?;
     let cache_creation_1h: Option<i64> = row.get(32)?;
+    let source: Option<String> = row.get(33)?;
     let tokens = input.map(|input| TokenCounts {
         input,
         output: output.unwrap_or(0),
@@ -553,9 +671,30 @@ fn map_request_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(RequestRow, i64
         cache_hit: row.get::<_, Option<i64>>(27)?.map(|flag| flag != 0),
         state,
         elapsed_ms: row.get(30)?,
+        source: RowSource::of_column(source.as_deref()),
     };
     let ts: Option<i64> = row.get(28)?;
     Ok((row_out, ts.unwrap_or(i64::MIN)))
+}
+
+/// One request row by id, through the same columns [`requests_sync`] reads.
+pub(crate) fn request_by_id(
+    conn: &Connection,
+    request_id: &str,
+) -> rusqlite::Result<Option<RequestRow>> {
+    let sql = format!(
+        "SELECT {} FROM requests WHERE request_id = ?1",
+        columns_at(now_unix_millis())
+    );
+    let found = conn
+        .query_row(&sql, [request_id], map_request_row)
+        .optional()?;
+    Ok(found.map(|(row, _ts)| row))
+}
+
+/// [`REQUEST_COLUMNS`] with the query time filled in.
+fn columns_at(now_ms: i64) -> String {
+    REQUEST_COLUMNS.replace("{now_ms}", &now_ms.to_string())
 }
 
 fn requests_sync(path: &Path, filter: &RequestFilter) -> Result<RequestsPage, UsageQueryError> {
@@ -577,6 +716,9 @@ fn requests_sync(path: &Path, filter: &RequestFilter) -> Result<RequestsPage, Us
         clauses.push("provider = ?");
         params.push(SqlValue::Text(provider.clone()));
     }
+    if let Some(keeps) = filter.source.predicate() {
+        clauses.push(keeps);
+    }
     if let Some((cursor_ts, cursor_id)) = &filter.cursor {
         clauses.push(
             "(COALESCE(received_at, completed_at) < ? \
@@ -591,20 +733,9 @@ fn requests_sync(path: &Path, filter: &RequestFilter) -> Result<RequestsPage, Us
     } else {
         format!("WHERE {}", clauses.join(" AND "))
     };
-    // `map_request_row` reads the columns by position: a new column goes at
-    // the end of the list.
+    let columns = columns_at(now_ms);
     let sql = format!(
-        "SELECT request_id, received_at, completed_at, caller, provider, route_kind, \
-         client_protocol, streaming, model_requested, model_upstream, input_tokens, \
-         output_tokens, reasoning_tokens, cache_read_tokens, cache_creation_tokens, \
-         usage_provenance, cost_input, cost_output, cost_cache_creation, cost_cache_read, \
-         cost_reasoning, cost_total, stop_reason, error_kind, http_status, latency_ms, \
-         body_hash, cache_hit, COALESCE(received_at, completed_at) AS ts, \
-         CASE WHEN completed_at IS NULL THEN 'in_flight' \
-              WHEN error_kind IS NOT NULL THEN 'failed' \
-              ELSE 'completed' END AS state, \
-         CASE WHEN completed_at IS NULL THEN {now_ms} - received_at ELSE NULL END AS elapsed_ms, \
-         ttft_ms, cache_creation_1h_tokens \
+        "SELECT {columns} \
          FROM requests {where_sql} \
          ORDER BY ts DESC, request_id DESC \
          LIMIT ?"
@@ -643,9 +774,10 @@ fn spend_since_sync(path: &Path, since_ms: i64) -> Result<Vec<CallerModelUsage>,
         .map(|(index, _)| format!("?{}", index + 2))
         .collect::<Vec<_>>()
         .join(", ");
+    // A reported row was never admitted here, so it rebuilds no window.
     let admitted = format!(
         "COALESCE(received_at, completed_at) >= ?1 AND COALESCE(cache_hit, 0) = 0 \
-         AND (error_kind IS NULL OR error_kind NOT IN ({refused}))"
+         AND (error_kind IS NULL OR error_kind NOT IN ({refused})) AND {OBSERVED_ROWS}"
     );
     let mut params = vec![SqlValue::Integer(since_ms)];
     params.extend(
@@ -718,12 +850,12 @@ fn spend_since_sync(path: &Path, since_ms: i64) -> Result<Vec<CallerModelUsage>,
 
 fn callers_sync(path: &Path) -> Result<Vec<CallerSummary>, UsageQueryError> {
     let conn = UsageReader::open(path)?;
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT caller, COUNT(*), \
          SUM(CASE WHEN error_kind IS NOT NULL THEN 1 ELSE 0 END), \
          MAX(COALESCE(received_at, completed_at)) \
-         FROM requests GROUP BY caller ORDER BY 4 DESC NULLS LAST",
-    )?;
+         FROM requests WHERE {OBSERVED_ROWS} GROUP BY caller ORDER BY 4 DESC NULLS LAST",
+    ))?;
     let rows = stmt.query_map([], |row| {
         Ok(CallerSummary {
             caller: row.get(0)?,

@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, FromRequest, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -16,24 +17,29 @@ use tower_http::trace::TraceLayer;
 
 use crate::auth::{AdminAuth, require_admin};
 use llm_proxy_engine::{CooldownReason, Cooldowns};
-use llm_proxy_storage::{GroupBy, MAX_PAGE_LIMIT, RequestFilter, UsageReader, now_unix_millis};
+use llm_proxy_storage::{
+    GroupBy, IngestOutcome, MAX_PAGE_LIMIT, MAX_REPORTED_BODY_BYTES, ReportedUsage, RequestFilter,
+    SourceFilter, UsageIngest, UsageReader, now_unix_millis,
+};
 
 const DEFAULT_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 #[derive(Clone, Debug)]
 pub(crate) struct UsageState {
     pub(crate) reader: UsageReader,
+    pub(crate) ingest: UsageIngest,
     pub(crate) admin: AdminAuth,
     pub(crate) metrics: Option<Arc<llm_proxy_core::Metrics>>,
     pub(crate) cooldowns: Option<Arc<dyn Cooldowns>>,
 }
 
-/// Read-only, admin-authenticated `/usage` query surface over the usage
-/// ledger: every route is a `GET` behind the admin bearer token, and no
-/// response carries request bodies. With metrics attached, the same surface
-/// also serves `/metrics` (Prometheus exposition of the runtime counters,
-/// plan 07 step 7) behind the same token; with a cooldown store attached,
-/// `/usage/cooldowns`.
+/// Admin-authenticated `/usage` surface over the usage ledger, behind the
+/// admin bearer token, and no response carries request bodies. The queries
+/// are `GET`s; the one route that writes is `POST /usage/requests`, which
+/// takes usage an app reports for calls it made straight to a vendor (ids,
+/// counts and costs only). With metrics attached, the same surface also
+/// serves `/metrics` (Prometheus exposition, plan 07 step 7) behind the same
+/// token; with a cooldown store attached, `/usage/cooldowns`.
 #[derive(Debug)]
 pub struct UsageApi {
     state: UsageState,
@@ -44,9 +50,11 @@ impl UsageApi {
     /// `admin_token`.
     #[must_use]
     pub fn new(db_path: impl Into<PathBuf>, admin_token: &str) -> Self {
+        let db_path = db_path.into();
         Self {
             state: UsageState {
-                reader: UsageReader::new(db_path),
+                reader: UsageReader::new(db_path.clone()),
+                ingest: UsageIngest::new(db_path),
                 admin: AdminAuth::new(admin_token),
                 metrics: None,
                 cooldowns: None,
@@ -77,7 +85,12 @@ impl UsageApi {
         let state = self.state;
         let mut routes = axum::Router::new()
             .route("/usage/summary", get(summary))
-            .route("/usage/requests", get(requests))
+            .route(
+                "/usage/requests",
+                get(requests)
+                    .post(ingest)
+                    .layer(DefaultBodyLimit::max(MAX_REPORTED_BODY_BYTES)),
+            )
             .route("/usage/keys", get(keys));
         if state.metrics.is_some() {
             routes = routes.route("/metrics", get(prometheus_metrics));
@@ -187,6 +200,12 @@ async fn cooldowns(State(state): State<UsageState>) -> Result<Json<CooldownsBody
 pub(crate) enum UsageApiError {
     InvalidParam(String),
     Query(llm_proxy_storage::UsageQueryError),
+    /// A post's body is over the ingest limit.
+    PayloadTooLarge,
+    /// A post did not say its body is JSON.
+    UnsupportedMediaType,
+    /// Writing reported usage to the ledger failed.
+    Ingest(llm_proxy_storage::StorageError),
 }
 
 #[derive(Serialize)]
@@ -200,31 +219,49 @@ struct ErrorDetail {
     message: String,
 }
 
+fn error_response(status: StatusCode, r#type: &'static str, message: String) -> Response {
+    (
+        status,
+        Json(ErrorBody {
+            error: ErrorDetail { r#type, message },
+        }),
+    )
+        .into_response()
+}
+
 impl IntoResponse for UsageApiError {
     fn into_response(self) -> Response {
         match self {
-            Self::InvalidParam(message) => (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorBody {
-                    error: ErrorDetail {
-                        r#type: "invalid_request",
-                        message,
-                    },
-                }),
-            )
-                .into_response(),
+            Self::InvalidParam(message) => {
+                error_response(StatusCode::BAD_REQUEST, "invalid_request", message)
+            }
             Self::Query(error) => {
                 tracing::error!(error = %error, "usage ledger query failed");
-                (
+                error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorBody {
-                        error: ErrorDetail {
-                            r#type: "internal_error",
-                            message: "usage ledger query failed".to_owned(),
-                        },
-                    }),
+                    "internal_error",
+                    "usage ledger query failed".to_owned(),
                 )
-                    .into_response()
+            }
+            Self::PayloadTooLarge => error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!("the body is over {MAX_REPORTED_BODY_BYTES} bytes"),
+            ),
+            Self::UnsupportedMediaType => error_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                "send the records as JSON, with Content-Type: application/json".to_owned(),
+            ),
+            // The body is not logged: only the ledger's error is, and it
+            // names a file, a statement or a lock, never a record.
+            Self::Ingest(error) => {
+                tracing::error!(error = %error, "usage ledger write failed");
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "usage ledger write failed".to_owned(),
+                )
             }
         }
     }
@@ -234,6 +271,7 @@ impl IntoResponse for UsageApiError {
 struct SummaryParams {
     window: Option<String>,
     group_by: Option<String>,
+    source: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -242,6 +280,19 @@ struct SummaryBody {
     until_ms: i64,
     group_by: &'static str,
     groups: Vec<llm_proxy_storage::SummaryGroup>,
+}
+
+/// The `source` query parameter: which rows a view covers, observed only by
+/// default.
+fn parse_source(raw: Option<&str>) -> Result<SourceFilter, UsageApiError> {
+    match raw {
+        None => Ok(SourceFilter::Observed),
+        Some(raw) => SourceFilter::parse(raw).ok_or_else(|| {
+            UsageApiError::InvalidParam(format!(
+                "source must be one of observed, reported, all; got {raw:?}"
+            ))
+        }),
+    }
 }
 
 async fn summary(
@@ -276,7 +327,7 @@ async fn summary(
     };
     let groups = state
         .reader
-        .summary(since_ms, group)
+        .summary(since_ms, group, parse_source(params.source.as_deref())?)
         .await
         .map_err(UsageApiError::Query)?;
     Ok(Json(SummaryBody {
@@ -294,6 +345,7 @@ struct RequestsParams {
     provider: Option<String>,
     limit: Option<i64>,
     cursor: Option<String>,
+    source: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -373,6 +425,7 @@ async fn requests(
             provider: params.provider,
             limit,
             cursor,
+            source: parse_source(params.source.as_deref())?,
         })
         .await
         .map_err(UsageApiError::Query)?;
@@ -380,6 +433,63 @@ async fn requests(
         rows: page.rows,
         next_cursor: page.next_cursor,
     }))
+}
+
+#[derive(Serialize)]
+struct IngestBody {
+    results: Vec<IngestOutcome>,
+}
+
+/// Whether the request says its body is JSON: `application/json`, or a type
+/// ending in `+json`, in either case and with any parameters.
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .is_some_and(|essence| essence == "application/json" || essence.ends_with("+json"))
+}
+
+/// `POST /usage/requests`: usage an app reports for calls it made straight
+/// to a vendor, in one bounded batch. The body is read whole and checked
+/// before anything is written, so one bad record refuses the batch and the
+/// answer names that record and its field, never a byte of the body.
+async fn ingest(
+    State(state): State<UsageState>,
+    req: axum::extract::Request,
+) -> Result<Json<IngestBody>, UsageApiError> {
+    if !is_json_content_type(req.headers()) {
+        return Err(UsageApiError::UnsupportedMediaType);
+    }
+    // The body is read whole under the route's limit, and a refusal to
+    // read it is answered in this surface's error shape, not the
+    // extractor's plain text.
+    let body = match Bytes::from_request(req, &state).await {
+        Ok(body) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return Err(UsageApiError::PayloadTooLarge);
+        }
+        Err(_) => {
+            return Err(UsageApiError::InvalidParam(
+                "the body could not be read".to_owned(),
+            ));
+        }
+    };
+    let records = ReportedUsage::parse_batch(&body, OffsetDateTime::now_utc())
+        .map_err(|invalid| UsageApiError::InvalidParam(invalid.to_string()))?;
+    let results = state
+        .ingest
+        .ingest(&records)
+        .await
+        .map_err(UsageApiError::Ingest)?;
+    Ok(Json(IngestBody { results }))
 }
 
 #[derive(Serialize)]

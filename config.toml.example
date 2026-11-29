@@ -24,7 +24,7 @@ rate_limit_rpm = 100
 # trusted reverse proxy that overwrites these headers.
 trust_forwarded_headers = false
 server_name = "llm-proxy"
-# Dedicated listener for the read-only admin /usage API. Only read when
+# Dedicated listener for the admin /usage API. Only read when
 # [auth.admin] is configured. Defaults to "127.0.0.1" on the port after
 # `bind` (loopback-only); set it explicitly to point at a tunnel interface
 # or a different port. Must differ from `bind`.
@@ -70,8 +70,8 @@ margin_tokens = 512
 # Metrics export (plan 07). The proxy's counters (requests, streams,
 # failures, upstream calls, rate limits, cache hits, cancellations,
 # latency quantiles, per-provider-model counts) are always kept in
-# process. The read-only admin listener serves them at /metrics in
-# Prometheus text format behind the admin token; this section adds an
+# process. The admin listener serves them at /metrics in Prometheus
+# text format behind the admin token; this section adds an
 # opt-in OTLP push to a collector.
 # [server.metrics.otlp]
 # endpoint = "http://127.0.0.1:4318/v1/metrics"

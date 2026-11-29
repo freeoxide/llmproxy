@@ -1,17 +1,20 @@
 //! The admin REST routes and their JSON handlers (shared verbatim with
 //! the MCP tools): key management, the sanitized config view, and the
-//! read-only usage views over the ledger. `/usage/cooldowns` reads the
+//! usage views over the ledger, which take one write: `POST
+//! /usage/requests`, for usage an app reports. `/usage/cooldowns` reads the
 //! cooldown store.
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use llm_proxy_engine::CooldownReason;
+use llm_proxy_storage::{MAX_REPORTED_BODY_BYTES, ReportedUsage, SourceFilter, UsageIngest};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -41,7 +44,12 @@ pub(crate) fn router(surface: AdminSurface) -> Router {
         .route("/keys/{key_id}/revoke", post(revoke_key))
         .route("/config", get(get_config))
         .route("/usage/summary", get(usage_summary))
-        .route("/usage/requests", get(usage_requests))
+        .route(
+            "/usage/requests",
+            get(usage_requests)
+                .post(usage_ingest)
+                .layer(DefaultBodyLimit::max(MAX_REPORTED_BODY_BYTES)),
+        )
         .route("/usage/keys", get(usage_keys))
         .route("/mcp", post(mcp::endpoint));
     if has_cooldowns {
@@ -126,6 +134,15 @@ impl AdminActionError {
     pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+
+    /// A refusal with a status of its own, as a body that is too large or
+    /// not JSON earns.
+    pub(crate) fn refused(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
             message: message.into(),
         }
     }
@@ -237,9 +254,12 @@ pub(crate) async fn usage_summary_json(
     })?;
     let until_ms = now_unix_millis();
     let since_ms = until_ms.saturating_sub(i64::try_from(parsed.as_millis()).unwrap_or(i64::MAX));
-    let groups = reader.summary(since_ms, group).await.map_err(|error| {
-        AdminActionError::internal(format!("the usage ledger query failed: {error}"))
-    })?;
+    let groups = reader
+        .summary(since_ms, group, SourceFilter::Observed)
+        .await
+        .map_err(|error| {
+            AdminActionError::internal(format!("the usage ledger query failed: {error}"))
+        })?;
     serde_json::to_value(json!({
         "since_ms": since_ms,
         "until_ms": until_ms,
@@ -289,6 +309,19 @@ async fn usage_requests(
             "limit must be between 1 and {MAX_PAGE_LIMIT}, got {limit}"
         ));
     }
+    // Observed rows only unless asked otherwise: a reported caller is a
+    // label an app chose, not a key.
+    let source = match params.get("source") {
+        None => SourceFilter::Observed,
+        Some(raw) => match SourceFilter::parse(raw) {
+            Some(source) => source,
+            None => {
+                return action_error(AdminActionError::invalid(format!(
+                    "source must be one of observed, reported, all; got {raw:?}"
+                )));
+            }
+        },
+    };
     let page = reader
         .requests(RequestFilter {
             since_ms: None,
@@ -296,6 +329,7 @@ async fn usage_requests(
             provider: params.get("provider").cloned(),
             limit,
             cursor: None,
+            source,
         })
         .await;
     match page {
@@ -306,6 +340,67 @@ async fn usage_requests(
             .into_response(),
         Err(error) => admin_error(format!("the usage ledger query failed: {error}")),
     }
+}
+
+/// Whether the request says its body is JSON: `application/json`, or a type
+/// ending in `+json`, in either case and with any parameters.
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .is_some_and(|essence| essence == "application/json" || essence.ends_with("+json"))
+}
+
+/// `POST /usage/requests` answers what the `/usage` API's route answers:
+/// for each reported record, whether it was stored, or the row that already
+/// held its id.
+async fn usage_ingest(State(state): State<AdminState>, req: axum::extract::Request) -> Response {
+    match ingest_reported(&state, req).await {
+        Ok(body) => (StatusCode::OK, axum::Json(body)).into_response(),
+        Err(error) => action_error(error),
+    }
+}
+
+async fn ingest_reported(
+    state: &AdminState,
+    req: axum::extract::Request,
+) -> Result<Value, AdminActionError> {
+    let reader = state.surface.usage_ref().ok_or_else(|| {
+        AdminActionError::internal("no usage views were attached to this surface")
+    })?;
+    if !is_json_content_type(req.headers()) {
+        return Err(AdminActionError::refused(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "send the records as JSON, with Content-Type: application/json",
+        ));
+    }
+    let body = Bytes::from_request(req, state).await.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            AdminActionError::refused(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("the body is over {MAX_REPORTED_BODY_BYTES} bytes"),
+            )
+        } else {
+            AdminActionError::invalid("the body could not be read")
+        }
+    })?;
+    let records = ReportedUsage::parse_batch(&body, OffsetDateTime::now_utc())
+        .map_err(|invalid| AdminActionError::invalid(invalid.to_string()))?;
+    let results = UsageIngest::new(reader.path())
+        .ingest(&records)
+        .await
+        .map_err(|error| {
+            AdminActionError::internal(format!("the usage ledger write failed: {error}"))
+        })?;
+    Ok(json!({ "results": results }))
 }
 
 async fn usage_keys(State(state): State<AdminState>) -> Response {

@@ -39,10 +39,12 @@ pub fn build_router(state: AppState) -> Router {
 /// Build the admin `/usage` router behind the `[auth.admin]` token.
 ///
 /// Returns `None` when no `[auth.admin]` token or `[storage]` is configured
-/// or the `admin` cargo feature is off; every route is a read-only `GET`.
-/// With metrics attached the same surface serves `/metrics` (Prometheus
-/// exposition, plan 07 step 7) behind the same token. `/usage/cooldowns`
-/// lists what the state's cooldown store is resting, why, and until when.
+/// or the `admin` cargo feature is off. The queries are `GET`s; the one
+/// route that writes is `POST /usage/requests`, which takes usage an app
+/// reports for calls it made straight to a vendor. With metrics attached
+/// the same surface serves `/metrics` (Prometheus exposition, plan 07 step
+/// 7) behind the same token. `/usage/cooldowns` lists what the state's
+/// cooldown store is resting, why, and until when.
 #[must_use = "the Router must be used with a server"]
 pub fn admin_router(state: &AppState) -> Option<Router> {
     #[cfg(feature = "admin")]

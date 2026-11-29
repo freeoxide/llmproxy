@@ -15,6 +15,7 @@ What the proxy stores, where, and for how long. Prompts and responses are
 | Caller identity | Key id or `"anonymous"`, on ledger rows | with the row | with the row |
 | Session id | The `x-claude-code-session-id` header or the request's `metadata.user_id`, on the ledger row of each request that carries either | with the row | with the row |
 | Session pins | Session id, pool member, the time of the member's last answer and the cache token count it reported; only for a pool with `affinity.sticky = true` | In process memory, at most 4096, oldest dropped first; nothing on disk | Until dropped; kept across a hot reload, gone at a restart |
+| Reported usage rows (calls an app made straight to a vendor) | When an app posts them to `POST /usage/requests` under the admin token: request id, provider and model names, an optional caller label, timestamps, token counts and costs. Never prompt or response content, and no body digest | SQLite (`usage.db`), marked reported. Under `[replica]` they stay in that local file: the shared usage stream does not carry them | with the row |
 
 The ledger never carries prompt or response content: rows hold digests,
 token counts, costs, model names, error kinds and the session id the client
@@ -24,7 +25,9 @@ asserts that no recorded row contains prompt or response text.
 
 A key's budget windows (`[[auth.clients.<id>.windows]]`) are rebuilt from
 these rows when the daemon starts, so a week or month window outlives a
-restart. Without `[storage]` they start empty.
+restart. Without `[storage]` they start empty. Reported rows are left out
+of that rebuild and of the default `/usage` views; `/usage/requests` and
+`/usage/summary` list them with `?source=reported` or `?source=all`.
 
 ## Opt-in stores
 

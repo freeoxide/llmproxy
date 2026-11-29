@@ -12,7 +12,8 @@ categories.workspace = true
 
 [features]
 default = []
-# Mounts the read-only admin /usage API (requires the SQLite ledger stack).
+# Mounts the admin /usage API, its queries and the reported-usage ingest
+# (requires the SQLite ledger stack).
 admin = ["dep:llm-proxy-api", "llm-proxy-storage/sqlite"]
 # The semantic response cache (plan 09 step 5): wires
 # [server.semantic_cache] into the engine.

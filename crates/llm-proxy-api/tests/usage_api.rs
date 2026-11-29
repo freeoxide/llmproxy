@@ -1040,6 +1040,388 @@ mod in_flight_visibility {
 }
 
 #[cfg(test)]
+mod reported_ingest {
+    use super::tests::{ADMIN_TOKEN, app_for, seed};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    const ALL: &str = "/usage/requests?source=all&limit=1000";
+
+    /// One reported call for `id`: from `reported-app` to `anthropic`,
+    /// costing 0.0076 in all, received at `received` and done four seconds
+    /// later.
+    fn record_at(id: &str, received: time::OffsetDateTime) -> Value {
+        let rfc3339 = time::format_description::well_known::Rfc3339;
+        json!({
+            "request_id": id,
+            "provider": "anthropic",
+            "model": "claude-sonnet-4-6",
+            "caller": "reported-app",
+            "streaming": true,
+            "received_at": received.format(&rfc3339).expect("RFC 3339"),
+            "completed_at": (received + time::Duration::seconds(4))
+                .format(&rfc3339)
+                .expect("RFC 3339"),
+            "tokens": {
+                "input_tokens": 1200,
+                "output_tokens": 300,
+                "cache_read_tokens": 1000,
+            },
+            "cost": {
+                "input": "0.003",
+                "output": "0.0045",
+                "cache_read": "0.0001",
+                "total": "0.0076",
+            },
+        })
+    }
+
+    /// A reported call from long before the ledger's rows: it lists after
+    /// every row the proxy wrote.
+    fn record(id: &str) -> Value {
+        record_at(id, old())
+    }
+
+    fn old() -> time::OffsetDateTime {
+        time::OffsetDateTime::parse(
+            "2026-11-01T10:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .expect("a fixed instant")
+    }
+
+    /// A reported call from ten minutes ago, inside a default summary window.
+    fn recent(id: &str) -> Value {
+        record_at(
+            id,
+            time::OffsetDateTime::now_utc() - time::Duration::minutes(10),
+        )
+    }
+
+    fn post_body(records: &[Value]) -> Vec<u8> {
+        serde_json::to_vec(&json!({ "records": records })).expect("serializes")
+    }
+
+    fn admin_get(uri: &str) -> Request<Body> {
+        Request::builder()
+            .uri(uri)
+            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .body(Body::empty())
+            .expect("request builds")
+    }
+
+    async fn send(app: axum::Router, request: Request<Body>) -> (StatusCode, Value) {
+        let response = app.oneshot(request).await.expect("oneshot");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json = serde_json::from_slice(&bytes).expect("every answer is JSON");
+        (status, json)
+    }
+
+    /// A post of `body` to `/usage/requests` with the admin token.
+    fn post(content_type: Option<&str>, body: Vec<u8>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/usage/requests")
+            .header("authorization", format!("Bearer {ADMIN_TOKEN}"));
+        if let Some(content_type) = content_type {
+            builder = builder.header(header::CONTENT_TYPE, content_type);
+        }
+        builder.body(Body::from(body)).expect("request builds")
+    }
+
+    /// Posts `records` as JSON and returns the status and the answer.
+    async fn post_json(app: axum::Router, records: &[Value]) -> (StatusCode, Value) {
+        let request = post(Some("application/json"), post_body(records));
+        send(app, request).await
+    }
+
+    async fn get(app: axum::Router, uri: &str) -> Value {
+        let (status, body) = send(app, admin_get(uri)).await;
+        assert_eq!(status, StatusCode::OK, "GET {uri}: {body}");
+        body
+    }
+
+    /// The request ids a `/usage/requests` page lists, in its order.
+    fn ids(page: &Value) -> Vec<String> {
+        page["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["request_id"].as_str().expect("an id").to_owned())
+            .collect()
+    }
+
+    /// The row a `/usage/requests` page lists for `id`.
+    fn row<'a>(page: &'a Value, id: &str) -> &'a Value {
+        page["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["request_id"] == id)
+            .unwrap_or_else(|| panic!("{id} is not listed: {page}"))
+    }
+
+    #[tokio::test]
+    async fn a_reported_call_is_stored_and_the_default_views_answer_as_they_did() {
+        let ledger = seed().await;
+        let app = app_for(&ledger.path);
+        let requests_before = get(app.clone(), "/usage/requests?limit=1000").await;
+        let summary_before = get(app.clone(), "/usage/summary?group_by=provider").await;
+        let keys_before = get(app.clone(), "/usage/keys").await;
+        let observed = ids(&requests_before);
+
+        let request = post(
+            Some("application/json; charset=utf-8"),
+            post_body(&[record("rep-1"), record("rep-2")]),
+        );
+        let (status, body) = send(app.clone(), request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({ "results": [
+                { "status": "stored", "request_id": "rep-1" },
+                { "status": "stored", "request_id": "rep-2" },
+            ] })
+        );
+
+        assert_eq!(
+            get(app.clone(), "/usage/requests?limit=1000").await,
+            requests_before,
+            "the default listing is what it was"
+        );
+        assert_eq!(
+            get(app.clone(), "/usage/summary?group_by=provider").await["groups"],
+            summary_before["groups"],
+            "and so is the default summary"
+        );
+        assert_eq!(
+            get(app.clone(), "/usage/keys").await,
+            keys_before,
+            "/usage/keys lists keys only: a reported caller is a label"
+        );
+        assert_eq!(
+            get(app.clone(), "/usage/keys?source=reported").await,
+            keys_before,
+            "and takes no source parameter"
+        );
+
+        let reported = get(app.clone(), "/usage/requests?source=reported").await;
+        assert_eq!(ids(&reported), ["rep-2", "rep-1"]);
+        for row in reported["rows"].as_array().expect("rows") {
+            assert_eq!(row["source"], "reported");
+            assert_eq!(row["route_kind"], "reported");
+            assert_eq!(row["caller"], "reported-app");
+            assert_eq!(
+                row["body_hash"],
+                Value::Null,
+                "no digest: there was no body"
+            );
+            assert_eq!(row["tokens"]["input"], 1200);
+            assert_eq!(row["cost"]["total"], "0.0076");
+        }
+        let mut every = observed;
+        every.extend(["rep-2".to_owned(), "rep-1".to_owned()]);
+        assert_eq!(
+            ids(&get(app, ALL).await),
+            every,
+            "`all` lists both kinds, the proxy's own rows first as the newer"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_summary_takes_a_source_and_a_replay_answers_duplicate() {
+        let ledger = seed().await;
+        let app = app_for(&ledger.path);
+        let groups_before = get(app.clone(), "/usage/summary?group_by=provider").await;
+        let (status, body) = post_json(app.clone(), &[recent("rep-1"), recent("rep-2")]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows_before = ids(&get(app.clone(), ALL).await);
+
+        let groups = &get(
+            app.clone(),
+            "/usage/summary?source=reported&group_by=provider",
+        )
+        .await["groups"];
+        assert_eq!(groups.as_array().expect("groups").len(), 1);
+        assert_eq!(groups[0]["key"], "anthropic");
+        assert_eq!(groups[0]["requests"], 2);
+        assert_eq!(groups[0]["tokens"]["input"], 2400);
+        assert_eq!(groups[0]["cost"]["total"], "0.0152");
+        let every = get(app.clone(), "/usage/summary?source=all").await;
+        assert_eq!(
+            every["groups"].as_array().expect("groups").len(),
+            groups_before["groups"].as_array().expect("groups").len() + 1,
+            "`all` adds the reported provider's group to the rest"
+        );
+
+        let (status, replay) = post_json(app.clone(), &[recent("rep-1")]).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["results"][0]["status"], "duplicate");
+        assert_eq!(replay["results"][0]["existing"]["source"], "reported");
+        assert_eq!(replay["results"][0]["existing"]["tokens"]["input"], 1200);
+        assert_eq!(
+            ids(&get(app, ALL).await),
+            rows_before,
+            "a replay adds no row"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_that_is_not_one_of_the_three_is_refused() {
+        let ledger = seed().await;
+        let app = app_for(&ledger.path);
+        for uri in [
+            "/usage/requests?source=both",
+            "/usage/summary?source=reported,observed",
+        ] {
+            let (status, body) = send(app.clone(), admin_get(uri)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("source"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_posts_of_one_new_id_at_the_same_time_store_it_once() {
+        let ledger = seed().await;
+        let app = app_for(&ledger.path);
+        let shared = [record("shared")];
+        let (first, second) = tokio::join!(
+            post_json(app.clone(), &shared),
+            post_json(app.clone(), &shared),
+        );
+        assert_eq!((first.0, second.0), (StatusCode::OK, StatusCode::OK));
+        let mut statuses = [
+            first.1["results"][0]["status"].as_str().expect("a status"),
+            second.1["results"][0]["status"].as_str().expect("a status"),
+        ];
+        statuses.sort_unstable();
+        assert_eq!(statuses, ["duplicate", "stored"]);
+        assert_eq!(
+            ids(&get(app, "/usage/requests?source=reported").await),
+            ["shared"]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_id_the_proxy_already_wrote_is_a_conflict_and_the_row_stays_the_proxys() {
+        let ledger = seed().await;
+        let app = app_for(&ledger.path);
+        let (status, body) = post_json(app.clone(), &[record("req-1")]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["results"][0]["status"], "conflict");
+        assert_eq!(body["results"][0]["existing"]["source"], "observed");
+        assert_eq!(body["results"][0]["existing"]["provider"], "prov-a");
+        let after = get(app, "/usage/requests?provider=prov-a").await;
+        assert_eq!(row(&after, "req-1")["source"], "observed");
+        assert_eq!(row(&after, "req-1")["tokens"]["input"], 100);
+    }
+
+    #[tokio::test]
+    async fn one_bad_record_refuses_the_whole_post_and_nothing_is_stored() {
+        let ledger = seed().await;
+        let app = app_for(&ledger.path);
+        let rows_before = ids(&get(app.clone(), ALL).await);
+        let mut float_cost = record("bad");
+        float_cost["cost"]["total"] = json!(0.0076);
+        let mut short_total = record("bad");
+        short_total["cost"]["total"] = json!("0.0075");
+        let mut early = record("bad");
+        early["completed_at"] = json!("2026-11-01T09:59:59Z");
+        let mut over = record("bad");
+        over["tokens"]["input_tokens"] = json!(2_147_483_648_i64);
+        let full: Vec<Value> = (0..501)
+            .map(|index| record(&format!("r-{index}")))
+            .collect();
+        let cases = [
+            (
+                vec![record("good"), float_cost],
+                "records[1].cost.total: must be a non-negative decimal string",
+            ),
+            (
+                vec![record("good"), short_total],
+                "records[1].cost.total: must equal the sum of the cost's parts",
+            ),
+            (
+                vec![record("good"), early],
+                "records[1].completed_at: is before received_at",
+            ),
+            (
+                vec![record("good"), over],
+                "records[1].tokens.input_tokens: must be at most 2147483647",
+            ),
+            (full, "records: has more than 500 records"),
+        ];
+        for (records, expected) in cases {
+            let (status, answer) = post_json(app.clone(), &records).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+            assert_eq!(answer["error"]["type"], "invalid_request");
+            let message = answer["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(expected), "{message}");
+        }
+        assert_eq!(
+            ids(&get(app.clone(), ALL).await),
+            rows_before,
+            "the good records in front of the bad ones were not stored either"
+        );
+        let (status, stored) = post_json(app, &[record("good")]).await;
+        assert_eq!(
+            (status, stored["results"][0]["status"].as_str()),
+            (StatusCode::OK, Some("stored")),
+            "the ledger still takes what is well formed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_post_that_is_not_json_or_too_big_is_refused_before_it_is_read() {
+        let ledger = seed().await;
+        let app = app_for(&ledger.path);
+        let too_big = vec![b' '; llm_proxy_storage::MAX_REPORTED_BODY_BYTES + 1];
+        let cases = [
+            (
+                Some("text/plain"),
+                b"{}".to_vec(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+            ),
+            (
+                None,
+                b"{}".to_vec(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+            ),
+            (
+                Some("application/json"),
+                too_big,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+            ),
+            (
+                Some("application/json"),
+                Vec::new(),
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+            ),
+        ];
+        for (content_type, body, status, kind) in cases {
+            let request = post(content_type, body);
+            let (got, answer) = send(app.clone(), request).await;
+            assert_eq!(got, status, "{answer}");
+            assert_eq!(answer["error"]["type"], kind, "{answer}");
+        }
+        let empty = send(app, post(Some("application/json"), Vec::new()))
+            .await
+            .1;
+        assert_eq!(empty["error"]["message"], "body: is not JSON");
+    }
+}
+
+#[cfg(test)]
 mod cooldowns_route {
     use super::tests::{ADMIN_TOKEN, app_for, seed};
     use axum::body::Body;

@@ -16,6 +16,7 @@ const DEFAULT_CHANNEL_CAPACITY: usize = 1024;
 const WRITE_BATCH_MAX: usize = 256;
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const WAL_SWITCH_RETRY: Duration = Duration::from_millis(20);
 
 /// Errors from the SQLite usage ledger.
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +40,9 @@ pub enum StorageError {
     /// A write or retention operation on an open ledger failed.
     #[error("usage ledger operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// The blocking task that writes reported usage failed to join.
+    #[error("usage ledger write task failed: {0}")]
+    Task(String),
 }
 
 /// Retention bounds applied to the ledger on a timer.
@@ -150,7 +154,8 @@ CREATE TABLE IF NOT EXISTS requests (
     credential_id         TEXT,
     cache_hit             INTEGER,
     ttft_ms               INTEGER,
-    cache_creation_1h_tokens INTEGER
+    cache_creation_1h_tokens INTEGER,
+    source                TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_requests_timestamp
     ON requests (received_at);
@@ -188,22 +193,63 @@ const REQUESTS_COLUMNS_ADDED: &[(&str, &str)] = &[
     ("cache_hit", "INTEGER"),
     ("ttft_ms", "INTEGER"),
     ("cache_creation_1h_tokens", "INTEGER"),
+    ("source", "TEXT"),
 ];
 
-fn open_connection(path: &Path) -> Result<Connection, StorageError> {
+/// Creates the ledger's parent directory, as every writer does before it
+/// opens the file.
+pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), StorageError> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent).map_err(|source| StorageError::CreateDir {
+                path: parent.display().to_string(),
+                source,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Opens the ledger read-write, creating it and bringing an older file up to
+/// the current schema. [`migrate_schema`] takes an immediate transaction, so
+/// writers that share one file add a column once between them.
+pub(crate) fn open_connection(path: &Path) -> Result<Connection, StorageError> {
     let open_err = |source: rusqlite::Error| StorageError::Open {
         path: path.display().to_string(),
         source,
     };
     let mut conn = Connection::open(path).map_err(open_err)?;
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(open_err)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT).map_err(open_err)?;
+    enter_wal_mode(&conn).map_err(open_err)?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(open_err)?;
-    conn.busy_timeout(SQLITE_BUSY_TIMEOUT).map_err(open_err)?;
     conn.execute_batch(SCHEMA_SQL).map_err(open_err)?;
     migrate_schema(&mut conn).map_err(open_err)?;
     Ok(conn)
+}
+
+/// Puts the ledger in WAL mode. A writer that finds the file already in WAL
+/// mode changes nothing. Otherwise the switch starts by taking a RESERVED
+/// lock, and SQLite takes that one without the busy timeout, so writers
+/// that open one new file together retry until one of them has switched it.
+fn enter_wal_mode(conn: &Connection) -> rusqlite::Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let give_up = Instant::now() + SQLITE_BUSY_TIMEOUT;
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && Instant::now() < give_up =>
+            {
+                std::thread::sleep(WAL_SWITCH_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Brings a ledger created by an earlier build up to the current schema by
@@ -226,7 +272,7 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), rusqlite::Error> {
     tx.commit()
 }
 
-fn unix_millis(ts: OffsetDateTime) -> i64 {
+pub(crate) fn unix_millis(ts: OffsetDateTime) -> i64 {
     ts.unix_timestamp()
         .saturating_mul(1000)
         .saturating_add(i64::from(ts.millisecond()))
@@ -292,10 +338,23 @@ fn insert_attempt(conn: &Connection, e: &crate::AttemptCompleted) -> Result<(), 
     Ok(())
 }
 
+/// The proxy's own row wins on its own request id, whole: a reported row
+/// holding it goes before the proxy's event is written over it, so none of
+/// the report (its caller label, its time of receipt, its usage) survives
+/// under a row the default views count.
+fn claim_request_id(conn: &Connection, request_id: &str) -> Result<(), StorageError> {
+    conn.execute(
+        "DELETE FROM requests WHERE request_id = ?1 AND source = 'reported'",
+        [request_id],
+    )?;
+    Ok(())
+}
+
 fn insert_request_received(
     conn: &Connection,
     e: &crate::RequestReceived,
 ) -> Result<(), StorageError> {
+    claim_request_id(conn, &e.request_id)?;
     conn.execute(
         "INSERT OR IGNORE INTO requests (
                      request_id, received_at, caller, provider, route_kind,
@@ -323,6 +382,9 @@ fn upsert_response_completed(
     conn: &Connection,
     e: &crate::ResponseCompleted,
 ) -> Result<(), StorageError> {
+    claim_request_id(conn, &e.request_id)?;
+    // A completion makes its row observed whatever wrote the row before,
+    // a build before `source` included.
     conn.execute(
         "INSERT INTO requests (
                      request_id, completed_at, provider, model_requested,
@@ -330,9 +392,9 @@ fn upsert_response_completed(
                      cache_read_tokens, cache_creation_tokens, usage_provenance,
                      cost_input, cost_output, cost_cache_creation, cost_cache_read,
                      cost_reasoning, cost_total, stop_reason, latency_ms,
-                     credential_id, cache_hit, ttft_ms, cache_creation_1h_tokens
+                     credential_id, cache_hit, ttft_ms, cache_creation_1h_tokens, source
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
+                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                  ON CONFLICT(request_id) DO UPDATE SET
                      completed_at = excluded.completed_at,
                      provider = excluded.provider,
@@ -355,7 +417,8 @@ fn upsert_response_completed(
                      credential_id = excluded.credential_id,
                      cache_hit = excluded.cache_hit,
                      ttft_ms = excluded.ttft_ms,
-                     cache_creation_1h_tokens = excluded.cache_creation_1h_tokens",
+                     cache_creation_1h_tokens = excluded.cache_creation_1h_tokens,
+                     source = excluded.source",
         rusqlite::params![
             e.request_id,
             unix_millis(e.timestamp),
@@ -380,6 +443,7 @@ fn upsert_response_completed(
             i64::from(e.cache_hit),
             e.ttft_ms.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
             e.usage.cache_creation_1h_input_tokens.map(i64::from),
+            crate::RowSource::Observed.as_str(),
         ],
     )?;
     Ok(())
@@ -389,6 +453,7 @@ fn upsert_response_failed(
     conn: &Connection,
     e: &crate::ResponseFailed,
 ) -> Result<(), StorageError> {
+    claim_request_id(conn, &e.request_id)?;
     conn.execute(
         "INSERT INTO requests (
                      request_id, completed_at, provider, model_requested,
@@ -634,14 +699,7 @@ impl SqliteEventBus {
         capacity: usize,
     ) -> Result<Self, StorageError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|source| StorageError::CreateDir {
-                    path: parent.display().to_string(),
-                    source,
-                })?;
-            }
-        }
+        ensure_parent_dir(path)?;
         let conn = open_connection(path)?;
         let (tx, rx) = mpsc::channel(capacity.max(1));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1251,13 +1309,89 @@ CREATE TABLE IF NOT EXISTS requests (
     }
 
     #[tokio::test]
+    async fn the_first_reported_post_upgrades_a_ledger_from_before_the_source_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        {
+            let legacy = Connection::open(&db).expect("create legacy ledger");
+            legacy
+                .execute_batch(PRE_L4_SCHEMA_SQL)
+                .expect("legacy schema");
+            legacy
+                .execute(
+                    "INSERT INTO requests (request_id, received_at, completed_at, provider,
+                                            input_tokens)
+                     VALUES ('req-legacy', ?1, ?2, 'prov-a', 100)",
+                    rusqlite::params![RECEIVED_MS, COMPLETED_MS],
+                )
+                .expect("legacy completed row");
+        }
+
+        let body = br#"{"records":[{"request_id":"r-1","provider":"anthropic","model":"claude-3",
+            "received_at":"2026-11-01T10:00:00Z","completed_at":"2026-11-01T10:00:01Z",
+            "tokens":{"input_tokens":10,"output_tokens":2}}]}"#;
+        let records = crate::ReportedUsage::parse_batch(body, OffsetDateTime::now_utc())
+            .expect("a valid batch");
+        let outcomes = crate::UsageIngest::new(&db)
+            .ingest(&records)
+            .await
+            .expect("the first post opens and upgrades the ledger");
+        assert!(
+            matches!(outcomes.as_slice(), [crate::IngestOutcome::Stored { .. }]),
+            "{outcomes:?}"
+        );
+
+        let conn = reader(&db);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM pragma_table_info('requests')
+                 WHERE name IN ('ttft_ms', 'cache_creation_1h_tokens', 'source')"
+            ),
+            3,
+            "every column this build adds is there, once"
+        );
+        assert_eq!(
+            text_column(
+                &conn,
+                "SELECT source FROM requests WHERE request_id = 'req-legacy'"
+            ),
+            None,
+            "nothing is backfilled"
+        );
+
+        let rows = crate::UsageReader::new(&db)
+            .requests(crate::RequestFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("rows read")
+            .rows;
+        assert_eq!(
+            rows.len(),
+            1,
+            "the default view lists the row the proxy wrote, and only it"
+        );
+        assert_eq!(
+            (rows[0].request_id.as_str(), rows[0].source),
+            ("req-legacy", crate::RowSource::Observed),
+            "a row from before the column reads as observed"
+        );
+        assert_eq!(
+            rows[0].tokens.as_ref().map(|tokens| tokens.input),
+            Some(100)
+        );
+    }
+
+    #[tokio::test]
     async fn the_summary_sums_the_1h_share_over_the_rows_that_reported_one() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("usage.db");
         record_rows_around_the_split(&db).await;
 
         let groups = crate::UsageReader::new(&db)
-            .summary(0, crate::GroupBy::Provider)
+            .summary(0, crate::GroupBy::Provider, crate::SourceFilter::All)
             .await
             .expect("summary read");
         let totals = |key: &str| {
@@ -1302,11 +1436,62 @@ CREATE TABLE IF NOT EXISTS requests (
                 &conn,
                 "SELECT COUNT(*) FROM pragma_table_info('requests')
                  WHERE name IN ('session_id', 'credential_id', 'ttft_ms',
-                                'cache_creation_1h_tokens')"
+                                'cache_creation_1h_tokens', 'source')"
             ),
-            4,
+            5,
             "each added column exists exactly once after a second open"
         );
+    }
+
+    /// Opens the new ledger at `db` from another thread while `holder`
+    /// keeps the transaction `hold` began open, and checks that the opener
+    /// waits for the holder and then gets the ledger.
+    fn opener_waits_for_holder(hold: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let holder = Connection::open(&db).expect("create the ledger");
+        holder
+            .busy_timeout(SQLITE_BUSY_TIMEOUT)
+            .expect("busy timeout");
+        holder
+            .execute_batch(hold)
+            .expect("hold the new ledger, still in rollback mode");
+        assert!(
+            !holder.is_autocommit(),
+            "the holder keeps its transaction open"
+        );
+
+        let path = db.clone();
+        let opener = std::thread::spawn(move || {
+            open_connection(&path).map(|conn| conn.path().map(PathBuf::from))
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !opener.is_finished(),
+            "the opener waits for the holder instead of failing"
+        );
+        holder.execute_batch("COMMIT").expect("release the ledger");
+
+        let opened = opener
+            .join()
+            .expect("the opener thread ends")
+            .expect("the opener gets the ledger once the holder lets go");
+        assert_eq!(opened, Some(db));
+    }
+
+    /// A RESERVED lock lets the opener read the ledger and blocks only its
+    /// switch into WAL mode, which takes that lock without the busy timeout.
+    #[test]
+    fn a_writer_waits_for_the_reserved_lock_a_new_ledger_is_held_with() {
+        opener_waits_for_holder("BEGIN IMMEDIATE; CREATE TABLE hold (a);");
+    }
+
+    /// An EXCLUSIVE lock blocks the opener's first read of the ledger. That
+    /// lock waits on the busy timeout, which SQLite invokes for a shared
+    /// lock; the case above is the one it does not help.
+    #[test]
+    fn a_writer_waits_for_the_exclusive_lock_a_new_ledger_is_held_with() {
+        opener_waits_for_holder("BEGIN EXCLUSIVE; CREATE TABLE hold (a);");
     }
 
     #[tokio::test]

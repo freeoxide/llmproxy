@@ -796,8 +796,8 @@ pub struct AuthConfig {
     #[serde(default, skip_serializing)]
     pub clients: HashMap<String, ClientKeySpec>,
     /// Admin API authentication (`[auth.admin]` section). When present, the
-    /// read-only `/usage` query surface is enabled and every `/usage` route
-    /// on every mount requires its bearer token.
+    /// `/usage` surface is enabled and every `/usage` route on every mount
+    /// requires its bearer token.
     #[serde(default)]
     pub admin: Option<AdminAuthConfig>,
 }

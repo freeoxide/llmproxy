@@ -83,7 +83,9 @@ impl AdminSurface {
         self
     }
 
-    /// Serve the read-only usage views over the SQLite ledger.
+    /// Serve the usage views over the SQLite ledger, and `POST
+    /// /usage/requests` for usage an app reports. The views list the rows
+    /// the proxy wrote unless `/usage/requests` is asked for another source.
     #[must_use]
     pub fn usage(mut self, reader: UsageReader) -> Self {
         self.usage = Some(Arc::new(reader));
@@ -102,7 +104,8 @@ impl AdminSurface {
     /// `/config`, the usage views under `/usage/*` (cooldowns when a store
     /// is attached), and the MCP tools endpoint at `/mcp`. Admin auth,
     /// `no-store` and panic-catching are applied here; every route is
-    /// read-only except key management.
+    /// read-only except key management and the reported-usage ingest at
+    /// `POST /usage/requests`.
     #[must_use = "the Router must be used with a server or merged into one"]
     pub fn router(self) -> Router {
         routes::router(self)

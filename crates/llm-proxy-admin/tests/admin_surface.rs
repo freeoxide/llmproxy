@@ -222,6 +222,131 @@ async fn without_a_cooldown_store_the_admin_surface_has_no_cooldowns_route() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
+/// A surface whose ledger is a real file under `dir`.
+fn surface_over(dir: &tempfile::TempDir) -> Router {
+    AdminSurface::new(ADMIN_TOKEN)
+        .usage(llm_proxy_storage::UsageReader::new(
+            dir.path().join("usage.db"),
+        ))
+        .router()
+}
+
+/// One well-formed reported record.
+const REPORTED: &str = r#"{"records":[{"request_id":"rep-1","provider":"anthropic","model":"claude-3","received_at":"2026-11-01T10:00:00Z","completed_at":"2026-11-01T10:00:01Z","tokens":{"input_tokens":10,"output_tokens":2}}]}"#;
+
+async fn body_of(app: Router, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+    let response = app.oneshot(request).await.expect("response");
+    let status = response.status();
+    (status, json_body(response).await)
+}
+
+/// `POST /usage/requests` answers what the `/usage` API's route answers on
+/// the admin-ui surface too: a reported call is stored once, a replay
+/// answers `duplicate` with the stored row, the default listing stays
+/// without it and `source` brings it out. It sits behind the admin token.
+#[tokio::test]
+async fn usage_ingest_stores_a_reported_call_and_lists_it_only_when_asked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = surface_over(&dir);
+    let unauthenticated = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/usage/requests")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(REPORTED))
+        .expect("request builds");
+    let (status, _) = body_of(app.clone(), unauthenticated).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .clone()
+        .oneshot(post("/usage/requests", Some(REPORTED.to_owned())))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        json_body(response).await,
+        serde_json::json!({ "results": [{ "status": "stored", "request_id": "rep-1" }] })
+    );
+    let (_, replay) = body_of(
+        app.clone(),
+        post("/usage/requests", Some(REPORTED.to_owned())),
+    )
+    .await;
+    assert_eq!(replay["results"][0]["status"], "duplicate");
+    assert_eq!(replay["results"][0]["existing"]["source"], "reported");
+    assert_eq!(replay["results"][0]["existing"]["tokens"]["input"], 10);
+
+    let (_, default) = body_of(app.clone(), get("/usage/requests")).await;
+    assert_eq!(
+        default["rows"].as_array().expect("rows").len(),
+        0,
+        "the default listing holds the proxy's rows only: {default}"
+    );
+    for source in ["reported", "all"] {
+        let (_, page) = body_of(
+            app.clone(),
+            get(&format!("/usage/requests?source={source}")),
+        )
+        .await;
+        assert_eq!(page["rows"].as_array().expect("rows").len(), 1, "{source}");
+        assert_eq!(page["rows"][0]["source"], "reported");
+    }
+    let (_, keys) = body_of(app.clone(), get("/usage/keys?source=reported")).await;
+    assert_eq!(keys["callers"].as_array().expect("callers").len(), 0);
+    let (status, _) = body_of(app, get("/usage/requests?source=both")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A post that is not JSON, too large or carrying a bad record is refused
+/// with the admin error shape, and the refusal names the record and its
+/// field and nothing the app sent.
+#[tokio::test]
+async fn usage_ingest_refuses_what_the_usage_api_refuses() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = surface_over(&dir);
+    let smuggled = "xX-smuggled-prompt-text-Xx";
+
+    let plain = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/usage/requests")
+        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(REPORTED))
+        .expect("request builds");
+    let (status, body) = body_of(app.clone(), plain).await;
+    assert_eq!(
+        (status, body["error"]["type"].as_str()),
+        (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Some("invalid_request_error")
+        )
+    );
+
+    let too_big = " ".repeat(llm_proxy_storage::MAX_REPORTED_BODY_BYTES + 1);
+    let (status, _) = body_of(app.clone(), post("/usage/requests", Some(too_big))).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let bad = format!(
+        r#"{{"records":[{{"request_id":"rep-1","provider":"anthropic","model":"claude-3","received_at":"2026-11-01T10:00:00Z","completed_at":"2026-11-01T10:00:01Z","tokens":{{"input_tokens":10,"output_tokens":2}},"prompt":"{smuggled}"}}]}}"#
+    );
+    let (status, body) = body_of(app, post("/usage/requests", Some(bad))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("records[0]"), "{message}");
+    assert!(!message.contains(smuggled), "{message}");
+    assert!(
+        !dir.path().join("usage.db").exists(),
+        "nothing was stored: a refused post never opens the ledger"
+    );
+}
+
 #[tokio::test]
 async fn responses_are_never_cacheable() {
     let app = surface();

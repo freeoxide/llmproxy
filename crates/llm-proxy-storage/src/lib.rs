@@ -10,17 +10,24 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 #[cfg(feature = "sqlite")]
+mod reported;
+#[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
 mod usage_query;
 
 #[cfg(feature = "sqlite")]
+pub use reported::{
+    IngestInvalid, IngestOutcome, MAX_REPORTED_BODY_BYTES, MAX_REPORTED_RECORDS, ReportedUsage,
+    UsageIngest,
+};
+#[cfg(feature = "sqlite")]
 pub use sqlite::{RetentionPolicy, SqliteEventBus, StorageError, run_retention_pass};
 #[cfg(feature = "sqlite")]
 pub use usage_query::{
     CallerModelUsage, CallerSummary, CostTotals, GroupBy, MAX_PAGE_LIMIT, RequestFilter,
-    RequestRow, RequestsPage, SummaryGroup, TokenCounts, UsageQueryError, UsageReader,
-    now_unix_millis,
+    RequestRow, RequestsPage, RowSource, SourceFilter, SummaryGroup, TokenCounts, UsageQueryError,
+    UsageReader, now_unix_millis,
 };
 
 /// One request/response lifecycle event, ready to persist or emit.

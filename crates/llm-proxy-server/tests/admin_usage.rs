@@ -127,6 +127,34 @@ mod tests {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    async fn post(
+        app: axum::Router,
+        uri: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (StatusCode, String) {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .oneshot(
+                builder
+                    .body(Body::from(body.to_owned()))
+                    .expect("request builds"),
+            )
+            .await
+            .expect("oneshot");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     #[tokio::test]
     async fn main_listener_has_no_usage_surface_by_default() {
         let dir = tempfile::tempdir().unwrap();
@@ -257,6 +285,64 @@ mod tests {
             );
             assert_eq!(body["resting"][0]["provider"], "prov-a", "{mount}");
             assert_eq!(body["resting"][0]["reason"], "rate_limited", "{mount}");
+        }
+    }
+
+    /// A reported call posted on the main-listener mount lands in the
+    /// ledger, where the dedicated mount reads it and answers the next post
+    /// as a duplicate. Without the token neither mount takes the post.
+    #[cfg(feature = "admin")]
+    #[tokio::test]
+    async fn a_reported_call_posted_on_one_mount_reaches_the_ledger_both_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seeded_ledger_path(&dir).await;
+        let state = make_state(make_config(
+            path,
+            Some(llm_proxy_core::AdminAuthConfig {
+                token: secrecy::SecretString::from(ADMIN_TOKEN),
+                key_store: None,
+            }),
+            true,
+        ));
+        let reported = r#"{"records":[{"request_id":"rep-1","provider":"anthropic","model":"claude-3","received_at":"2026-11-01T10:00:00Z","completed_at":"2026-11-01T10:00:01Z","tokens":{"input_tokens":10,"output_tokens":2}}]}"#;
+
+        let (status, body) = post(
+            build_router(state.clone()),
+            "/usage/requests",
+            None,
+            reported,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let (status, body) = post(
+            build_router(state.clone()),
+            "/usage/requests",
+            Some(ADMIN_TOKEN),
+            reported,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(r#""status":"stored""#), "{body}");
+
+        let dedicated = admin_router(&state).expect("admin router with [auth.admin]");
+        let (status, body) = post(
+            dedicated.clone(),
+            "/usage/requests",
+            Some(ADMIN_TOKEN),
+            reported,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(r#""status":"duplicate""#), "{body}");
+
+        for (mount, app) in [("main", build_router(state)), ("dedicated", dedicated)] {
+            let (status, page) =
+                get(app, "/usage/requests?source=reported", Some(ADMIN_TOKEN)).await;
+            assert_eq!(status, StatusCode::OK, "{mount}: {page}");
+            assert!(
+                page.contains("rep-1") && page.contains("\"source\":\"reported\""),
+                "{mount}: {page}"
+            );
         }
     }
 

@@ -370,7 +370,7 @@ async fn bind_admin_listener(
     };
     // The full admin surface (plan 09 steps 2-3) when the feature is on:
     // key management, usage and config views, the web UI and MCP tools.
-    // Otherwise the read-only /usage API stands.
+    // Otherwise the /usage API alone stands.
     #[cfg(feature = "admin-ui")]
     let router = {
         use llm_proxy_admin::AdminSurface;
@@ -403,7 +403,7 @@ async fn bind_admin_listener(
     info!(
         addr = %addr,
         posture = posture.name(),
-        "admin usage API listening (read-only, behind the admin token)"
+        "admin usage API listening (behind the admin token)"
     );
     Ok(Some((listener, router)))
 }
