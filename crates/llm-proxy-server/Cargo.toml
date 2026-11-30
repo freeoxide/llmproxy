@@ -18,6 +18,9 @@ admin = ["dep:llm-proxy-api", "llm-proxy-storage/sqlite"]
 # The semantic response cache (plan 09 step 5): wires
 # [server.semantic_cache] into the engine.
 semantic-cache = ["dep:llm-proxy-semantic-cache"]
+# The pattern guardrails (plan 09 step 4): wires [server.guardrails] into
+# the engine. Rules configured without the feature refuse to start.
+guardrails = ["dep:llm-proxy-guardrails"]
 # Non-chat endpoint families (plan 09 step 7): embeddings, rerank, audio,
 # images, files and batch routes. Also the native route (plan 14), a
 # provider's own API below the base URL of the adapter `native` maps.
@@ -37,6 +40,7 @@ llm-proxy-engine = { workspace = true }
 # builds without pulling rusqlite through llm-proxy-api -> llm-proxy-storage.
 llm-proxy-api = { workspace = true, optional = true }
 llm-proxy-semantic-cache = { workspace = true, optional = true }
+llm-proxy-guardrails = { workspace = true, optional = true }
 
 axum = { workspace = true, features = ["macros", "json"] }
 async-trait = { workspace = true }

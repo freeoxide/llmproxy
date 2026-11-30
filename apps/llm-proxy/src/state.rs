@@ -135,23 +135,14 @@ pub async fn load_toml_state_from_config(
 
     warn_admin_posture(&app_config);
 
-    // [server.semantic_cache] with the feature off is a startup error,
+    // An opt-in that needs a feature this build lacks is a startup error,
     // never a silent skip (the same posture as [replica]).
     #[cfg(not(feature = "semantic-cache"))]
-    if app_config.server.semantic_cache.enabled {
-        anyhow::bail!(
-            "[server.semantic_cache] is enabled but this build lacks the semantic-cache \
-             feature; rebuild with --features semantic-cache"
-        );
-    }
-
-    // [server.tls] with the feature off is a startup error too.
+    refuse_semantic_cache_without_the_feature(&app_config)?;
     #[cfg(not(feature = "tls"))]
     refuse_tls_without_the_feature(&app_config)?;
-
-    // [auth.admin] key_store with the feature off is a startup error,
-    // never a silent skip (the same posture as [replica] and
-    // semantic-cache).
+    #[cfg(not(feature = "guardrails"))]
+    refuse_guard_rules_without_the_feature(&app_config)?;
     #[cfg(not(feature = "admin-ui"))]
     refuse_key_store_without_admin_ui(&app_config)?;
 
@@ -227,7 +218,38 @@ pub async fn load_toml_state_from_config(
     #[cfg(not(feature = "admin-ui"))]
     let state = single_node_state(base, &app_config, &registry).await?;
 
+    #[cfg(feature = "guardrails")]
+    build_guarded_engine(&state)?;
+
     Ok(state)
+}
+
+/// The guards of `[server.guardrails]` read their key file when the engine
+/// is built. With rules configured the engine is built now, so a key file
+/// that cannot be read or created stops startup naming it, instead of
+/// failing every request later.
+#[cfg(feature = "guardrails")]
+fn build_guarded_engine(state: &AppState) -> Result<()> {
+    if state.app_config().server.guardrails.rules.is_empty() {
+        return Ok(());
+    }
+    state
+        .engine()
+        .map(|_| ())
+        .with_context(|| "building the engine for [server.guardrails]")
+}
+
+/// `[server.semantic_cache]` with the feature off is a startup error, never
+/// a silent skip.
+#[cfg(not(feature = "semantic-cache"))]
+fn refuse_semantic_cache_without_the_feature(app_config: &AppConfig) -> Result<()> {
+    if app_config.server.semantic_cache.enabled {
+        anyhow::bail!(
+            "[server.semantic_cache] is enabled but this build lacks the semantic-cache \
+             feature; rebuild with --features semantic-cache"
+        );
+    }
+    Ok(())
 }
 
 /// The state of a daemon without a managed key store: the single-node
@@ -386,6 +408,20 @@ fn refuse_tls_without_the_feature(app_config: &AppConfig) -> Result<()> {
     if app_config.server.tls.is_some() {
         anyhow::bail!(
             "[server.tls] is set but this build lacks the tls feature; rebuild with --features tls"
+        );
+    }
+    Ok(())
+}
+
+/// `[server.guardrails]` rules with the feature off are a startup error,
+/// never a silent skip: the operator asked for guards that would never run.
+#[cfg(not(feature = "guardrails"))]
+fn refuse_guard_rules_without_the_feature(app_config: &AppConfig) -> Result<()> {
+    let rules = app_config.server.guardrails.rules.len();
+    if rules > 0 {
+        anyhow::bail!(
+            "[server.guardrails] has {rules} rule(s) but this build lacks the guardrails \
+             feature; rebuild with --features guardrails"
         );
     }
     Ok(())
@@ -1941,6 +1977,7 @@ path = "usage.db"
                 tls: None,
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
+                guardrails: Default::default(),
             },
             auth: llm_proxy_core::AuthConfig {
                 mode: llm_proxy_core::AuthMode::None,
@@ -3163,5 +3200,403 @@ endpoint = "{endpoint}"
             !captured.contains("invalid [auth] config"),
             "a store-managed deployment must not log a false auth ERROR, got: {captured}"
         );
+    }
+}
+
+/// `[server.guardrails]` in the daemon: the feature gate, and what each
+/// action does to a request through the router.
+#[cfg(test)]
+mod guardrails_daemon_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::load_toml_state;
+
+    const KEY_PATTERN: &str = "sk-[a-z0-9]{8,}";
+    const UPSTREAM_PORT: u16 = 4567;
+
+    fn endpoint_at(port: u16) -> String {
+        format!("http://127.0.0.1:{port}/v1/chat/completions")
+    }
+
+    fn write_config(dir: &Path, endpoint: &str, section: &str) -> PathBuf {
+        std::fs::create_dir_all(dir.join("providers")).unwrap();
+        std::fs::write(
+            dir.join("providers/loopy.toml"),
+            format!(
+                r#"[provider]
+name = "loopy"
+api_key = "k"
+auth_style = "bearer"
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "{endpoint}"
+[provider.routes]
+chat_completions = "chat"
+"#
+            ),
+        )
+        .unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"[server]
+bind = "127.0.0.1:3463"
+request_timeout = "300s"
+log_level = "info"
+server_name = "guardrails"
+{section}"#
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn rule(body: &str) -> String {
+        format!("[[server.guardrails.rules]]\npattern = '{KEY_PATTERN}'\n{body}\n")
+    }
+
+    #[tokio::test]
+    async fn guard_rules_need_the_guardrails_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            &endpoint_at(UPSTREAM_PORT),
+            &rule("action = \"warn\""),
+        );
+        let result = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await;
+        // With the feature the rules serve; without it they would never
+        // run, which is a startup error and never a silent skip.
+        #[cfg(feature = "guardrails")]
+        assert!(result.is_ok(), "with the feature the rules serve");
+        #[cfg(not(feature = "guardrails"))]
+        match result {
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("guardrails"),
+                    "the refusal names the feature, got: {message}"
+                );
+            }
+            Ok(_) => panic!("configured guard rules must never be silently skipped"),
+        }
+    }
+
+    #[cfg(feature = "guardrails")]
+    mod serving {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use axum::response::IntoResponse;
+        use tower::ServiceExt as _;
+
+        use super::*;
+
+        const SECRET: &str = "sk-clientsecret77";
+        const OTHER_SECRET: &str = "sk-othersecret12";
+        const UPSTREAM_SECRET: &str = "sk-upstreamsecret99";
+
+        const PLAIN_COMPLETION: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"The upstream saw sk-upstreamsecret99"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}"#;
+
+        /// What the upstream answers: a chat completion that carries a
+        /// secret of its own, or the same text as a stream when the request
+        /// asked for one.
+        fn answer(streaming: bool) -> axum::response::Response {
+            let (content_type, body) = if streaming {
+                ("text/event-stream", streamed_completion())
+            } else {
+                ("application/json", PLAIN_COMPLETION.to_owned())
+            };
+            (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response()
+        }
+
+        fn streamed_completion() -> String {
+            const CHUNKS: [&str; 2] = [
+                r#"{"id":"chatcmpl-s","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"The upstream saw sk-upstreamsecret99"},"finish_reason":null}]}"#,
+                r#"{"id":"chatcmpl-s","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            ];
+            let mut frames = String::new();
+            for chunk in CHUNKS {
+                frames.push_str("data: ");
+                frames.push_str(chunk);
+                frames.push_str("\n\n");
+            }
+            frames.push_str("data: [DONE]\n\n");
+            frames
+        }
+
+        /// A loopback upstream that records each request body.
+        async fn spawn_upstream() -> (String, Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>) {
+            let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&captured);
+            let app = axum::Router::new().route(
+                "/{*path}",
+                axum::routing::post(move |body: String| {
+                    let sink = Arc::clone(&sink);
+                    async move {
+                        let value: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                        let streaming = value
+                            .get("stream")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        sink.lock().await.push(value);
+                        answer(streaming)
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                if let Err(error) = axum::serve(listener, app).await {
+                    tracing::trace!(%error, "fake upstream stopped");
+                }
+            });
+            (format!("http://{addr}/v1/chat/completions"), captured)
+        }
+
+        #[cfg(feature = "guardrails")]
+        async fn router(config: &Path) -> axum::Router {
+            let state = load_toml_state(
+                config,
+                llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+                None,
+            )
+            .await
+            .expect("the daemon starts");
+            llm_proxy_server::build_router(state)
+        }
+
+        #[cfg(feature = "guardrails")]
+        async fn post(app: axum::Router, content: &str, stream: bool) -> (StatusCode, String) {
+            let body = serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": content}],
+                "stream": stream,
+            });
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/providers/loopy/v1/chat/completions")
+                        .header(header::HOST, "127.0.0.1:3463")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("request"),
+                )
+                .await
+                .expect("oneshot is infallible");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+        #[tokio::test]
+        async fn with_no_section_nothing_is_guarded() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let app = router(&write_config(dir.path(), &endpoint, "")).await;
+
+            let (status, body) = post(app.clone(), "stream it", true).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body.contains("data: [DONE]") && body.contains(UPSTREAM_SECRET),
+                "the stream is served as it was: {body}"
+            );
+
+            let (status, body) = post(app, &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body.contains(UPSTREAM_SECRET),
+                "the answer reaches the client as it was: {body}"
+            );
+            let upstream = captured
+                .lock()
+                .await
+                .pop()
+                .expect("the upstream saw the plain request")
+                .to_string();
+            assert!(
+                upstream.contains(SECRET) && !upstream.contains("REDACTED"),
+                "with no rule the text reaches the upstream as it was: {upstream}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_mask_rule_masks_a_plain_request_and_refuses_a_stream() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let section = rule("action = \"mask\"\nplaceholder = \"[REDACTED]\"");
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+
+            let (status, body) = post(app.clone(), &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let upstream = captured
+                .lock()
+                .await
+                .pop()
+                .expect("the upstream saw the masked request")
+                .to_string();
+            assert!(
+                !upstream.contains(SECRET) && upstream.contains("rotate [REDACTED] now"),
+                "the masked form reached the upstream: {upstream}"
+            );
+            assert!(
+                !body.contains(UPSTREAM_SECRET) && body.contains("[REDACTED]"),
+                "the answer's own secret is masked on its way back: {body}"
+            );
+
+            let (status, body) = post(app, "stream it", true).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                body.contains("chunk"),
+                "the refusal names the chunk boundary: {body}"
+            );
+            assert!(
+                captured.lock().await.is_empty(),
+                "the refused stream never reached the upstream"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_deny_rule_refuses_the_request_with_its_reason() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let section = rule("action = \"deny\"\nreason = \"no client keys in prompts\"");
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+
+            let (status, body) = post(app.clone(), &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("no client keys in prompts"), "{body}");
+            assert!(
+                captured.lock().await.is_empty(),
+                "a denied request never reaches the upstream"
+            );
+
+            let (status, body) = post(app.clone(), "a clean prompt", false).await;
+            assert_eq!(status, StatusCode::OK, "a clean request passes: {body}");
+            assert!(
+                body.contains(UPSTREAM_SECRET),
+                "a deny rule judges the request alone, so the answer passes: {body}"
+            );
+            let (status, body) = post(app, "a clean prompt", true).await;
+            assert_eq!(status, StatusCode::OK, "a clean stream passes: {body}");
+        }
+
+        #[tokio::test]
+        async fn a_warn_rule_lets_the_request_through_unchanged() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let section = rule("action = \"warn\"\nreason = \"client key in the prompt\"");
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+
+            let (status, body) = post(app.clone(), &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body.contains(UPSTREAM_SECRET),
+                "the answer reaches the client as it was: {body}"
+            );
+            let (stream_status, stream_body) = post(app, &format!("stream {SECRET}"), true).await;
+            assert_eq!(stream_status, StatusCode::OK, "{stream_body}");
+
+            let seen = captured.lock().await;
+            assert_eq!(seen.len(), 2, "both requests reached the upstream");
+            assert!(
+                seen.iter().all(|body| body.to_string().contains(SECRET)),
+                "a warn rule changes nothing: {seen:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_digest_mask_rule_creates_its_key_at_startup_and_masks_stably() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let key_file = dir.path().join("keys/guardrails.key");
+            let section = format!(
+                "[server.guardrails]\nkey_file = \"{}\"\n\n{}",
+                key_file.display(),
+                rule("action = \"mask\"")
+            );
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+
+            let metadata =
+                std::fs::metadata(&key_file).expect("the key file is created at startup");
+            assert_eq!(metadata.len(), 32);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            }
+
+            let prompt = format!("rotate {SECRET} now");
+            let (status, answer) = post(app.clone(), &prompt, false).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert!(
+                !answer.contains(UPSTREAM_SECRET) && answer.contains("[REDACTED:"),
+                "the answer's own secret becomes a digest too: {answer}"
+            );
+            assert_eq!(post(app.clone(), &prompt, false).await.0, StatusCode::OK);
+            let other = format!("rotate {OTHER_SECRET} now");
+            assert_eq!(post(app, &other, false).await.0, StatusCode::OK);
+
+            let seen = captured.lock().await;
+            let bodies: Vec<String> = seen.iter().map(serde_json::Value::to_string).collect();
+            let first = bodies.first().cloned().expect("two identical requests");
+            assert!(
+                first.contains("rotate [REDACTED:") && !first.contains(SECRET),
+                "the digest placeholder replaced the secret: {first}"
+            );
+            assert_eq!(
+                bodies.get(1),
+                Some(&first),
+                "the same request reaches the upstream as the same bytes, so the provider's prompt cache still hits"
+            );
+            assert_ne!(
+                bodies.get(2),
+                Some(&first),
+                "another value becomes another placeholder"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_key_file_that_cannot_serve_stops_startup_naming_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let key_file = dir.path().join("guardrails.key");
+            std::fs::write(&key_file, b"too short").unwrap();
+            let section = format!(
+                "[server.guardrails]\nkey_file = \"{}\"\n\n{}",
+                key_file.display(),
+                rule("action = \"mask\"")
+            );
+            let path = write_config(dir.path(), &endpoint_at(UPSTREAM_PORT), &section);
+            let error = load_toml_state(
+                &path,
+                llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+                None,
+            )
+            .await
+            .expect_err("a key file of another length never serves");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("server.guardrails")
+                    && message.contains(&key_file.display().to_string())
+                    && message.contains("holds 9 bytes"),
+                "startup names the section, the file and its length: {message}"
+            );
+            assert_eq!(
+                std::fs::read(&key_file).unwrap(),
+                b"too short",
+                "the file is left as it was"
+            );
+        }
     }
 }

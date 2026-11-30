@@ -32,6 +32,9 @@ store-postgres = ["dep:llm-proxy-store-postgres"]
 admin-ui = ["dep:llm-proxy-admin"]
 # The semantic response cache (plan 09 step 5).
 semantic-cache = ["llm-proxy-server/semantic-cache"]
+# The pattern guardrails (plan 09 step 4): [server.guardrails]. Rules
+# configured without the feature refuse to start.
+guardrails = ["llm-proxy-server/guardrails"]
 # The MCP gateway (plan 09 step 6): `[mcp]` starts it on its own
 # listener with its own tokens.
 mcp-gateway = ["dep:llm-proxy-mcp"]

@@ -53,6 +53,7 @@ fn config_with_preflight(mode: PreflightMode) -> AppConfig {
                 margin_tokens: 0,
             },
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
         },
         auth: Default::default(),
         storage: None,

@@ -935,16 +935,24 @@ async fn apply_request_transforms(
     if inner.guards.is_empty() {
         return Ok(());
     }
-    let before: Vec<String> = crate::guard_texts(&req.core).collect();
+    // The whole core is compared, not only its text blocks: a guard may
+    // rewrite a text nested in a tool result, and that must re-encode the
+    // request exactly like a rewrite of a top-level block does.
+    let rendered = |core: &CoreRequest| serde_json::to_vec(core).ok();
+    let before = rendered(&req.core);
     for guard in &inner.guards {
         guard.transform_request(&mut req.core).await?;
     }
-    let after: Vec<String> = crate::guard_texts(&req.core).collect();
-    if before != after {
-        // A guard rewrote the request's words. The client's raw bytes are
-        // no longer the truth: the same-format passthrough shortcut must
-        // not carry the un-redacted text to the upstream.
-        req.inbound.wire.force_core_encode = true;
+    let after = rendered(&req.core);
+    match (before, after) {
+        (Some(before), Some(after)) if before == after => {}
+        _ => {
+            // A guard rewrote the request. The client's raw bytes are no
+            // longer the truth: the same-format passthrough shortcut must
+            // not carry the un-redacted text to the upstream. A core that
+            // does not render counts as rewritten.
+            req.inbound.wire.force_core_encode = true;
+        }
     }
     Ok(())
 }

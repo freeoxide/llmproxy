@@ -113,6 +113,7 @@ fn test_config() -> AppConfig {
             tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
         },
         auth: Default::default(),
         storage: None,

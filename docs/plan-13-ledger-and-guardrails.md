@@ -391,3 +391,189 @@ a vendor into the ledger, beside the proxy's own rows and marked reported.
   `cargo shear`, and the tests of the storage, api, admin, server, app, sdk
   and bridge crates. The full workspace suite was not run as part of this
   section; the run's own checks run it.
+
+## L12
+
+Guardrails wired into the daemon: `[server.guardrails]` builds pattern
+rules that deny, warn or mask, and a mask can leave a digest placeholder
+that keeps provider prompt caches hitting.
+
+### Scope
+
+- The section sits under `[server]`, off by default: no rules, fail policy
+  `closed`. `[[server.guardrails.rules]]` carries `pattern`, `action`
+  (`deny`, `warn` or `mask`), `reason` and `placeholder`. At most 64 rules.
+- `deny` refuses the request with its `reason`, which it requires. `warn`
+  logs its label (the `reason`, or else the rule's position) and the
+  number of matches, never the matched text, and changes nothing. Streams
+  pass under both.
+- `mask` replaces each match. `placeholder` is taken literally. Without it
+  the match becomes `[REDACTED:<16 lowercase hex digits>]`, the first 8
+  bytes of HMAC-SHA256 under the key in `key_file`. No rule name goes into
+  the hash, so one value has one placeholder under every rule, and no
+  value is kept anywhere, so nothing can turn a placeholder back.
+- `key_file` holds 32 bytes and is created with mode 0600 (a missing parent
+  with 0700) when the file is missing. A file of any other length is an
+  error and is left as it is, because a new key would change every
+  placeholder. The path is used as given. A server state keeps the key it
+  first read from a path for the life of the process.
+- `fail_policy` is `closed` or `open`, for a guard whose own machinery
+  fails.
+- Config load refuses a pattern that is empty, that matches the empty
+  text or that does not compile, a deny rule without a reason, a digest
+  mask rule without `key_file`, an empty `key_file`, a `placeholder` on a
+  rule that is not `mask`, more than 64 rules, and a placeholder that any
+  pattern of the section matches, since each pass would mask the
+  placeholder again.
+- The server crate's `guardrails` feature builds the guards, one per rule
+  in order; the daemon and the SDK forward it. A mask rule is a masking
+  guard on both sides. Deny and warn rules are deny-only guards on the
+  request side. With the feature off, configured rules refuse to start.
+  With rules configured the daemon builds its engine at startup, so a key
+  file that cannot serve stops startup naming the file.
+- A rule reads text blocks, the text inside tool results included, and
+  nothing else: thinking blocks, tool-call input, images, documents and
+  opaque blocks pass unread. The engine now compares the whole request,
+  not only its top-level text blocks, to tell whether a guard rewrote it.
+  A match inside a tool result therefore forces the core re-encode, and
+  the same-format passthrough cannot carry it upstream.
+- Guards run in the chat lifecycle only. The non-chat endpoint families,
+  the native route and `count_tokens` are not guarded.
+- Streaming is unchanged: any mask rule refuses every streamed request
+  with the existing message. No cross-chunk masking is built and no
+  response is ever unmasked.
+- An edit of the section needs a restart, like any other `[server]` field.
+
+### Done
+
+- Dependencies, checked on crates.io on 2026-11-30: `hmac` 0.13.0
+  (released 2026-03-29, RustCrypto, not yanked), `sha2` 0.11.1
+  (2026-10-12, not yanked; 0.11.2 is the newest) and `getrandom` 0.4 (the
+  lockfile holds 0.4.2; 0.4.3 is the newest). All three were already in
+  `Cargo.lock` through other crates, so the lockfile gained edges only.
+  `secrecy` moved from a dev-dependency of the guardrails crate to a
+  dependency. The default build graph gained nothing.
+- Plan 09's line that the guardrails crate never becomes a daemon
+  dependency no longer holds. The crate sits behind a feature, and the
+  default build still compiles none of it. The plan 09 record in
+  `docs/completed/09-optional-crates.md` is left as it was written.
+
+### Done when
+
+- The same value gives the same placeholder across requests and rules,
+  another value and another key file give other placeholders, and the text
+  around a match stands
+  (`a_value_keeps_one_digest_placeholder_across_rules_and_takes_another_under_another_key`).
+- A missing key file is created with mode 0600 (its parent with 0700),
+  holds 32 bytes and reads back as the same key. A file of 0, 5 or 33 bytes
+  is an error naming the file and its length, and is left as it was
+  (`a_missing_key_file_is_created_private_and_reads_back_as_the_same_key`,
+  `a_key_file_of_the_wrong_length_is_an_error_and_is_left_as_it_is`).
+  `Debug` of a key prints none of it
+  (`digest::tests::debug_names_the_key_without_printing_it`).
+- A fixed placeholder is taken literally: pattern `(sk-)([a-z]+)` with `$1`
+  leaves `$1` (`a_fixed_placeholder_is_taken_literally`).
+- A warn rule changes nothing, lets a stream pass, and logs one warning
+  per matching text block that names the rule and the number of matches
+  and never the matched text. A clean request logs nothing
+  (`a_warn_rule_passes_the_text_and_the_stream_and_logs_the_rule_not_the_match`).
+- Rules read the text inside a tool result, and masking changes text
+  blocks and nothing else
+  (`a_rule_reads_the_text_inside_a_tool_result`,
+  `masking_changes_text_blocks_and_leaves_every_other_block_alone`). A
+  request whose only match sits inside a tool result reaches a same-format
+  upstream masked
+  (`a_match_inside_a_tool_result_reaches_a_same_format_upstream_masked`).
+- The section is off and closed by default, and parses every action
+  (`guardrails_are_off_by_default_closed_and_parse_a_section`). Each
+  refusal names its field
+  (`a_rule_that_cannot_serve_is_refused_naming_its_field`,
+  `an_unknown_guardrails_value_is_refused_naming_it`,
+  `a_placeholder_that_a_pattern_matches_again_is_refused_naming_both_rules`,
+  `sixty_four_guard_rules_load_and_sixty_five_are_refused`).
+- The server builds no guard from an absent section, keeps the key it read
+  first, and fails a build on a wrong-length key file or a digest rule
+  with no key file, or a deny rule with no reason
+  (`an_empty_section_builds_no_guard`,
+  `a_key_file_replaced_or_removed_after_the_first_build_changes_no_placeholder`,
+  `a_key_file_of_the_wrong_length_fails_the_build_naming_it`,
+  `a_digest_rule_with_no_key_file_fails_the_build`,
+  `a_deny_rule_with_no_reason_fails_the_build`, under
+  `state::tests::guard_rules`).
+- In the daemon, rules refuse to start without the feature, in the build
+  that lacks it (`guard_rules_need_the_guardrails_feature`). With the
+  feature, and under `state::guardrails_daemon_tests`: with no section a
+  stream is served and a matching prompt reaches the upstream as it was
+  (`with_no_section_nothing_is_guarded`); a mask rule masks the request and
+  the answer and refuses a stream with the chunk message, which never
+  reaches the upstream
+  (`a_mask_rule_masks_a_plain_request_and_refuses_a_stream`); a deny rule
+  refuses with its reason and lets a clean request, a clean stream and the
+  answer through (`a_deny_rule_refuses_the_request_with_its_reason`); a
+  warn rule passes both directions unchanged
+  (`a_warn_rule_lets_the_request_through_unchanged`); a digest rule creates
+  its key at startup and two identical requests leave as identical bytes
+  (`a_digest_mask_rule_creates_its_key_at_startup_and_masks_stably`); and a
+  key file of the wrong length stops startup naming it
+  (`a_key_file_that_cannot_serve_stops_startup_naming_it`).
+- A reload that edits the section is refused as restart-required and names
+  `server.guardrails`, and one that leaves it alone keeps the placeholders
+  (`a_guardrails_section_edit_is_refused_as_restart_required`,
+  `a_reload_that_leaves_the_guardrails_section_alone_keeps_its_placeholders`).
+- The crate's two stream-refusal tests are unchanged and pass
+  (`a_masking_guard_rejects_streaming_requests_instead_of_masking_unsafely`,
+  `the_engine_refuses_a_streaming_request_under_a_masking_guard`).
+- 30 mutation probes, each restored and compared with its backup: 29 were
+  killed by a test that ran and failed. One survived as an equivalent
+  mutant: the scope given to a deny rule cannot be observed, because its
+  guard never judges responses.
+
+### Not verified
+
+- The two fail policies cannot be told apart through the daemon. A pattern
+  rule never fails at request time, so neither policy is ever exercised;
+  the crate's own test covers the wrapper.
+- The placeholder check at config load tries a digest placeholder's shape
+  (sixteen `0`s, then sixteen `f`s, inside the brackets), since the key
+  may not exist yet. A pattern that matches only particular hex values
+  escapes it.
+- A secret inside a thinking block, a tool call's input, an image, a
+  document or an opaque block is neither seen nor masked.
+- A masked request is re-encoded from the core, so provider-specific
+  unknown fields on it do not pass through. That is plan 09's trade-off.
+- With any guard configured, the engine renders the request twice to
+  detect a rewrite. The cost was not measured.
+- Through configuration a warn rule is always deny-only, so it logs once
+  per matching block. An embedder that puts a warn rule in a masking guard
+  gets the warning in both passes.
+- `sha2` 0.11 declares `rust-version` 1.88, above the workspace's 1.85.
+  The `store-postgres` feature already pulls the same crate, so the
+  `guardrails` feature shares that floor.
+- Mode 0600 for the key file and 0700 for its parent are unix only. On
+  another platform the file gets the system's default permissions. Only
+  Linux ran here.
+- An existing parent directory keeps its mode, and a key file that already
+  exists is read whatever its mode. Neither is tightened. A key file under
+  a directory others can write to can be swapped by them.
+- `key_file` is resolved against the working directory when it is
+  relative, like `storage.path`. A daemon started from another directory
+  finds no key there and creates a new one.
+- `llm-proxy validate` and `doctor` do not check the section's feature gate
+  or its key file, as they do not for `[server.tls]`.
+- The placeholder design follows `tag` and `loadKey` in magpie's
+  `internal/redact/redact.go`: a keyed, truncated, stateless HMAC under an
+  install key that is loaded once. The Rust is original and differs in
+  form (hex, not base32), in hashing the value alone rather than a kind
+  and the value, in insisting on exactly 32 bytes, and in keeping no
+  value, so nothing can unmask.
+- Run on the final bytes: `cargo fmt --all -- --check` exit 0;
+  `cargo clippy --workspace --all-targets --all-features --locked -- -D
+  warnings` exit 0; `cargo shear` no issues. Per-crate tests with
+  `--locked`: core 265, engine 265, guardrails 19, sdk and bridge 25
+  (all features) and 6 (sdk without default features), app 172 (default
+  features) and 201 (all features), server 457 with the 7 live-suite
+  ignores that predate this section. In a row, the guardrails crate passed
+  25 runs, and the daemon's guard and reload tests 25 with the feature and
+  10 without. `llm-proxy validate` accepts the example's section and
+  refuses a deny rule without its reason. The full workspace suite was not
+  run as part of this section; the run's own checks run it.

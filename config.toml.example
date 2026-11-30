@@ -89,6 +89,41 @@ margin_tokens = 512
 # ttl = "24h"
 # max_entries = 1000
 
+# Guardrails (plan 09 step 4): pattern rules over the text of a chat
+# request. `deny` refuses the request with its `reason`, which it requires.
+# `warn` logs its label (the `reason`, or else the rule's position) and the
+# number of matches, never the matched text, and changes nothing. `mask`
+# replaces each match: with `placeholder`, by that text; without, by a
+# digest of the match, [REDACTED:<16 hex digits>], so the same value always
+# becomes the same text and the provider's prompt cache still hits. A
+# digest needs `key_file` (used as given, like `storage.path`): a 32-byte
+# key created with mode 0600 when the file is missing. A file of another
+# length is refused and left alone, because a new key would change every
+# placeholder. A mask rule refuses streamed requests, since a match can
+# straddle two chunks.
+# Rules read text blocks, tool results included, and nothing else: thinking
+# blocks, tool-call input, images and documents pass unread. Guards run on
+# chat routes only: the other endpoint families are not guarded, and
+# count_tokens never leaves the proxy.
+# fail_policy is "closed" (a failing guard refuses the request) or "open".
+# Off by default: no section, no rules. Needs the guardrails feature
+# (cargo build --features guardrails); rules in a build without it refuse
+# to start. A change here needs a restart.
+# [server.guardrails]
+# fail_policy = "closed"
+# key_file = "guardrails.key"
+# [[server.guardrails.rules]]
+# pattern = 'sk-[A-Za-z0-9_-]{16,}'
+# action = "mask"
+# [[server.guardrails.rules]]
+# pattern = 'ghp_[A-Za-z0-9]{36}'
+# action = "mask"
+# placeholder = "[REDACTED]"
+# [[server.guardrails.rules]]
+# pattern = '\bmalware\b'
+# action = "deny"
+# reason = "this request names forbidden content"
+
 # The Ollama server API at the root (plan 13), for a client that can be
 # pointed only at an Ollama server: GET /api/version, GET /api/tags,
 # POST /api/show, POST /api/chat and POST /api/generate, answered by one

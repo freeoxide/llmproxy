@@ -753,6 +753,7 @@ fn embedded_server_config() -> ServerConfig {
         tls: None,
         preflight: Default::default(),
         semantic_cache: Default::default(),
+        guardrails: Default::default(),
     }
 }
 

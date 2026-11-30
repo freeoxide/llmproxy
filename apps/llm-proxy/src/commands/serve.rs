@@ -652,6 +652,7 @@ mod tests {
                     tls: None,
                     preflight: Default::default(),
                     semantic_cache: Default::default(),
+                    guardrails: Default::default(),
                 },
                 auth: AuthConfig {
                     mode: AuthMode::None,

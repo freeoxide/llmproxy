@@ -79,6 +79,33 @@ pub struct AppState {
     /// by a hot reload (plan 07 step 11); requests already holding an engine
     /// clone finish on it.
     engine: Arc<EngineSlot>,
+    /// The key digest placeholders are derived under, read or created when
+    /// the first engine that needs it is built and kept for the process
+    /// with the file it came from: a key file removed or replaced later
+    /// never changes the placeholders of a running proxy.
+    #[cfg(feature = "guardrails")]
+    guard_key: GuardKey,
+}
+
+/// The digest key the state's engines share, and the file it was read from.
+#[cfg(feature = "guardrails")]
+type GuardKey =
+    Arc<std::sync::Mutex<Option<(std::path::PathBuf, Arc<llm_proxy_guardrails::DigestKey>)>>>;
+
+/// The rejection a deny rule answers with. A config file without it is
+/// refused at load; this covers a config built in code.
+#[cfg(feature = "guardrails")]
+fn deny_reason(
+    rule: &llm_proxy_core::GuardRuleConfig,
+    name: &str,
+) -> Result<String, llm_proxy_engine::EngineError> {
+    match rule.reason.as_deref() {
+        Some(reason) if !reason.is_empty() => Ok(reason.to_owned()),
+        _ => Err(llm_proxy_engine::EngineError::Internal(format!(
+            "{name}.reason is required when action = \"deny\": it is the rejection the client \
+             receives"
+        ))),
+    }
 }
 
 /// The one engine slot, lazily built once and hot-swappable afterwards.
@@ -220,6 +247,8 @@ impl AppState {
             affinity: Arc::new(llm_proxy_engine::AffinityTable::default()),
             runtime_issued_keys: Arc::from(Vec::new()),
             engine: Arc::new(EngineSlot::default()),
+            #[cfg(feature = "guardrails")]
+            guard_key: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -510,10 +539,129 @@ impl AppState {
             ));
             builder = builder.cache(semantic);
         }
+        #[cfg(feature = "guardrails")]
+        for guard in self.guards_from(&config.server.guardrails)? {
+            builder = builder.guard(guard);
+        }
         if !egress.is_empty() {
             builder = builder.egress_clients(egress);
         }
         builder.build().map(Arc::new)
+    }
+
+    /// One guard per rule of `[server.guardrails]`, in order, under the
+    /// section's fail policy: a mask rule is a masking guard on both sides,
+    /// deny and warn rules deny-only guards on the request side.
+    #[cfg(feature = "guardrails")]
+    fn guards_from(
+        &self,
+        guardrails: &llm_proxy_core::GuardrailsConfig,
+    ) -> Result<Vec<Arc<dyn llm_proxy_engine::Guard>>, llm_proxy_engine::EngineError> {
+        use llm_proxy_guardrails::FailPolicy;
+
+        let fail_policy = match guardrails.fail_policy {
+            llm_proxy_core::GuardFailPolicy::Open => FailPolicy::Open,
+            llm_proxy_core::GuardFailPolicy::Closed => FailPolicy::Closed,
+        };
+        guardrails
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| self.guard_from(guardrails, index, rule, fail_policy))
+            .collect()
+    }
+
+    /// The guard of rule `index` of the section. Its label is the reason a
+    /// deny rule rejects with and a warn rule logs under.
+    #[cfg(feature = "guardrails")]
+    fn guard_from(
+        &self,
+        guardrails: &llm_proxy_core::GuardrailsConfig,
+        index: usize,
+        rule: &llm_proxy_core::GuardRuleConfig,
+        fail_policy: llm_proxy_guardrails::FailPolicy,
+    ) -> Result<Arc<dyn llm_proxy_engine::Guard>, llm_proxy_engine::EngineError> {
+        use llm_proxy_core::GuardAction;
+        use llm_proxy_guardrails::{Guardrail, PatternRule, RuleAction, RuleScope};
+
+        let name = format!("server.guardrails.rules[{index}]");
+        let (action, scope, label) = match rule.action {
+            GuardAction::Deny => (
+                RuleAction::Deny,
+                RuleScope::Requests,
+                deny_reason(rule, &name)?,
+            ),
+            GuardAction::Warn => (
+                RuleAction::Warn,
+                RuleScope::Requests,
+                rule.reason.clone().unwrap_or_else(|| name.clone()),
+            ),
+            GuardAction::Mask => (
+                RuleAction::Mask {
+                    placeholder: self.mask_placeholder(guardrails, rule, &name)?,
+                },
+                RuleScope::Both,
+                "masked by pattern rule".to_owned(),
+            ),
+        };
+        let pattern = PatternRule::new(&rule.pattern, action, scope, &label)
+            .map_err(|error| llm_proxy_engine::EngineError::Internal(format!("{name}: {error}")))?;
+        let built: Arc<dyn llm_proxy_guardrails::GuardRule> = Arc::new(pattern);
+        Ok(if rule.action == GuardAction::Mask {
+            Arc::new(Guardrail::masking(built, fail_policy))
+        } else {
+            Arc::new(Guardrail::deny_only(built, fail_policy))
+        })
+    }
+
+    /// What a mask rule puts in place of a match: its `placeholder`, or a
+    /// digest under the section's key.
+    #[cfg(feature = "guardrails")]
+    fn mask_placeholder(
+        &self,
+        guardrails: &llm_proxy_core::GuardrailsConfig,
+        rule: &llm_proxy_core::GuardRuleConfig,
+        name: &str,
+    ) -> Result<llm_proxy_guardrails::Placeholder, llm_proxy_engine::EngineError> {
+        use llm_proxy_guardrails::Placeholder;
+
+        if let Some(fixed) = &rule.placeholder {
+            return Ok(Placeholder::Fixed(fixed.clone()));
+        }
+        let Some(path) = guardrails.key_file.as_deref() else {
+            return Err(llm_proxy_engine::EngineError::Internal(format!(
+                "{name} sets no placeholder, so it uses digest placeholders, but \
+                 server.guardrails.key_file is not set"
+            )));
+        };
+        Ok(Placeholder::Digest(self.digest_key(path)?))
+    }
+
+    /// The digest key at `path`: the one this state already read from that
+    /// file, else the file's 32 bytes, else a new key written there.
+    #[cfg(feature = "guardrails")]
+    fn digest_key(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Arc<llm_proxy_guardrails::DigestKey>, llm_proxy_engine::EngineError> {
+        let mut held = self
+            .guard_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((held_path, key)) = held.as_ref()
+            && held_path == path
+        {
+            return Ok(Arc::clone(key));
+        }
+        let key = Arc::new(
+            llm_proxy_guardrails::DigestKey::load_or_create(path).map_err(|error| {
+                llm_proxy_engine::EngineError::Internal(format!(
+                    "[server.guardrails] key_file: {error}"
+                ))
+            })?,
+        );
+        *held = Some((path.to_path_buf(), Arc::clone(&key)));
+        Ok(key)
     }
 
     /// Swaps in a freshly built engine (plan 07 step 11): new requests use
@@ -586,6 +734,7 @@ mod tests {
                 tls: None,
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
+                guardrails: Default::default(),
             },
             auth: Default::default(),
             storage: None,
@@ -1483,5 +1632,157 @@ mod tests {
             "client secret/verifier must not appear in Debug, got: {debug}"
         );
         assert!(debug.contains("laptop"), "key id may appear: {debug}");
+    }
+
+    #[cfg(feature = "guardrails")]
+    mod guard_rules {
+        use super::*;
+        use llm_proxy_core::GuardrailsConfig;
+        use llm_proxy_protocol::core::{CoreContent, CoreMessage, CoreRequest, CoreRole, ModelRef};
+
+        fn bare_state() -> AppState {
+            AppState::new(
+                make_app_config(),
+                make_provider_registry(),
+                ProviderAdapterRegistry::builtin(),
+                ProxyClient::new(),
+                make_build_info(),
+            )
+        }
+
+        fn section(toml_text: &str) -> GuardrailsConfig {
+            toml::from_str(toml_text).expect("a [server.guardrails] section")
+        }
+
+        async fn text_after_guards(
+            state: &AppState,
+            guardrails: &GuardrailsConfig,
+            text: &str,
+        ) -> String {
+            let mut core = CoreRequest {
+                model: ModelRef {
+                    requested: "m".to_owned(),
+                    upstream: None,
+                },
+                system: Vec::new(),
+                messages: vec![CoreMessage {
+                    role: CoreRole::User,
+                    content: vec![CoreContent::Text {
+                        text: text.to_owned(),
+                        cache: None,
+                    }],
+                }],
+                tools: Vec::new(),
+                tool_choice: None,
+                sampling: Default::default(),
+                stream: false,
+                metadata: Default::default(),
+                provider_hints: Default::default(),
+            };
+            for guard in state.guards_from(guardrails).expect("the guards build") {
+                guard
+                    .transform_request(&mut core)
+                    .await
+                    .expect("the transform runs");
+            }
+            match core.messages[0].content.first() {
+                Some(CoreContent::Text { text, .. }) => text.clone(),
+                other => panic!("text block expected, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn an_empty_section_builds_no_guard() {
+            let state = bare_state();
+            assert!(
+                state
+                    .guards_from(&GuardrailsConfig::default())
+                    .expect("no rules, nothing to fail")
+                    .is_empty()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_key_file_replaced_or_removed_after_the_first_build_changes_no_placeholder() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("keys").join("guardrails.key");
+            let digest_rule = section(&format!(
+                "key_file = \"{}\"\n\n[[rules]]\npattern = 'sk-[a-z0-9]+'\naction = \"mask\"\n",
+                path.display()
+            ));
+            let state = bare_state();
+            let prompt = "rotate sk-clientsecret77 now";
+            let first = text_after_guards(&state, &digest_rule, prompt).await;
+            assert!(
+                first.starts_with("rotate [REDACTED:") && first.ends_with("] now"),
+                "got {first}"
+            );
+
+            std::fs::write(&path, [9u8; 32]).unwrap();
+            assert_eq!(
+                text_after_guards(&state, &digest_rule, prompt).await,
+                first,
+                "another key on disk changes nothing for a running proxy"
+            );
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                text_after_guards(&state, &digest_rule, prompt).await,
+                first,
+                "a removed key file changes nothing for a running proxy"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_key_file_of_the_wrong_length_fails_the_build_naming_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("guardrails.key");
+            std::fs::write(&path, b"too short").unwrap();
+            let digest_rule = section(&format!(
+                "key_file = \"{}\"\n\n[[rules]]\npattern = 'a+'\naction = \"mask\"\n",
+                path.display()
+            ));
+            let error = bare_state()
+                .guards_from(&digest_rule)
+                .expect_err("a key file of another length never serves");
+            let shown = error.to_string();
+            assert!(
+                shown.contains("server.guardrails")
+                    && shown.contains(&path.display().to_string())
+                    && shown.contains("holds 9 bytes"),
+                "the error names the section, the file and its length: {shown}"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"too short",
+                "the file is left as it was"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_digest_rule_with_no_key_file_fails_the_build() {
+            let digest_rule = section("[[rules]]\npattern = 'a+'\naction = \"mask\"\n");
+            let error = bare_state()
+                .guards_from(&digest_rule)
+                .expect_err("a digest placeholder needs a key");
+            let shown = error.to_string();
+            assert!(
+                shown.contains("server.guardrails.rules[0]")
+                    && shown.contains("server.guardrails.key_file is not set"),
+                "got {shown}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_deny_rule_with_no_reason_fails_the_build() {
+            let section = section("[[rules]]\npattern = 'a+'\naction = \"deny\"\n");
+            let error = bare_state()
+                .guards_from(&section)
+                .expect_err("a deny rule needs its rejection");
+            let shown = error.to_string();
+            assert!(
+                shown.contains("server.guardrails.rules[0].reason is required"),
+                "got {shown}"
+            );
+        }
     }
 }

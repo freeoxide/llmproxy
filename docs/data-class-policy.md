@@ -160,11 +160,19 @@ features)
   arguments to the configured upstream MCP servers — the same egress the
   proxy performs for chat — and retains none of them.
 
-### Guardrails — the `llm-proxy-guardrails` crate
+### Guardrails — `[server.guardrails]` (the `guardrails` feature)
 
-- **Stores:** nothing. Guards are configuration (patterns, actions);
-  masking rewrites text in flight. Fail-policy choices are logged as
-  events, without the text that triggered them.
+- **Stores:** nothing from a request or a response. Guards are
+  configuration (patterns, actions); masking rewrites text in flight and
+  keeps no value a placeholder replaced. A warn rule logs its label and
+  the number of matches, never the matched text. A fail-policy choice is
+  logged as an event, without the text that triggered it.
+- **Where:** a mask rule without a `placeholder` derives its placeholders
+  under a 32-byte key in the configured `key_file`. The key is created
+  with mode 0600 when the file is missing and read at each start. A file
+  of another length is refused and left alone.
+- **Retention:** the key file stays until the operator deletes it.
+  Replacing the key changes every placeholder.
 
 ## Not built
 

@@ -403,6 +403,7 @@ fn test_config() -> AppConfig {
             tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
             cache: Default::default(),
             idempotency: Default::default(),
             metrics: Default::default(),

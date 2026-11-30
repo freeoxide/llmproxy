@@ -56,8 +56,8 @@ source-guard tests stay in place until pools are built.
 
 ### Features
 
-- MCP gateway, admin web UI, semantic cache and non-chat endpoints are optional
-  crates behind cargo features.
+- MCP gateway, admin web UI, semantic cache, pattern guardrails and
+  non-chat endpoints are optional crates behind cargo features.
 - Reseller billing is out of scope. The usage ledger exposes what an external
   billing system needs.
 

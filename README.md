@@ -25,11 +25,8 @@ crates/llm-proxy-store-redis       [replica] shared limits/budgets in Redis
 crates/llm-proxy-store-postgres    [replica] shared limits/budgets in Postgres
 crates/llm-proxy-admin             admin surface: keys, usage, config, UI, MCP tools
 crates/llm-proxy-semantic-cache    [server.semantic_cache]
+crates/llm-proxy-guardrails        [server.guardrails]
 crates/llm-proxy-mcp               MCP gateway ([mcp], own tokens)
-# No daemon feature: embedders wire guards through
-# EngineBuilder::guard (llm-proxy-guardrails never becomes a daemon
-# dependency).
-crates/llm-proxy-guardrails        guards with modes and fail policies
 
 # Language bindings (plan 10) — standalone workspaces packaged for PyPI/npm:
 bindings/python                 llm-proxy wheel (pyo3 + maturin)
@@ -52,6 +49,12 @@ The same feature carries the `native` route: a provider whose
 `/providers/{provider}/native/` forwarded to that adapter's `endpoint`, a
 base URL, with the provider's credential. The whole answer is read before
 any of it is sent, so a streamed answer arrives in one piece.
+
+The pattern guardrails are a daemon feature as well: build with
+`--features guardrails` and write `[server.guardrails]`, whose rules deny,
+warn or mask text in a chat request. Configured rules refuse to start in a
+build without the feature. A mask rule refuses streamed requests, since a
+match can straddle two chunks. `config.toml.example` has the section.
 
 Live integration suites for the replica stores, the MCP gateway and the
 endpoint families ship `#[ignore]`d so the default test run needs no

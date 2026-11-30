@@ -23,6 +23,8 @@ sqlite = ["llm-proxy-storage/sqlite"]
 admin = ["llm-proxy-server/admin"]
 # The semantic response cache (plan 09 step 5).
 semantic-cache = ["llm-proxy-server/semantic-cache"]
+# The pattern guardrails (plan 09 step 4).
+guardrails = ["llm-proxy-server/guardrails"]
 # The non-chat endpoint families on the router (plan 09 step 7).
 endpoint-families = ["llm-proxy-server/endpoint-families"]
 # Everything the standalone daemon needs.

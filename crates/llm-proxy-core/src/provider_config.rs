@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use regex::Regex;
 use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -324,6 +325,11 @@ pub struct ServerConfig {
     /// `docs/data-class-policy.md`.
     #[serde(default)]
     pub semantic_cache: SemanticCacheConfig,
+    /// Guardrails (plan 09 step 4): off by default, no rules. Needs the
+    /// server crate's `guardrails` feature; with the feature off,
+    /// configured rules refuse to start.
+    #[serde(default)]
+    pub guardrails: GuardrailsConfig,
 }
 
 /// Listener TLS (`[server.tls]`): one certificate and key for every socket
@@ -381,6 +387,171 @@ fn default_semantic_max_entries() -> usize {
 
 fn default_semantic_threshold() -> f32 {
     0.95
+}
+
+/// Guardrail settings (`[server.guardrails]`, plan 09 step 4): pattern
+/// rules over the text of a chat request. Guards run before egress in the
+/// chat lifecycle alone; the non-chat endpoint families and token counting
+/// are not guarded.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardrailsConfig {
+    /// What every guard does when its own machinery fails.
+    #[serde(default)]
+    pub fail_policy: GuardFailPolicy,
+    /// The file holding the 32-byte key that digest placeholders are
+    /// derived under, created with mode 0600 when missing. A mask rule
+    /// that sets no `placeholder` needs it. The path is used as given, like
+    /// [`StorageConfig::path`].
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+    /// The rules, each running as its own guard, in order. At most 64.
+    #[serde(default)]
+    pub rules: Vec<GuardRuleConfig>,
+}
+
+/// What a guard does when its own machinery fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardFailPolicy {
+    /// Serve the request and log the failure.
+    Open,
+    /// Refuse the request.
+    #[default]
+    Closed,
+}
+
+/// One rule of `[server.guardrails]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardRuleConfig {
+    /// The regular expression a text is matched against.
+    pub pattern: String,
+    /// What a match does.
+    pub action: GuardAction,
+    /// For `deny`, the rejection the client receives: required. For `warn`,
+    /// the label the warning names; the rule's position when absent.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// For `mask`, the text a match becomes, taken literally. Absent means
+    /// a digest of the match under `key_file`: the same value always
+    /// becomes the same text.
+    #[serde(default)]
+    pub placeholder: Option<String>,
+}
+
+/// What a match of a `[server.guardrails]` rule does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardAction {
+    /// Refuse the request with the rule's `reason`.
+    Deny,
+    /// Log the rule's label and the number of matches, never the matched
+    /// text, and change nothing.
+    Warn,
+    /// Replace the match. While any mask rule is configured, a streamed
+    /// request is refused.
+    Mask,
+}
+
+/// At most this many rules in `[server.guardrails]`.
+const MAX_GUARD_RULES: usize = 64;
+
+/// What a digest placeholder looks like, tried against every pattern: the
+/// key does not exist while the config loads, so a real digest cannot be
+/// computed.
+const DIGEST_PLACEHOLDER_PROBES: [&str; 2] =
+    ["[REDACTED:0000000000000000]", "[REDACTED:ffffffffffffffff]"];
+
+/// Validation of `[server.guardrails]` at config load: every pattern
+/// compiles and matches something, a deny rule names its rejection, a
+/// digest mask rule has a key file, `placeholder` is read by mask rules
+/// alone, and no placeholder matches any pattern of the section (each pass
+/// would mask the placeholder again).
+fn validate_guardrails(guardrails: &GuardrailsConfig) -> Result<(), CoreError> {
+    let refuse = |message: String| CoreError::ConfigValidation {
+        message,
+        source: None,
+    };
+    if guardrails.rules.len() > MAX_GUARD_RULES {
+        return Err(refuse(format!(
+            "server.guardrails.rules holds {} rules; at most {MAX_GUARD_RULES}",
+            guardrails.rules.len()
+        )));
+    }
+    if guardrails
+        .key_file
+        .as_deref()
+        .is_some_and(|path| path.as_os_str().is_empty())
+    {
+        return Err(refuse(
+            "server.guardrails.key_file must not be empty".to_owned(),
+        ));
+    }
+    let patterns = guardrails
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            let name = format!("server.guardrails.rules[{index}]");
+            if rule.pattern.is_empty() {
+                return Err(refuse(format!("{name}.pattern must not be empty")));
+            }
+            let pattern = Regex::new(&rule.pattern)
+                .map_err(|error| refuse(format!("{name}.pattern does not compile: {error}")))?;
+            // Such a pattern matches at every position of every text.
+            if pattern.is_match("") {
+                return Err(refuse(format!(
+                    "{name}.pattern matches the empty text, so every request would match"
+                )));
+            }
+            Ok(pattern)
+        })
+        .collect::<Result<Vec<Regex>, CoreError>>()?;
+    for (index, rule) in guardrails.rules.iter().enumerate() {
+        let name = format!("server.guardrails.rules[{index}]");
+        if rule.action == GuardAction::Mask {
+            if rule.placeholder.is_none() && guardrails.key_file.is_none() {
+                return Err(refuse(format!(
+                    "{name} sets no placeholder, so it uses digest placeholders, but \
+                     server.guardrails.key_file is not set"
+                )));
+            }
+        } else if rule.placeholder.is_some() {
+            return Err(refuse(format!(
+                "{name}.placeholder is read by mask rules only; remove it or set \
+                 action = \"mask\""
+            )));
+        }
+        if rule.action == GuardAction::Deny && rule.reason.as_deref().is_none_or(str::is_empty) {
+            return Err(refuse(format!(
+                "{name}.reason is required when action = \"deny\": it is the rejection the \
+                 client receives"
+            )));
+        }
+        let placeholders: Vec<&str> = match (rule.action, rule.placeholder.as_deref()) {
+            (GuardAction::Mask, None) => DIGEST_PLACEHOLDER_PROBES.to_vec(),
+            (_, Some(placeholder)) => vec![placeholder],
+            (_, None) => Vec::new(),
+        };
+        for (other, pattern) in patterns.iter().enumerate() {
+            if placeholders
+                .iter()
+                .any(|placeholder| pattern.is_match(placeholder))
+            {
+                let what = if rule.placeholder.is_some() {
+                    format!("{name}.placeholder")
+                } else {
+                    format!("{name}'s digest placeholder")
+                };
+                return Err(refuse(format!(
+                    "{what} is matched by the pattern of server.guardrails.rules[{other}]; \
+                     each pass would mask the placeholder again"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Per-endpoint-family settings (audit conflict 16): the body limit and
@@ -3185,6 +3356,7 @@ pub fn load_app_config(path: impl AsRef<Path>) -> Result<AppConfig, CoreError> {
             source: None,
         });
     }
+    validate_guardrails(&cfg.server.guardrails)?;
     if cfg.server.idempotency.enabled && cfg.server.idempotency.ttl.is_zero() {
         return Err(CoreError::ConfigValidation {
             message: "server.idempotency.ttl must be greater than 0s when \
@@ -6566,6 +6738,256 @@ enabled = true"#,
         assert!(
             error.to_string().contains("mutually exclusive"),
             "the refusal must name the conflict, got: {error}"
+        );
+    }
+
+    #[test]
+    fn guardrails_are_off_by_default_closed_and_parse_a_section() {
+        let (_dir, path) = write_app_config("");
+        let config = load_app_config(&path).expect("valid config");
+        assert!(
+            config.server.guardrails.rules.is_empty(),
+            "no section, no rules"
+        );
+        assert_eq!(
+            config.server.guardrails.fail_policy,
+            GuardFailPolicy::Closed
+        );
+
+        let (_dir, path) = write_app_config(
+            r#"
+[server.guardrails]
+fail_policy = "open"
+key_file = "guardrails.key"
+
+[[server.guardrails.rules]]
+pattern = 'sk-[A-Za-z0-9_-]{16,}'
+action = "mask"
+placeholder = "[REDACTED]"
+
+[[server.guardrails.rules]]
+pattern = 'ghp_[A-Za-z0-9]{36}'
+action = "mask"
+
+[[server.guardrails.rules]]
+pattern = "forbidden-topic"
+action = "warn"
+reason = "a forbidden topic was named"
+
+[[server.guardrails.rules]]
+pattern = '\bmalware\b'
+action = "deny"
+reason = "this request names forbidden content""#,
+        );
+        let config = load_app_config(&path).expect("a well-formed section loads");
+        let guardrails = &config.server.guardrails;
+        assert_eq!(guardrails.fail_policy, GuardFailPolicy::Open);
+        assert_eq!(
+            guardrails.key_file.as_deref(),
+            Some(std::path::Path::new("guardrails.key"))
+        );
+        let actions: Vec<GuardAction> = guardrails.rules.iter().map(|rule| rule.action).collect();
+        assert_eq!(
+            actions,
+            vec![
+                GuardAction::Mask,
+                GuardAction::Mask,
+                GuardAction::Warn,
+                GuardAction::Deny
+            ]
+        );
+        assert_eq!(
+            guardrails.rules[1].placeholder, None,
+            "a mask rule without a placeholder takes the digest"
+        );
+        assert_eq!(
+            guardrails.rules[3].reason.as_deref(),
+            Some("this request names forbidden content")
+        );
+    }
+
+    /// The config with `extra` after `[server]`: its load must fail with
+    /// `expected` in the message.
+    fn assert_refused(extra: &str, expected: &str) {
+        let (_dir, path) = write_app_config(extra);
+        let error = load_app_config(&path)
+            .expect_err("a section that cannot serve must be refused at load time");
+        assert!(
+            error.to_string().contains(expected),
+            "expected {expected:?} in: {error}"
+        );
+    }
+
+    #[test]
+    fn a_rule_that_cannot_serve_is_refused_naming_its_field() {
+        let cases: [(&str, &str); 10] = [
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "sk-("
+action = "warn""#,
+                "server.guardrails.rules[0].pattern does not compile",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = ""
+action = "warn""#,
+                "server.guardrails.rules[0].pattern must not be empty",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "sk-|"
+action = "mask""#,
+                "server.guardrails.rules[0].pattern matches the empty text, so every request \
+                 would match",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = '\bmalware\b'
+action = "deny""#,
+                r#"server.guardrails.rules[0].reason is required when action = "deny""#,
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = '\bmalware\b'
+action = "deny"
+reason = """#,
+                r#"server.guardrails.rules[0].reason is required when action = "deny""#,
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = 'sk-[a-z0-9]+'
+action = "mask""#,
+                "server.guardrails.rules[0] sets no placeholder, so it uses digest placeholders, \
+                 but server.guardrails.key_file is not set",
+            ),
+            (
+                r#"
+[server.guardrails]
+key_file = ""
+
+[[server.guardrails.rules]]
+pattern = 'sk-[a-z0-9]+'
+action = "mask""#,
+                "server.guardrails.key_file must not be empty",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "forbidden"
+action = "warn"
+placeholder = "[REDACTED]""#,
+                "server.guardrails.rules[0].placeholder is read by mask rules only",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "forbidden"
+action = "block""#,
+                "unknown variant `block`, expected one of `deny`, `warn`, `mask`",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "forbidden"
+action = "warn"
+scope = "both""#,
+                "unknown field `scope`",
+            ),
+        ];
+        for (extra, expected) in cases {
+            assert_refused(extra, expected);
+        }
+    }
+
+    #[test]
+    fn an_unknown_guardrails_value_is_refused_naming_it() {
+        assert_refused(
+            r#"
+[server.guardrails]
+fail_policy = "soft""#,
+            "unknown variant `soft`, expected `open` or `closed`",
+        );
+        assert_refused(
+            r#"
+[server.guardrails]
+mode = "closed""#,
+            "unknown field `mode`",
+        );
+    }
+
+    /// A placeholder any pattern of the section matches would be masked
+    /// again on the next pass, so the pair is refused naming both rules.
+    #[test]
+    fn a_placeholder_that_a_pattern_matches_again_is_refused_naming_both_rules() {
+        let cases: [(&str, &str); 3] = [
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = 'sk-[a-z0-9]+'
+action = "mask"
+placeholder = "[REDACTED]"
+
+[[server.guardrails.rules]]
+pattern = "REDACTED"
+action = "mask""#,
+                "server.guardrails.rules[0].placeholder is matched by the pattern of \
+                 server.guardrails.rules[1]",
+            ),
+            (
+                r#"
+[server.guardrails]
+key_file = "guardrails.key"
+
+[[server.guardrails.rules]]
+pattern = 'sk-[a-z0-9]+'
+action = "mask"
+
+[[server.guardrails.rules]]
+pattern = '\[REDACTED:[0-9a-f]{16}\]'
+action = "mask""#,
+                "server.guardrails.rules[0]'s digest placeholder is matched by the pattern of \
+                 server.guardrails.rules[1]",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "[A-Z]+"
+action = "mask"
+placeholder = "[REDACTED]""#,
+                "server.guardrails.rules[0].placeholder is matched by the pattern of \
+                 server.guardrails.rules[0]",
+            ),
+        ];
+        for (extra, expected) in cases {
+            assert_refused(extra, expected);
+        }
+    }
+
+    #[test]
+    fn sixty_four_guard_rules_load_and_sixty_five_are_refused() {
+        let rules = |count: usize| -> String {
+            (0..count)
+                .map(|_| {
+                    r#"
+[[server.guardrails.rules]]
+pattern = "a"
+action = "warn""#
+                })
+                .collect()
+        };
+        let (_dir, path) = write_app_config(&rules(64));
+        let config = load_app_config(&path).expect("the bound is inclusive");
+        assert_eq!(config.server.guardrails.rules.len(), 64);
+
+        assert_refused(
+            &rules(65),
+            "server.guardrails.rules holds 65 rules; at most 64",
         );
     }
 
