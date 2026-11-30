@@ -5,7 +5,7 @@
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::{Hmac, Mac};
 use secrecy::{ExposeSecret, ExposeSecretMut, SecretSlice};
 use sha2::Sha256;
 
@@ -92,8 +92,10 @@ impl Eq for DigestKey {}
 impl DigestKey {
     /// The key at `path`: read when the file holds 32 bytes, created with
     /// mode 0600 (and a missing parent with 0700) when the file is missing.
-    /// A file of any other length is an error and is left as it is: a new
-    /// key would change every placeholder, so a key is never replaced.
+    /// A new key is written beside `path` and linked into place, so `path`
+    /// only ever exists whole and a key already there is never replaced. A
+    /// file of any other length is an error and is left as it is: a new key
+    /// would change every placeholder.
     ///
     /// # Errors
     ///
@@ -116,10 +118,10 @@ impl DigestKey {
     pub fn placeholder(&self, value: &[u8]) -> String {
         let mut mac = self.mac.clone();
         mac.update(value);
-        let tag = mac.finalize();
+        let tag = mac.finalize().into_bytes();
         let mut placeholder = String::with_capacity(PREFIX.len() + 2 * TAG_BYTES + 1);
         placeholder.push_str(PREFIX);
-        push_lower_hex(&mut placeholder, tag.as_bytes().iter().take(TAG_BYTES));
+        push_lower_hex(&mut placeholder, tag.iter().take(TAG_BYTES));
         placeholder.push(SUFFIX);
         placeholder
     }
@@ -132,6 +134,7 @@ impl DigestKey {
                 found,
             });
         }
+        warn_if_open_to_others(path);
         Self::with_key(SecretSlice::from(bytes), path)
     }
 
@@ -167,23 +170,67 @@ impl DigestKey {
                 source,
             })?;
         }
-        let written = open_new_private(path).and_then(|mut file| {
+        let nonce = getrandom::u64().map_err(|source| DigestError::Random {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let staged = staged_path(path, nonce);
+        let written = open_new_private(&staged).and_then(|mut file| {
             file.write_all(key.expose_secret())?;
             file.sync_all()
         });
-        match written {
-            Ok(()) => {}
-            // Another process created the file first: every placeholder must
-            // come from the one key on disk.
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => return Self::load(path),
-            Err(source) => {
-                return Err(DigestError::Create {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+        if let Err(source) = written {
+            discard(&staged);
+            return Err(DigestError::Create {
+                path: path.to_path_buf(),
+                source,
+            });
         }
-        Self::with_key(key, path)
+        // A hard link fails when the target exists and never replaces it.
+        let installed = std::fs::hard_link(&staged, path);
+        discard(&staged);
+        match installed {
+            Ok(()) => Self::with_key(key, path),
+            // Another process put its key there first. It is whole, since it
+            // was linked into place and not written in place.
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => Self::load(path),
+            Err(source) => Err(DigestError::Create {
+                path: path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+}
+
+fn staged_path(path: &Path, nonce: u64) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{nonce:016x}.tmp"));
+    PathBuf::from(name)
+}
+
+fn discard(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != ErrorKind::NotFound
+    {
+        tracing::debug!(path = %path.display(), %error, "a staged key file was left behind");
+    }
+}
+
+/// An existing key file that group or others can read lets them confirm
+/// guessed secrets from the placeholders, so the operator is told.
+#[cfg(unix)]
+fn warn_if_open_to_others(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)
+        .map(|metadata| metadata.permissions().mode() & 0o777)
+        .unwrap_or(0);
+    if mode & 0o077 != 0 {
+        tracing::warn!(
+            path = %path.display(),
+            mode = format!("{mode:o}"),
+            "the guardrails key file is open to group or others; make it mode 600, since anyone \
+             who can read it can confirm guessed secrets from the placeholders"
+        );
     }
 }
 
@@ -234,5 +281,22 @@ mod tests {
             format!("{key:?}"),
             "DigestKey { key: SecretBox<[u8]>([REDACTED]), .. }"
         );
+    }
+
+    /// The losing side of two creators: a key already in place is read
+    /// back as it is, and the staged copy does not stay.
+    #[test]
+    fn a_creator_that_finds_a_key_already_there_reads_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("guardrails.key");
+        let existing = [7u8; KEY_BYTES];
+        std::fs::write(&path, existing).unwrap();
+
+        let key = DigestKey::create(&path).unwrap();
+
+        assert_eq!(key, DigestKey::load(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), existing);
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "only the key file is left behind");
     }
 }

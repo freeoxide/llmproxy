@@ -28,7 +28,7 @@ use llm_proxy_engine::{
     ClientDialect, EngineBuilder, EngineRequest, EngineResponse, InboundRequest,
 };
 use llm_proxy_protocol::core::{CoreEvent, CoreRequest, CoreResponse};
-use llm_proxy_storage::{EventBus, NoopBus};
+use llm_proxy_storage::{EventBus, NoopBus, ProxyEvent, RecordingBus};
 use secrecy::SecretString;
 
 const ECHO_PROTOCOL: &str = "echo_v1";
@@ -454,8 +454,10 @@ async fn the_engine_drives_admission_reserve_then_settle() {
         "a successful request reserves then settles"
     );
 
-    // A guard rejection settles as failed without egress.
+    // A request the guards refuse never reaches admission, so it reserves
+    // nothing and nothing can leak.
     admission.events.lock().expect("admission lock").clear();
+    let bus = Arc::new(RecordingBus::new());
     let failing = EngineBuilder::new(config())
         .register_adapter(Arc::new(EchoAdapter))
         .expect("adapter registers")
@@ -467,7 +469,7 @@ async fn the_engine_drives_admission_reserve_then_settle() {
         ))
         .admission(Arc::clone(&admission) as Arc<dyn Admission>)
         .guard(Arc::new(BlockSecretText) as Arc<dyn Guard>)
-        .event_bus(Arc::new(NoopBus) as Arc<dyn EventBus>)
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
         .build()
         .expect("engine builds");
     let error = failing
@@ -475,10 +477,19 @@ async fn the_engine_drives_admission_reserve_then_settle() {
         .await
         .expect_err("guard rejects");
     assert!(matches!(error, EngineError::InvalidRequest(ref msg) if msg.contains("guard")));
+    assert!(
+        admission.events.lock().expect("admission lock").is_empty(),
+        "a request the guards refuse reserves nothing: {:?}",
+        admission.events.lock().expect("admission lock")
+    );
+    let failed = bus
+        .snapshot()
+        .into_iter()
+        .filter(|event| matches!(event, ProxyEvent::ResponseFailed(_)))
+        .count();
     assert_eq!(
-        admission.events.lock().expect("admission lock").as_slice(),
-        ["reserve", "settle-failed"],
-        "a rejected request refunds its reservation"
+        failed, 1,
+        "the refusal is still recorded as a failed request"
     );
 
     // An upstream failure after a successful reserve must not leak the

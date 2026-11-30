@@ -19,10 +19,10 @@ llm-proxy-protocol = { workspace = true }
 
 async-trait = { workspace = true }
 getrandom = "0.4"
-hmac = "0.13"
+hmac = "0.12"
 regex = { workspace = true }
 secrecy = { workspace = true }
-sha2 = "0.11"
+sha2 = "0.10"
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

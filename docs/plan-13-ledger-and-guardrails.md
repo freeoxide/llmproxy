@@ -413,10 +413,14 @@ that keeps provider prompt caches hitting.
   the hash, so one value has one placeholder under every rule, and no
   value is kept anywhere, so nothing can turn a placeholder back.
 - `key_file` holds 32 bytes and is created with mode 0600 (a missing parent
-  with 0700) when the file is missing. A file of any other length is an
-  error and is left as it is, because a new key would change every
-  placeholder. The path is used as given. A server state keeps the key it
-  first read from a path for the life of the process.
+  with 0700) when the file is missing. A new key is written beside the
+  file and linked into place, so the file only ever exists whole and a key
+  already there is never replaced, whoever else is creating it at the same
+  time. A file of any other length is an error and is left as it is,
+  because a new key would change every placeholder. One that group or
+  others can read is used, with a warning naming it. In the daemon a
+  relative path is taken from the config file's directory. A server state
+  keeps the key it first read from a path for the life of the process.
 - `fail_policy` is `closed` or `open`, for a guard whose own machinery
   fails.
 - Config load refuses a pattern that is empty, that matches the empty
@@ -426,9 +430,14 @@ that keeps provider prompt caches hitting.
   pattern of the section matches, since each pass would mask the
   placeholder again.
 - The server crate's `guardrails` feature builds the guards, one per rule
-  in order; the daemon and the SDK forward it. A mask rule is a masking
-  guard on both sides. Deny and warn rules are deny-only guards on the
-  request side. With the feature off, configured rules refuse to start.
+  in the order listed; the daemon and the SDK forward it. A mask rule is a
+  masking guard on both sides. Deny and warn rules are deny-only guards on
+  the request side. The engine runs the guards in order, each inspecting
+  the request as the guards before it left it and then rewriting it,
+  before any replay, cache lookup, single-flight join or reservation. A
+  rule therefore judges what the earlier rules left, a cache hit never
+  answers what a rule refuses, and a refused request reserves nothing.
+  With the feature off, configured rules refuse to start.
   With rules configured the daemon builds its engine at startup, so a key
   file that cannot serve stops startup naming the file.
 - A rule reads text blocks, the text inside tool results included, and
@@ -436,7 +445,9 @@ that keeps provider prompt caches hitting.
   opaque blocks pass unread. The engine now compares the whole request,
   not only its top-level text blocks, to tell whether a guard rewrote it.
   A match inside a tool result therefore forces the core re-encode, and
-  the same-format passthrough cannot carry it upstream.
+  the same-format passthrough cannot carry it upstream. The comparison
+  runs only when some guard can rewrite (`Guard::may_transform_request`);
+  a deny-only guardrail says it cannot.
 - Guards run in the chat lifecycle only. The non-chat endpoint families,
   the native route and `count_tokens` are not guarded.
 - Streaming is unchanged: any mask rule refuses every streamed request
@@ -446,13 +457,16 @@ that keeps provider prompt caches hitting.
 
 ### Done
 
-- Dependencies, checked on crates.io on 2026-11-30: `hmac` 0.13.0
-  (released 2026-03-29, RustCrypto, not yanked), `sha2` 0.11.1
-  (2026-10-12, not yanked; 0.11.2 is the newest) and `getrandom` 0.4 (the
-  lockfile holds 0.4.2; 0.4.3 is the newest). All three were already in
-  `Cargo.lock` through other crates, so the lockfile gained edges only.
-  `secrecy` moved from a dev-dependency of the guardrails crate to a
-  dependency. The default build graph gained nothing.
+- Dependencies, checked on crates.io on 2026-11-30: `hmac` 0.12.1
+  (released 2022-02-17, RustCrypto, not yanked), `sha2` 0.10.9
+  (2025-04-30, not yanked; the line the server crate already uses) and
+  `getrandom` 0.4 (the lockfile holds 0.4.2; 0.4.3 is the newest). The
+  first cut used `hmac` 0.13.0 with `sha2` 0.11.1. Review found that
+  `sha2` 0.11.1 declares `rust-version` 1.88, above the workspace's 1.85,
+  so the crate took the 0.10 line, which declares none. `Cargo.lock`
+  gained the `hmac` 0.12.1 entry and edges. `secrecy` moved from a
+  dev-dependency of the guardrails crate to a dependency. The default
+  build graph gained nothing.
 - Plan 09's line that the guardrails crate never becomes a daemon
   dependency no longer holds. The crate sits behind a feature, and the
   default build still compiles none of it. The plan 09 record in
@@ -470,7 +484,17 @@ that keeps provider prompt caches hitting.
   (`a_missing_key_file_is_created_private_and_reads_back_as_the_same_key`,
   `a_key_file_of_the_wrong_length_is_an_error_and_is_left_as_it_is`).
   `Debug` of a key prints none of it
-  (`digest::tests::debug_names_the_key_without_printing_it`).
+  (`digest::tests::debug_names_the_key_without_printing_it`). Four starters
+  racing on one missing key file all end with the same whole key and leave
+  no staged file behind, over 200 rounds
+  (`starts_that_race_on_a_missing_key_file_all_end_with_one_whole_key`); a
+  creator that finds a key already in place reads that one back
+  (`digest::tests::a_creator_that_finds_a_key_already_there_reads_it_back`).
+  An existing key file open to group or others is used with a warning
+  naming it (`a_key_file_open_to_others_is_used_with_a_warning_naming_it`).
+  A relative `key_file` is taken from the config file's directory
+  (`a_relative_key_file_is_taken_from_the_config_directory`; the daemon
+  tests name their key by a relative path).
 - A fixed placeholder is taken literally: pattern `(sk-)([a-z]+)` with `$1`
   leaves `$1` (`a_fixed_placeholder_is_taken_literally`).
 - A warn rule changes nothing, lets a stream pass, and logs one warning
@@ -484,6 +508,21 @@ that keeps provider prompt caches hitting.
   request whose only match sits inside a tool result reaches a same-format
   upstream masked
   (`a_match_inside_a_tool_result_reaches_a_same_format_upstream_masked`).
+- Guards run in the order they were given, each over what the earlier
+  ones left: a deny guard before a masking guard refuses the text, and
+  behind it the text is already a placeholder
+  (`guards_run_in_order_over_what_the_earlier_ones_left`, and through
+  configuration `rules_run_in_the_order_the_file_lists_them`).
+- A cache never answers what a guard refuses. With the semantic cache on, a
+  near-duplicate of a cached prompt that a deny guard refuses is refused,
+  counts as no hit, and the upstream count stands
+  (`a_request_a_pre_call_guard_refuses_is_never_answered_from_the_cache`).
+  With a cache that answers every lookup, a refused request is never
+  looked up and records a failed row
+  (`a_cache_hit_never_answers_what_a_pre_call_guard_refuses`). A refused
+  request reserves nothing and still records its failed row, where it used
+  to reserve and refund
+  (`the_engine_drives_admission_reserve_then_settle`).
 - The section is off and closed by default, and parses every action
   (`guardrails_are_off_by_default_closed_and_parse_a_section`). Each
   refusal names its field
@@ -523,10 +562,15 @@ that keeps provider prompt caches hitting.
 - The crate's two stream-refusal tests are unchanged and pass
   (`a_masking_guard_rejects_streaming_requests_instead_of_masking_unsafely`,
   `the_engine_refuses_a_streaming_request_under_a_masking_guard`).
-- 30 mutation probes, each restored and compared with its backup: 29 were
+- 36 mutation probes, each restored and compared with its backup: 35 were
   killed by a test that ran and failed. One survived as an equivalent
   mutant: the scope given to a deny rule cannot be observed, because its
-  guard never judges responses.
+  guard never judges responses. The six added after review put the
+  inspection back behind the cache lookup, run every rewrite before any
+  inspection, write the key in place, drop the mode warning, ignore the
+  config directory, and let a masking guard say it cannot rewrite. The
+  skip of the before-and-after rendering has no test: it changes no
+  behaviour, only cost.
 
 ### Not verified
 
@@ -541,23 +585,44 @@ that keeps provider prompt caches hitting.
   document or an opaque block is neither seen nor masked.
 - A masked request is re-encoded from the core, so provider-specific
   unknown fields on it do not pass through. That is plan 09's trade-off.
-- With any guard configured, the engine renders the request twice to
-  detect a rewrite. The cost was not measured.
+- When some guard can rewrite, the engine renders the request twice to
+  detect it. The cost was not measured.
 - Through configuration a warn rule is always deny-only, so it logs once
   per matching block. An embedder that puts a warn rule in a masking guard
   gets the warning in both passes.
-- `sha2` 0.11 declares `rust-version` 1.88, above the workspace's 1.85.
-  The `store-postgres` feature already pulls the same crate, so the
-  `guardrails` feature shares that floor.
+- The `hmac` 0.12 and `sha2` 0.10 lines get patch releases only; 0.13 and
+  0.11 are the current ones. On rustc 1.85.0, in a scratch crate, `sha2`
+  0.11 with `hmac` 0.13 is refused (`sha2` 0.11 requires rustc 1.88,
+  `ctutils` 1.87) and `sha2` 0.10 with `hmac` 0.12 builds. Inside the
+  workspace cargo still refuses this crate's locked graph on 1.85.0, for
+  eight packages this section did not add (`icu_*` 2.2.0 and
+  `idna_adapter` 1.2.2 need 1.86), and none of `sha2`, `hmac`, `digest`
+  or `ctutils` is among them. The crate checks on 1.88.0. The code base
+  already needs 1.88 (let chains, for instance
+  `crates/llm-proxy-adapters/src/anthropic.rs` line 231), so the declared
+  1.85 floor holds for this crate's own dependencies and for nothing else.
+  That was found and not changed.
 - Mode 0600 for the key file and 0700 for its parent are unix only. On
   another platform the file gets the system's default permissions. Only
   Linux ran here.
-- An existing parent directory keeps its mode, and a key file that already
-  exists is read whatever its mode. Neither is tightened. A key file under
-  a directory others can write to can be swapped by them.
-- `key_file` is resolved against the working directory when it is
-  relative, like `storage.path`. A daemon started from another directory
-  finds no key there and creates a new one.
+- An existing parent directory keeps its mode, and a key file open to
+  group or others is warned about, not refused. A key file under a
+  directory others can write to can be swapped by them.
+- An embedder that gives the state no config directory gets a relative
+  `key_file` from the working directory, and may create a new key there.
+- Installing the key needs a file system with hard links. On one without
+  them, creating a key fails with that error naming the file; a key file
+  created by other means is read. A creator that dies leaves only its
+  staged file, `<key file>.<16 hex digits>.tmp`, which nothing cleans up.
+- A rule's refusal now comes before admission. A request that is both over
+  budget and forbidden is refused by the rule (400), where admission used
+  to refuse it first (429 or 402). The test
+  `the_engine_drives_admission_reserve_then_settle` was changed to the new
+  order: a refused request records no reservation where it recorded a
+  reserve and a refund.
+- A streaming joiner is refused by the guard itself before it joins its
+  leader, and records its own failed row; it used to receive the leader's
+  refusal through the shared lead.
 - `llm-proxy validate` and `doctor` do not check the section's feature gate
   or its key file, as they do not for `[server.tls]`.
 - The placeholder design follows `tag` and `loadKey` in magpie's
@@ -568,12 +633,15 @@ that keeps provider prompt caches hitting.
   value, so nothing can unmask.
 - Run on the final bytes: `cargo fmt --all -- --check` exit 0;
   `cargo clippy --workspace --all-targets --all-features --locked -- -D
-  warnings` exit 0; `cargo shear` no issues. Per-crate tests with
-  `--locked`: core 265, engine 265, guardrails 19, sdk and bridge 25
-  (all features) and 6 (sdk without default features), app 172 (default
-  features) and 201 (all features), server 457 with the 7 live-suite
-  ignores that predate this section. In a row, the guardrails crate passed
-  25 runs, and the daemon's guard and reload tests 25 with the feature and
-  10 without. `llm-proxy validate` accepts the example's section and
-  refuses a deny rule without its reason. The full workspace suite was not
-  run as part of this section; the run's own checks run it.
+  warnings` exit 0; `cargo build --locked` exit 0; `cargo shear` no
+  issues; the default build's graph lists no optional crate and no `hmac`.
+  Per-crate tests with `--locked`: core 265, engine 266, guardrails 23,
+  semantic cache 13, sdk and bridge 25 (all features) and 6 (sdk without
+  default features), app 172 (default features) and 202 (all features),
+  server 458 with the 7 live-suite ignores that predate this section. In a
+  row: the guardrails crate 25 runs, the semantic cache suite 25, the
+  engine's cache tests 15, and the daemon's guard and reload tests 25 with
+  the feature and 10 without. `llm-proxy validate` accepts the example's
+  section. Every probe ran on these bytes, with the tree's checksum
+  compared after each. The full workspace suite was not run as part of
+  this section; the run's own checks run it.

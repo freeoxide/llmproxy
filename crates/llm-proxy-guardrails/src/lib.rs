@@ -201,6 +201,10 @@ impl Guard for Guardrail {
         Ok(GuardDecision::Allow)
     }
 
+    fn may_transform_request(&self) -> bool {
+        self.mode == GuardMode::Buffered
+    }
+
     async fn transform_request(&self, request: &mut CoreRequest) -> Result<(), EngineError> {
         if self.mode != GuardMode::Buffered {
             return Ok(());

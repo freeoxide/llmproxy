@@ -156,6 +156,8 @@ pub async fn load_toml_state_from_config(
     )
     .with_egress_clients(egress_clients)
     .with_event_bus(event_bus);
+    #[cfg(feature = "guardrails")]
+    let base = base.with_config_dir(config_dir_of(path));
 
     // A daemon on a managed key store enforces through ONE swappable
     // (authenticator, admission rules) pair: the refresh loop (below)
@@ -411,6 +413,18 @@ fn refuse_tls_without_the_feature(app_config: &AppConfig) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The directory a relative `[server.guardrails] key_file` is taken from:
+/// the config file's, like `providers/`, so the key does not follow the
+/// working directory. The working directory when the path has no parent.
+#[cfg(feature = "guardrails")]
+fn config_dir_of(config_path: &Path) -> std::path::PathBuf {
+    config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf()
 }
 
 /// `[server.guardrails]` rules with the feature off are a startup error,
@@ -3467,6 +3481,45 @@ server_name = "guardrails"
             );
         }
 
+        /// Rules run in the order the file lists them, each over what the
+        /// earlier rules left.
+        #[tokio::test]
+        async fn rules_run_in_the_order_the_file_lists_them() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let section = format!(
+                "{}\n{}",
+                rule("action = \"deny\"\nreason = \"no client keys\""),
+                rule("action = \"mask\"\nplaceholder = \"[REDACTED]\"")
+            );
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+            let (status, body) = post(app, &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("no client keys"), "{body}");
+            assert!(captured.lock().await.is_empty());
+
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let section = format!(
+                "{}\n{}",
+                rule("action = \"mask\"\nplaceholder = \"[REDACTED]\""),
+                rule("action = \"deny\"\nreason = \"no client keys\"")
+            );
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+            let (status, body) = post(app, &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let upstream = captured
+                .lock()
+                .await
+                .pop()
+                .expect("the upstream saw the masked request")
+                .to_string();
+            assert!(
+                !upstream.contains(SECRET) && upstream.contains("[REDACTED]"),
+                "behind a mask, the deny rule judged a placeholder: {upstream}"
+            );
+        }
+
         #[tokio::test]
         async fn a_deny_rule_refuses_the_request_with_its_reason() {
             let dir = tempfile::tempdir().unwrap();
@@ -3520,16 +3573,26 @@ server_name = "guardrails"
         async fn a_digest_mask_rule_creates_its_key_at_startup_and_masks_stably() {
             let dir = tempfile::tempdir().unwrap();
             let (endpoint, captured) = spawn_upstream().await;
-            let key_file = dir.path().join("keys/guardrails.key");
+            // A relative path: the key lives beside the config file, not in
+            // whatever directory the daemon was started from.
             let section = format!(
-                "[server.guardrails]\nkey_file = \"{}\"\n\n{}",
-                key_file.display(),
+                "[server.guardrails]\nkey_file = \"keys/guardrails.key\"\n\n{}",
                 rule("action = \"mask\"")
             );
             let app = router(&write_config(dir.path(), &endpoint, &section)).await;
 
+            let key_file = dir.path().join("keys/guardrails.key");
             let metadata =
                 std::fs::metadata(&key_file).expect("the key file is created at startup");
+            assert!(
+                !std::path::Path::new("keys/guardrails.key").exists(),
+                "the key was not created in the working directory"
+            );
+            let left: Vec<_> = std::fs::read_dir(key_file.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(left, [std::ffi::OsString::from("guardrails.key")]);
             assert_eq!(metadata.len(), 32);
             #[cfg(unix)]
             {
@@ -3573,8 +3636,7 @@ server_name = "guardrails"
             let key_file = dir.path().join("guardrails.key");
             std::fs::write(&key_file, b"too short").unwrap();
             let section = format!(
-                "[server.guardrails]\nkey_file = \"{}\"\n\n{}",
-                key_file.display(),
+                "[server.guardrails]\nkey_file = \"guardrails.key\"\n\n{}",
                 rule("action = \"mask\"")
             );
             let path = write_config(dir.path(), &endpoint_at(UPSTREAM_PORT), &section);
@@ -3590,7 +3652,7 @@ server_name = "guardrails"
                 message.contains("server.guardrails")
                     && message.contains(&key_file.display().to_string())
                     && message.contains("holds 9 bytes"),
-                "startup names the section, the file and its length: {message}"
+                "startup names the section, the file beside the config, and its length: {message}"
             );
             assert_eq!(
                 std::fs::read(&key_file).unwrap(),

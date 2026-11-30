@@ -18,7 +18,10 @@
 //! 5. Look up the cache, then join or lead per-caller single-flight —
 //!    [`Cache`], [`SingleFlight`], [`StreamShares`].
 //! 6. Reserve budget — [`Admission`].
-//! 7. Pre-call guards — [`Guard`].
+//! 7. Pre-call guards — [`Guard`]. Numbered where plan 03 put them, run
+//!    before step 3: in order, each guard inspects the request and then
+//!    rewrites it, so a refusal wins over a replay, a cache hit, a
+//!    single-flight join or a reservation.
 //! 8. Request mutations in fixed phases — adapter encode (same-format
 //!    passthrough or the cross-format field policy).
 //! 9. The attempt loop — pick credential ([`CredentialSource`]), encode, send

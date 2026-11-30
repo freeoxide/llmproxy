@@ -20,11 +20,13 @@ use llm_proxy_core::{
     ProviderConfig, ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, ServerConfig,
 };
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, ClientDialect, Engine,
-    EngineBuilder, EngineError, EngineRequest, EngineStream, InboundRequest, MemoryCache,
+    Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, Cache, CacheEntry, CacheKey,
+    ClientDialect, Engine, EngineBuilder, EngineError, EngineRequest, EngineStream, Guard,
+    GuardDecision, InboundRequest, MemoryCache,
 };
 use llm_proxy_protocol::core::{
-    CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
+    CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreResponse, CoreRole, ModelRef,
+    SamplingOptions, StopReason,
 };
 use llm_proxy_storage::{EventBus, ProxyEvent, RecordingBus};
 use rust_decimal::Decimal;
@@ -1582,8 +1584,8 @@ async fn a_key_reused_across_providers_is_a_client_error() {
     );
 }
 
-/// A pre-call guard that waits (so a joiner attaches to the leader's share)
-/// and then rejects the request, for the streaming refusal propagation.
+/// A pre-call guard that waits, so that two requests overlap, and then
+/// rejects the request.
 #[derive(Debug)]
 struct SlowRejectingGuard;
 
@@ -1644,8 +1646,9 @@ async fn a_streaming_leaders_admission_refusal_reaches_its_joiners() {
 
 #[tokio::test]
 async fn a_streaming_leaders_guard_rejection_reaches_its_joiners() {
-    // Same rule for a pre-call guard rejection: the joiner gets the leader's
-    // 400 with its message, not an internal error.
+    // Same rule for a pre-call guard rejection: the joiner gets the same
+    // 400 with its message, not an internal error. Guards run before the
+    // single-flight join, so each request is refused on its own.
     let upstream = CountingUpstream::new(Duration::ZERO);
     let endpoint = spawn_upstream(upstream.router()).await;
     let bus = Arc::new(RecordingBus::new());
@@ -1671,6 +1674,135 @@ async fn a_streaming_leaders_guard_rejection_reaches_its_joiners() {
     );
     assert_eq!(joiner_err.status_code(), 400);
     assert_eq!(joiner_err.kind_name(), leader_err.kind_name());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    let refused_rows = failed_rows(&bus);
+    assert_eq!(
+        refused_rows.len(),
+        2,
+        "each refused request records its own failed row"
+    );
+    assert!(refused_rows.contains(&"req-joiner".to_owned()));
+}
+
+/// A cache that answers every lookup with one stored response and counts
+/// the lookups it is asked.
+#[derive(Debug)]
+struct AnswerEverything {
+    entry: CacheEntry,
+    lookups: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Cache for AnswerEverything {
+    async fn lookup(&self, _key: &CacheKey<'_>) -> Result<Option<CacheEntry>, EngineError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(self.entry.clone()))
+    }
+}
+
+/// A pre-call guard that refuses a prompt naming `forbidden`.
+#[derive(Debug)]
+struct RefuseForbidden;
+
+#[async_trait]
+impl Guard for RefuseForbidden {
+    async fn inspect_request(&self, request: &CoreRequest) -> Result<GuardDecision, EngineError> {
+        let names_forbidden = request.messages.iter().any(|message| {
+            message.content.iter().any(|content| {
+                matches!(content, CoreContent::Text { text, .. } if text.contains("forbidden"))
+            })
+        });
+        Ok(if names_forbidden {
+            GuardDecision::Reject("this request names forbidden content".to_owned())
+        } else {
+            GuardDecision::Allow
+        })
+    }
+}
+
+/// The rule between a pre-call guard and the cache: the guard judges every
+/// request first, so the cache is never even asked about one it refuses.
+#[tokio::test]
+async fn a_cache_hit_never_answers_what_a_pre_call_guard_refuses() {
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
+    let cache = AnswerEverything {
+        entry: CacheEntry {
+            response: CoreResponse {
+                id: Some("msg_cached".to_owned()),
+                model: ModelRef {
+                    requested: "claude-sonnet-4-6".to_owned(),
+                    upstream: None,
+                },
+                content: vec![CoreContent::Text {
+                    text: "the cached answer".to_owned(),
+                    cache: None,
+                }],
+                stop_reason: StopReason::EndTurn,
+                stop_sequence: None,
+                usage: Default::default(),
+                provider_meta: Default::default(),
+                cost: None,
+            },
+            events: Vec::new(),
+        },
+        lookups: Arc::new(AtomicUsize::new(0)),
+    };
+    let lookups = Arc::clone(&cache.lookups);
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .guard(Arc::new(RefuseForbidden))
+        .cache(Arc::new(cache))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+
+    let refused = engine
+        .execute(engine_request(
+            false,
+            "What is the forbidden capital of France?",
+            "caller-a",
+            None,
+        ))
+        .await
+        .expect_err("the guard refuses what the cache would have answered");
+    assert!(matches!(
+        &refused,
+        EngineError::InvalidRequest(message) if message.contains("forbidden")
+    ));
+    assert_eq!(
+        failed_rows(&bus).len(),
+        1,
+        "the refusal is recorded as a failed request"
+    );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        0,
+        "the cache was never asked"
+    );
+
+    let served = engine
+        .execute(engine_request(
+            false,
+            "What is the capital of France?",
+            "caller-a",
+            None,
+        ))
+        .await
+        .expect("a request the guard allows is served");
+    assert_eq!(
+        response_text(&served),
+        "the cached answer",
+        "the cache still answers what the guard allows"
+    );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        1,
+        "one lookup, for the allowed request"
+    );
+    assert_eq!(engine.metrics().get_snapshot().cache_hits, 1);
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
 }
 

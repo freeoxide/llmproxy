@@ -439,6 +439,12 @@ impl Cache for NoCache {}
 /// place (redaction/masking, plan 09 step 4). A guard that cannot keep its
 /// placeholders consistent across stream chunks must reject streaming
 /// requests instead of masking them (see [`Guard::inspect_request`]).
+///
+/// On the request side the engine runs the guards in order, each one's
+/// [`Guard::inspect_request`] and then its [`Guard::transform_request`],
+/// before any replay, cache lookup, single-flight join or reservation. A
+/// guard therefore judges what the guards before it left, and a refusal
+/// wins over anything a cache or a stored outcome would have answered.
 #[async_trait]
 pub trait Guard: Debug + Send + Sync {
     /// Inspect the normalized request before egress. A masking guard
@@ -447,6 +453,14 @@ pub trait Guard: Debug + Send + Sync {
     async fn inspect_request(&self, request: &CoreRequest) -> Result<GuardDecision, EngineError> {
         let _ = request;
         Ok(GuardDecision::Allow)
+    }
+
+    /// Whether [`Self::transform_request`] may change the request. The
+    /// engine compares the request before and after the guards only when
+    /// some guard can, so a guard that only inspects says `false`. The
+    /// default says a guard may.
+    fn may_transform_request(&self) -> bool {
+        true
     }
 
     /// Rewrite the request in place before egress (after

@@ -408,6 +408,85 @@ fn a_key_file_of_the_wrong_length_is_an_error_and_is_left_as_it_is() {
     }
 }
 
+/// Several processes starting at once on one missing key file: every one
+/// ends with the same key, the file is whole, and nothing else is left.
+#[test]
+fn starts_that_race_on_a_missing_key_file_all_end_with_one_whole_key() {
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..200u32 {
+        let path = dir.path().join(format!("keys-{round}/guardrails.key"));
+        let barrier = Barrier::new(4);
+        let made = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        DigestKey::load_or_create(&path)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            made.iter()
+                .all(|result| matches!(result, Ok(key) if key == made[0].as_ref().unwrap())),
+            "round {round}: every starter got the same key, got {made:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap().len(),
+            32,
+            "round {round}: the key file is whole"
+        );
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            [std::ffi::OsString::from("guardrails.key")],
+            "round {round}: no staged file is left behind"
+        );
+    }
+}
+
+/// An existing key file that group or others can read is still used, and
+/// the operator is warned by path; a file that is owner-only draws no
+/// warning.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_key_file_open_to_others_is_used_with_a_warning_naming_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guardrails.key");
+    let key = DigestKey::load_or_create(&path).unwrap();
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let logged = warnings_during(async || {
+        assert_eq!(DigestKey::load_or_create(&path).unwrap(), key);
+    })
+    .await;
+    assert!(
+        logged.contains(&path.display().to_string()) && logged.contains("mode 600"),
+        "the warning names the file and the fix: {logged}"
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let quiet = warnings_during(async || {
+        assert_eq!(DigestKey::load_or_create(&path).unwrap(), key);
+    })
+    .await;
+    assert!(
+        quiet.is_empty(),
+        "an owner-only key file draws no warning: {quiet}"
+    );
+}
+
 #[tokio::test]
 async fn a_fixed_placeholder_is_taken_literally() {
     let rule = PatternRule::mask(r"(sk-)([a-z]+)", "$1").expect("rule");
@@ -678,6 +757,12 @@ async fn spawn_upstream() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
 async fn engine_with(
     guard: Arc<dyn Guard>,
 ) -> (Engine, String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    engine_with_guards(vec![guard]).await
+}
+
+async fn engine_with_guards(
+    guards: Vec<Arc<dyn Guard>>,
+) -> (Engine, String, Arc<Mutex<Vec<serde_json::Value>>>) {
     let (endpoint, captured) = spawn_upstream().await;
     let mut adapters = std::collections::HashMap::new();
     adapters.insert(
@@ -712,12 +797,13 @@ async fn engine_with(
         prompt_cache: None,
     };
     let registry = ProviderRegistry::from_providers(vec![provider]).expect("registry");
-    let engine = EngineBuilder::new(test_config())
+    let mut builder = EngineBuilder::new(test_config())
         .providers(Arc::new(registry))
-        .guard(guard)
-        .event_bus(Arc::new(NoopBus) as Arc<dyn EventBus>)
-        .build()
-        .expect("engine builds");
+        .event_bus(Arc::new(NoopBus) as Arc<dyn EventBus>);
+    for guard in guards {
+        builder = builder.guard(guard);
+    }
+    let engine = builder.build().expect("engine builds");
     (engine, endpoint, captured)
 }
 
@@ -862,6 +948,57 @@ async fn a_response_only_masking_reaches_the_same_format_client_masked() {
         }
         other => panic!("text block expected, got {other:?}"),
     }
+}
+
+/// Guards run in the order they were added, and each judges what the ones
+/// before it left: a deny guard ahead of a masking guard sees the text the
+/// mask would have replaced and refuses it; behind it, the mask has already
+/// replaced the text and the request goes on masked.
+#[tokio::test]
+async fn guards_run_in_order_over_what_the_earlier_ones_left() {
+    let deny = || {
+        Arc::new(Guardrail::deny_only(
+            Arc::new(PatternRule::deny(r"sk-[a-z0-9]{8,}", "no client keys").expect("rule")),
+            FailPolicy::Closed,
+        )) as Arc<dyn Guard>
+    };
+    let mask = || {
+        Arc::new(Guardrail::masking(
+            Arc::new(PatternRule::mask(r"sk-[a-z0-9]{8,}", "[REDACTED]").expect("rule")),
+            FailPolicy::Closed,
+        )) as Arc<dyn Guard>
+    };
+    let prompt = "rotate sk-clientsecret77 now";
+
+    let (engine, _endpoint, captured) = engine_with_guards(vec![deny(), mask()]).await;
+    let error = engine
+        .execute(engine_request(core_request(false, prompt)))
+        .await
+        .expect_err("the deny guard comes first and sees the text");
+    assert!(
+        matches!(&error, EngineError::InvalidRequest(message) if message.contains("no client keys")),
+        "got {error:?}"
+    );
+    assert!(
+        captured.lock().await.is_empty(),
+        "nothing reached the upstream"
+    );
+
+    let (engine, _endpoint, captured) = engine_with_guards(vec![mask(), deny()]).await;
+    engine
+        .execute(engine_request(core_request(false, prompt)))
+        .await
+        .expect("the mask comes first, and the deny guard then sees a placeholder");
+    let upstream = captured
+        .lock()
+        .await
+        .pop()
+        .expect("upstream saw a request")
+        .to_string();
+    assert!(
+        !upstream.contains("sk-clientsecret77") && upstream.contains("[REDACTED]"),
+        "the masked text went on: {upstream}"
+    );
 }
 
 /// A denied request never reaches the upstream at all.

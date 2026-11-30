@@ -90,17 +90,22 @@ margin_tokens = 512
 # max_entries = 1000
 
 # Guardrails (plan 09 step 4): pattern rules over the text of a chat
-# request. `deny` refuses the request with its `reason`, which it requires.
-# `warn` logs its label (the `reason`, or else the rule's position) and the
-# number of matches, never the matched text, and changes nothing. `mask`
-# replaces each match: with `placeholder`, by that text; without, by a
-# digest of the match, [REDACTED:<16 hex digits>], so the same value always
-# becomes the same text and the provider's prompt cache still hits. A
-# digest needs `key_file` (used as given, like `storage.path`): a 32-byte
-# key created with mode 0600 when the file is missing. A file of another
-# length is refused and left alone, because a new key would change every
-# placeholder. A mask rule refuses streamed requests, since a match can
-# straddle two chunks.
+# request, run in the order listed, each over what the earlier rules left.
+# `deny` refuses the request with its `reason`, which it requires. `warn`
+# logs its label (the `reason`, or else the rule's position) and the number
+# of matches, never the matched text, and changes nothing. `mask` replaces
+# each match: with `placeholder`, by that text; without, by a digest of the
+# match, [REDACTED:<16 hex digits>], so the same value always becomes the
+# same text and the provider's prompt cache still hits. A mask rule placed
+# before a deny or warn rule hides its matches from it.
+# A digest needs `key_file`: a 32-byte key created with mode 0600 when the
+# file is missing. A relative path is taken from the config file's
+# directory. A file of another length is refused and left alone, because a
+# new key would change every placeholder. One that group or others can
+# read is used, with a warning.
+# Rules judge every request before any cache is consulted, so a cache hit
+# never answers what a rule refuses. A mask rule refuses streamed requests,
+# since a match can straddle two chunks.
 # Rules read text blocks, tool results included, and nothing else: thinking
 # blocks, tool-call input, images and documents pass unread. Guards run on
 # chat routes only: the other endpoint families are not guarded, and

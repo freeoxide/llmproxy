@@ -905,8 +905,10 @@ pub(crate) async fn execute(
     emit_request_received(&inner, &req, false);
 
     let mut req = req;
-    apply_request_transforms(&inner, &mut req).await?;
-    let outcome = run_once(&inner, &req).await;
+    let outcome = match run_request_guards(&inner, &mut req).await {
+        Ok(()) => run_once(&inner, &req).await,
+        Err(error) => Err(error),
+    };
     match outcome {
         Ok(response) => Ok(response),
         Err(error) => {
@@ -924,35 +926,38 @@ pub(crate) async fn execute(
     }
 }
 
-/// Slot 7.5 for non-streaming and streaming alike: the guards' request
-/// rewrites (masking, plan 09 step 4), applied once before the ladder so
-/// every attempt encodes the same redacted core. With no guards
-/// configured this is a no-op.
-async fn apply_request_transforms(
+/// The pre-call guards for non-streaming and streaming alike, once per
+/// request and before anything is answered or reserved: guard by guard in
+/// order, each inspecting what the guards before it left, then rewriting.
+/// With no guards configured this is a no-op.
+async fn run_request_guards(
     inner: &Arc<EngineInner>,
     req: &mut EngineRequest,
 ) -> Result<(), EngineError> {
     if inner.guards.is_empty() {
         return Ok(());
     }
-    // The whole core is compared, not only its text blocks: a guard may
-    // rewrite a text nested in a tool result, and that must re-encode the
-    // request exactly like a rewrite of a top-level block does.
+    // The whole core is compared, not only its text blocks: a rewrite can
+    // sit inside a tool result. Guards that cannot rewrite skip it.
+    let rewrites = inner
+        .guards
+        .iter()
+        .any(|guard| guard.may_transform_request());
     let rendered = |core: &CoreRequest| serde_json::to_vec(core).ok();
-    let before = rendered(&req.core);
+    let before = rewrites.then(|| rendered(&req.core));
     for guard in &inner.guards {
+        if let GuardDecision::Reject(message) = guard.inspect_request(&req.core).await? {
+            return Err(EngineError::InvalidRequest(message));
+        }
         guard.transform_request(&mut req.core).await?;
     }
-    let after = rendered(&req.core);
+    let after = rewrites.then(|| rendered(&req.core));
     match (before, after) {
+        (None, None) => {}
         (Some(before), Some(after)) if before == after => {}
-        _ => {
-            // A guard rewrote the request. The client's raw bytes are no
-            // longer the truth: the same-format passthrough shortcut must
-            // not carry the un-redacted text to the upstream. A core that
-            // does not render counts as rewritten.
-            req.inbound.wire.force_core_encode = true;
-        }
+        // Rewritten, or it does not render: the client's raw bytes are no
+        // longer the truth, so the same-format passthrough must not go on.
+        _ => req.inbound.wire.force_core_encode = true,
     }
     Ok(())
 }
@@ -1299,18 +1304,6 @@ async fn run_ladder_once(
     ticket: &AdmissionTicket,
     cache_key: &CacheKey<'_>,
 ) -> Result<EngineResponse, LadderFailure> {
-    // Slot 7: pre-call guards, once per request — the request does not
-    // change between attempts (only provider-bound hints do, which are not
-    // the client's words).
-    for guard in &inner.guards {
-        match guard.inspect_request(&req.core).await? {
-            GuardDecision::Allow => {}
-            GuardDecision::Reject(message) => {
-                return Err(EngineError::InvalidRequest(message).into());
-            }
-        }
-    }
-
     let mut ladder = Ladder {
         session_id: session_id_of(req),
         deadline: ladder_deadline(inner, &plan, req.start),
@@ -1615,7 +1608,17 @@ pub(crate) async fn execute_stream(
     inner.metrics.record_request(true);
 
     emit_request_received(&inner, &req, true);
-    apply_request_transforms(&inner, &mut req).await?;
+    if let Err(error) = run_request_guards(&inner, &mut req).await {
+        emit_response_failed(
+            &inner,
+            &req.request_id,
+            Some(&req.provider_name),
+            Some(&req.core.model),
+            &error,
+            start,
+        );
+        return Err(error);
+    }
 
     let mut leader_losses_left = 1;
     loop {
@@ -1756,29 +1759,6 @@ async fn execute_stream_attempt(
             }
             StreamAcquire::Lead(lead) => stream_lead = Some(lead),
         }
-    }
-
-    // Slot 7: pre-call guards, once per request. A refusal reaches the
-    // joiners through the lead as itself, not through the drop backstop's
-    // internal error.
-    for guard in &inner.guards {
-        let refusal = match guard.inspect_request(&req.core).await {
-            Ok(GuardDecision::Allow) => continue,
-            Ok(GuardDecision::Reject(message)) => EngineError::InvalidRequest(message),
-            Err(error) => error,
-        };
-        emit_response_failed(
-            &inner,
-            &req.request_id,
-            Some(&req.provider_name),
-            Some(&req.core.model),
-            &refusal,
-            start,
-        );
-        if let Some(lead) = stream_lead.take() {
-            lead.publish(Err(refusal.clone()));
-        }
-        return Err(refusal);
     }
 
     // Slots 6 and 8: preflight, then one reservation for the whole ladder.

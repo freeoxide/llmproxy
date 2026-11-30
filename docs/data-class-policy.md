@@ -103,6 +103,9 @@ feature off, nothing it would store exists anywhere.
   key, so one caller's stored response is never returned to another. A
   stored prompt must reach the `threshold` cosine similarity (default
   0.95) to be served; `1.0` behaves like an exact cache.
+- **With guardrails:** the rules judge every request before the cache is
+  consulted, so a hit never answers what a rule refuses, and a masked
+  request is what gets stored.
 - **Note:** the default embedder is offline and deterministic (hashed
   character trigrams); it stores only the derived vector, never the
   prompt text.
@@ -168,9 +171,12 @@ features)
   the number of matches, never the matched text. A fail-policy choice is
   logged as an event, without the text that triggered it.
 - **Where:** a mask rule without a `placeholder` derives its placeholders
-  under a 32-byte key in the configured `key_file`. The key is created
-  with mode 0600 when the file is missing and read at each start. A file
-  of another length is refused and left alone.
+  under a 32-byte key in `key_file`, a path taken from the config file's
+  directory when it is relative. A missing key is written beside the file
+  and linked into place with mode 0600, so it is only ever seen whole and
+  a key already there is never replaced. A file of another length is
+  refused and left alone. One that group or others can read is used, with
+  a warning naming it.
 - **Retention:** the key file stays until the operator deletes it.
   Replacing the key changes every placeholder.
 

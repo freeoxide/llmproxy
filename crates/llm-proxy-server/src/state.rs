@@ -85,6 +85,11 @@ pub struct AppState {
     /// never changes the placeholders of a running proxy.
     #[cfg(feature = "guardrails")]
     guard_key: GuardKey,
+    /// The directory a relative `[server.guardrails] key_file` is taken
+    /// from: the config file's directory in the daemon. `None` leaves a
+    /// relative path to the working directory.
+    #[cfg(feature = "guardrails")]
+    config_dir: Option<std::path::PathBuf>,
 }
 
 /// The digest key the state's engines share, and the file it was read from.
@@ -249,6 +254,8 @@ impl AppState {
             engine: Arc::new(EngineSlot::default()),
             #[cfg(feature = "guardrails")]
             guard_key: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "guardrails")]
+            config_dir: None,
         }
     }
 
@@ -358,6 +365,17 @@ impl AppState {
     #[must_use]
     pub fn with_affinity(mut self, affinity: Arc<dyn llm_proxy_engine::Affinity>) -> Self {
         self.affinity = affinity;
+        self
+    }
+
+    /// Take a relative `[server.guardrails] key_file` from `dir`
+    /// (builder-style). The daemon passes its config file's directory, so
+    /// the key does not follow the working directory a start happens in: a
+    /// key found nowhere is created, and that changes every placeholder.
+    #[cfg(feature = "guardrails")]
+    #[must_use]
+    pub fn with_config_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.config_dir = Some(dir);
         self
     }
 
@@ -644,6 +662,7 @@ impl AppState {
         &self,
         path: &std::path::Path,
     ) -> Result<Arc<llm_proxy_guardrails::DigestKey>, llm_proxy_engine::EngineError> {
+        let path = &self.key_file_at(path);
         let mut held = self
             .guard_key
             .lock()
@@ -662,6 +681,16 @@ impl AppState {
         );
         *held = Some((path.to_path_buf(), Arc::clone(&key)));
         Ok(key)
+    }
+
+    /// Where a configured key file lives: a relative path is joined to the
+    /// config directory when one was given, and left alone otherwise.
+    #[cfg(feature = "guardrails")]
+    fn key_file_at<'a>(&self, path: &'a std::path::Path) -> std::borrow::Cow<'a, std::path::Path> {
+        match (&self.config_dir, path.is_absolute()) {
+            (Some(dir), false) => std::borrow::Cow::Owned(dir.join(path)),
+            _ => std::borrow::Cow::Borrowed(path),
+        }
     }
 
     /// Swaps in a freshly built engine (plan 07 step 11): new requests use
@@ -1729,6 +1758,29 @@ mod tests {
                 text_after_guards(&state, &digest_rule, prompt).await,
                 first,
                 "a removed key file changes nothing for a running proxy"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_relative_key_file_is_taken_from_the_config_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let digest_rule = section(
+                "key_file = \"keys/guardrails.key\"\n\n[[rules]]\npattern = 'a+'\naction = \
+                 \"mask\"\n",
+            );
+            let state = bare_state().with_config_dir(dir.path().to_path_buf());
+            let masked = text_after_guards(&state, &digest_rule, "aaa").await;
+            assert!(masked.starts_with("[REDACTED:"), "got {masked}");
+
+            let keys = dir.path().join("keys");
+            let left: Vec<_> = std::fs::read_dir(&keys)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                left,
+                [std::ffi::OsString::from("guardrails.key")],
+                "the key, and only the key, is created under the config directory"
             );
         }
 

@@ -401,11 +401,14 @@ pub struct GuardrailsConfig {
     pub fail_policy: GuardFailPolicy,
     /// The file holding the 32-byte key that digest placeholders are
     /// derived under, created with mode 0600 when missing. A mask rule
-    /// that sets no `placeholder` needs it. The path is used as given, like
-    /// [`StorageConfig::path`].
+    /// that sets no `placeholder` needs it. The daemon takes a relative
+    /// path from its config file's directory; an embedder that names no
+    /// config directory gets the working directory's.
     #[serde(default)]
     pub key_file: Option<PathBuf>,
-    /// The rules, each running as its own guard, in order. At most 64.
+    /// The rules, each running as its own guard, in the order listed: a
+    /// rule judges the request as the rules before it left it, so a mask
+    /// rule hides its matches from the rules after it. At most 64.
     #[serde(default)]
     pub rules: Vec<GuardRuleConfig>,
 }
