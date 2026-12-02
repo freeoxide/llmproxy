@@ -20,9 +20,13 @@
 //! 5. Look up the cache, then join or lead per-caller single-flight —
 //!    [`Cache`], [`SingleFlight`], [`StreamShares`].
 //! 6. Reserve budget — [`Admission`].
-//! 7. Pre-call guards — [`Guard`].
-//! 8. Apply request mutations in their fixed phases — the guards' request
-//!    rewrites (after slot 7 judged the client's words), then adapter encode
+//! 7. Pre-call guards — [`Guard`]. Numbered where plan 03 put them, run
+//!    before step 3: in order, each guard inspects the request and then
+//!    rewrites it, so a refusal wins over a replay, a cache hit or a
+//!    single-flight join. A refusal then reserves at step 6 and settles as
+//!    failed, so it counts toward the caller's windows; a reservation refused
+//!    there is the answer instead.
+//! 8. Apply request mutations in their fixed phases — adapter encode
 //!    (same-format passthrough or the cross-format field policy).
 //! 9. The attempt loop — pick credential ([`CredentialSource`]), encode, send
 //!    via the transport, retry or fail over (later plan).
@@ -49,6 +53,7 @@ mod error_policy;
 mod headers;
 mod health;
 pub mod lifecycle;
+mod ordering;
 pub mod preflight;
 pub mod probe;
 mod traits;
@@ -64,10 +69,12 @@ use llm_proxy_core::{
 use llm_proxy_storage::EventBus;
 use llm_proxy_transport::{DiscoveryClient, ProxyClient};
 
-pub use admission::{KeyPolicy, PolicyAdmission};
+pub use admission::{
+    CallerUsage, KeyPolicy, PolicyAdmission, WindowRule, seed_windows, window_starts,
+};
 pub use admission_backend::{
-    AdmissionBackend, LeaseId, MemoryAdmissionBackend, MicroUsd, ReservationDemand, Settlement,
-    from_micro_usd, to_micro_usd,
+    AdmissionBackend, LeaseId, LimitWindow, MemoryAdmissionBackend, MicroUsd, ReservationDemand,
+    Settlement, WindowBucket, WindowDemand, WindowLoad, WindowUsage, from_micro_usd, to_micro_usd,
 };
 pub use cache::{
     IdempotencyClaim, IdempotencyStore, MemoryCache, SingleFlight, StoredOutcome, StreamShares,
@@ -83,7 +90,9 @@ pub use error::{
 };
 pub use error_policy::{STATUS_POLICY, StatusCodePolicy, policy_for, should_retry};
 pub use headers::select_forwarded_headers;
-pub use health::{AffinityTable, CooldownStore, Cooldowns};
+pub use health::{
+    Affinity, AffinityPin, AffinityTable, CooldownReason, CooldownStore, Cooldowns, RestingCooldown,
+};
 pub use traits::{
     Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, AllowAllAdmission, Cache,
     CacheEntry, CacheKey, ConfigCredentialSource, ConfigSource, CredentialFeedback, CredentialPick,
@@ -92,27 +101,6 @@ pub use traits::{
     SwappingConfigSource, UnsettledLeaseGuard, UsageSink,
 };
 pub use types::{ClientDialect, EngineRequest, EngineResponse, EngineStream, InboundRequest};
-
-/// Every text block of a core request, in order — the guard-rewrite
-/// comparison (plan 09 step 4).
-pub(crate) fn guard_texts(
-    request: &llm_proxy_protocol::core::CoreRequest,
-) -> impl Iterator<Item = String> + '_ {
-    use llm_proxy_protocol::core::CoreContent;
-    request
-        .system
-        .iter()
-        .chain(
-            request
-                .messages
-                .iter()
-                .flat_map(|message| message.content.iter()),
-        )
-        .filter_map(|content| match content {
-            CoreContent::Text { text, .. } => Some(text.clone()),
-            _ => None,
-        })
-}
 
 /// Validates a provider name from the URL path against the same canonical
 /// form config load enforces ([`llm_proxy_core::is_valid_provider_name`]).
@@ -160,8 +148,14 @@ pub(crate) struct EngineInner {
     /// [`Cooldowns`] trait since plan 09, so a replica deployment can hold
     /// one cooldown view across instances.
     pub(crate) health: Arc<dyn Cooldowns>,
-    /// Sticky-session pins (plan 04 step 10).
-    pub(crate) affinity: Arc<AffinityTable>,
+    /// Sticky-session pins (plan 04 step 10), behind the [`Affinity`] trait
+    /// so an engine rebuilt at a reload, or a replica deployment, keeps the
+    /// pins the last engine made.
+    pub(crate) affinity: Arc<dyn Affinity>,
+    /// The turn and running weights of pools routed `rotate` or `weighted`,
+    /// and the first-event samples of those routed `fastest` (plan 04 step
+    /// 4).
+    pub(crate) ordering: ordering::OrderingState,
     /// The token counter behind the input estimate admission and preflight
     /// share (plan 05 steps 4 and 8).
     pub(crate) counter: Counter,
@@ -190,6 +184,7 @@ impl std::fmt::Debug for EngineInner {
             .field("metrics", &self.metrics)
             .field("health", &self.health)
             .field("affinity", &self.affinity)
+            .field("ordering", &self.ordering)
             .field("counter", &self.counter)
             .field("singleflight", &self.singleflight)
             .field("stream_shares", &self.stream_shares)
@@ -357,6 +352,7 @@ pub struct EngineBuilder {
     metrics: Option<Arc<Metrics>>,
     counter: Option<Counter>,
     cooldowns: Option<Arc<dyn Cooldowns>>,
+    affinity: Option<Arc<dyn Affinity>>,
 }
 
 impl EngineBuilder {
@@ -381,6 +377,7 @@ impl EngineBuilder {
             metrics: None,
             counter: None,
             cooldowns: None,
+            affinity: None,
         }
     }
 
@@ -408,6 +405,7 @@ impl EngineBuilder {
             metrics: None,
             counter: None,
             cooldowns: None,
+            affinity: None,
         }
     }
 
@@ -533,6 +531,15 @@ impl EngineBuilder {
         self
     }
 
+    /// Provide the pin store (plan 04 step 10): the local
+    /// [`AffinityTable`] by default, or one shared store, so pins made by
+    /// the engine a reload replaces, or by another replica, still hold.
+    #[must_use]
+    pub fn affinity(mut self, affinity: Arc<dyn Affinity>) -> Self {
+        self.affinity = Some(affinity);
+        self
+    }
+
     /// Assemble the engine.
     ///
     /// # Errors
@@ -571,7 +578,9 @@ impl EngineBuilder {
         let health = self
             .cooldowns
             .unwrap_or_else(|| Arc::new(CooldownStore::new()));
-        let affinity = Arc::new(AffinityTable::default());
+        let affinity = self
+            .affinity
+            .unwrap_or_else(|| Arc::new(AffinityTable::default()));
         let idempotency = self
             .config
             .load()
@@ -609,6 +618,7 @@ impl EngineBuilder {
             metrics: self.metrics.unwrap_or_else(|| Arc::new(Metrics::new())),
             health,
             affinity,
+            ordering: ordering::OrderingState::default(),
             counter: self.counter.unwrap_or_default(),
             singleflight: Arc::new(SingleFlight::new()),
             stream_shares: Arc::new(StreamShares::new()),

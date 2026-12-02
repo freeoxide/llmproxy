@@ -1,13 +1,16 @@
 //! Ollama native client protocol adapter (plan 08, step 3): translates
 //! between the Ollama wire formats (`/api/chat`, `/api/generate`) and the
-//! normalised core protocol types, plus the `/api/tags` model-list shape.
+//! normalised core protocol types, plus the model routes an Ollama client
+//! reads before it chats (`/api/tags`, `/api/show`, `/api/version`).
 //!
 //! Wire shapes follow the Ollama API reference
 //! (<https://github.com/ollama/ollama/blob/main/docs/api.md>): NDJSON
 //! streaming (one JSON object per line, no SSE framing), `message.content`
 //! deltas for `/api/chat`, `response` deltas for `/api/generate`, `tools`
-//! with `{name, description, parameters}`, sampling knobs under `options`,
-//! and usage as `prompt_eval_count`/`eval_count` on the final object.
+//! as `{type: "function", function: {name, description, parameters}}`,
+//! sampling knobs under `options`, and usage as
+//! `prompt_eval_count`/`eval_count` on the final object. A request streams
+//! unless it sets `stream` to `false`.
 
 use std::sync::Arc;
 
@@ -29,9 +32,13 @@ pub const OLLAMA_GENERATE_REQUEST_KEYS: &[&str] = &[
     "model", "prompt", "system", "stream", "options", "format", "think",
 ];
 
-/// Option keys the decode maps onto core sampling; any other `options` key is
-/// an engine knob with no cross-format equivalent and is rejected by name.
-const MAPPED_OPTION_KEYS: &[&str] = &["temperature", "top_p", "top_k", "num_predict", "stop"];
+/// Option keys the decode maps onto core sampling. Any other `options` key is
+/// an Ollama engine setting with no equivalent on another protocol: the
+/// decode leaves it, and the cross-format field policy settles it as
+/// `options.<key>`, like a leftover top-level field (refused by name, or
+/// dropped with a logged warning on a lossy route).
+pub const OLLAMA_MAPPED_OPTION_KEYS: &[&str] =
+    &["temperature", "top_p", "top_k", "num_predict", "stop"];
 
 fn decode_options(options: Option<&Value>) -> Result<SamplingOptions, ProtocolError> {
     let mut sampling = SamplingOptions::default();
@@ -84,27 +91,6 @@ fn as_finite(value: &Value, field: &str) -> Result<Option<f64>, ProtocolError> {
     }
 }
 
-/// Reject unmapped `options` keys by name (nothing is lost silently); the
-/// known-mapped keys are consumed by [`decode_options`].
-fn check_unmapped_options(options: Option<&Value>) -> Result<(), ProtocolError> {
-    let Some(obj) = options.and_then(Value::as_object) else {
-        return Ok(());
-    };
-    let unmapped: Vec<&str> = obj
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !MAPPED_OPTION_KEYS.contains(key))
-        .collect();
-    if unmapped.is_empty() {
-        return Ok(());
-    }
-    Err(ProtocolError::InvalidRequest(format!(
-        "options key(s) {} have no equivalent outside the Ollama engine; remove them or pick a \
-         provider that accepts them",
-        unmapped.join(", "),
-    )))
-}
-
 fn decode_think(value: Option<&Value>) -> Result<Option<String>, ProtocolError> {
     match value {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(None),
@@ -123,32 +109,68 @@ fn decode_tools(tools: Option<&Value>) -> Result<Vec<CoreTool>, ProtocolError> {
     let Some(Value::Array(items)) = tools else {
         return Ok(Vec::new());
     };
-    let mut decoded = Vec::new();
-    for tool in items {
-        let obj = tool
-            .as_object()
-            .ok_or_else(|| ProtocolError::InvalidRequest("tools must be objects".into()))?;
-        let name = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|n| !n.is_empty())
+    items.iter().map(decode_tool).collect()
+}
+
+/// One `tools` entry. Ollama documents the wrapped shape, `{type:
+/// "function", function: {name, description, parameters}}`; an entry with
+/// no `type` is the flat `{name, description, parameters}` shape.
+fn decode_tool(tool: &Value) -> Result<CoreTool, ProtocolError> {
+    let entry = tool
+        .as_object()
+        .ok_or_else(|| ProtocolError::InvalidRequest("tools must be objects".into()))?;
+    let definition = match entry.get("type") {
+        None => entry,
+        Some(Value::String(kind)) if kind == "function" => entry
+            .get("function")
+            .and_then(Value::as_object)
             .ok_or_else(|| {
-                ProtocolError::InvalidRequest("tools entries need a non-empty name".into())
-            })?
-            .to_owned();
-        decoded.push(CoreTool {
-            name,
-            description: obj
-                .get("description")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            input_schema: obj
-                .get("parameters")
-                .cloned()
-                .unwrap_or_else(|| Value::Object(Map::new())),
-        });
+                ProtocolError::InvalidRequest(
+                    "tools entries with type \"function\" need a function object".into(),
+                )
+            })?,
+        Some(Value::String(kind)) => {
+            return Err(ProtocolError::InvalidRequest(format!(
+                "tools entry type {kind:?} has no equivalent outside the Ollama engine; only \
+                 \"function\" is accepted"
+            )));
+        }
+        Some(other) => {
+            return Err(ProtocolError::InvalidRequest(format!(
+                "tools entry type must be a string, found {}",
+                json_type_name(other)
+            )));
+        }
+    };
+    let name = definition
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| ProtocolError::InvalidRequest("tools entries need a non-empty name".into()))?
+        .to_owned();
+    Ok(CoreTool {
+        name,
+        description: definition
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        input_schema: definition
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new())),
+    })
+}
+
+/// `stream` as Ollama reads it: streaming unless the request says `false`.
+fn wants_stream(request: &Map<String, Value>) -> Result<bool, ProtocolError> {
+    match request.get("stream") {
+        None | Some(Value::Null) => Ok(true),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(other) => Err(ProtocolError::InvalidRequest(format!(
+            "stream must be a boolean, found {}",
+            json_type_name(other)
+        ))),
     }
-    Ok(decoded)
 }
 
 fn decode_messages(messages: &Value) -> Result<Vec<CoreMessage>, ProtocolError> {
@@ -346,7 +368,6 @@ pub fn decode_chat_request(body: &Value) -> Result<CoreRequest, ProtocolError> {
         .ok_or_else(|| ProtocolError::InvalidRequest("messages is required".into()))?;
     let messages = decode_messages(messages)?;
     let mut sampling = decode_options(obj.get("options"))?;
-    check_unmapped_options(obj.get("options"))?;
     sampling.reasoning_effort = decode_think(obj.get("think"))?;
 
     // `format` requests structured output; a JSON-schema object maps onto the
@@ -369,7 +390,7 @@ pub fn decode_chat_request(body: &Value) -> Result<CoreRequest, ProtocolError> {
         // Ollama's tool semantics are auto-only; there is no tool_choice knob.
         tool_choice: None,
         sampling,
-        stream: obj.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        stream: wants_stream(obj)?,
         metadata: RequestMetadata { user_id: None, raw },
         provider_hints: Default::default(),
     })
@@ -392,7 +413,6 @@ pub fn decode_generate_request(body: &Value) -> Result<CoreRequest, ProtocolErro
         .and_then(Value::as_str)
         .ok_or_else(|| ProtocolError::InvalidRequest("prompt is required".into()))?;
     let mut sampling = decode_options(obj.get("options"))?;
-    check_unmapped_options(obj.get("options"))?;
     sampling.reasoning_effort = decode_think(obj.get("think"))?;
 
     let mut raw = Map::new();
@@ -428,7 +448,7 @@ pub fn decode_generate_request(body: &Value) -> Result<CoreRequest, ProtocolErro
         tools: Vec::new(),
         tool_choice: None,
         sampling,
-        stream: obj.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        stream: wants_stream(obj)?,
         metadata: RequestMetadata { user_id: None, raw },
         provider_hints: Default::default(),
     })
@@ -497,8 +517,11 @@ pub fn encode_chat_response(resp: &CoreResponse) -> Result<Value, ProtocolError>
         match block {
             CoreContent::Text { text: t, .. } => text.push_str(t),
             CoreContent::Thinking { text: t, .. } => thinking.push_str(t),
-            CoreContent::ToolUse { name, input, .. } => {
+            CoreContent::ToolUse {
+                id, name, input, ..
+            } => {
                 tool_calls.push(serde_json::json!({
+                    "id": id,
                     "function": {"name": name, "arguments": input},
                 }));
             }
@@ -578,19 +601,125 @@ pub fn encode_generate_response(resp: &CoreResponse) -> Result<Value, ProtocolEr
     Ok(response)
 }
 
-/// The `/api/tags` model list over the proxy catalog's model ids.
-pub fn encode_tags_response(models: &[String]) -> Value {
+/// The family (and `model_info` architecture) every model is reported
+/// under: none was pulled from Ollama's library, so the proxy names itself.
+const FAMILY: &str = "llama-proxy";
+
+/// When every model was last modified: none was pulled, so the catalog has
+/// no time to report and a constant parses as the RFC 3339 clients expect.
+const MODIFIED_AT: &str = "2025-01-01T00:00:00Z";
+
+/// What every listed model does, in Ollama's words: the proxy forwards tool
+/// definitions for every chat model, and the catalog records no per-model
+/// ability to say more.
+const CAPABILITIES: &[&str] = &["completion", "tools"];
+
+/// The Ollama release `/api/version` reports: a real one whose server
+/// streams unless `stream` is `false` and reports `capabilities` from
+/// `/api/show`, as this codec does.
+pub const OLLAMA_API_VERSION: &str = "0.12.6";
+
+/// One catalog model as `/api/tags` and `/api/show` describe it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShowEntry<'a> {
+    /// The catalog id: the client sends it back as `model`.
+    pub id: &'a str,
+    /// The context window the catalog records, when it records one.
+    pub context_length: Option<u32>,
+}
+
+/// The `details` object of a listed or shown model.
+fn details() -> Value {
     serde_json::json!({
-        "models": models
+        "parent_model": "",
+        "format": "",
+        "family": FAMILY,
+        "families": [FAMILY],
+        "parameter_size": "",
+        "quantization_level": "",
+    })
+}
+
+/// The `/api/tags` model list. `digest` stands in for each model file's
+/// digest, derived from the id so the same model answers the same one on
+/// every request (this crate does no hashing).
+pub fn encode_tags_response(entries: &[ShowEntry<'_>], digest: impl Fn(&str) -> String) -> Value {
+    serde_json::json!({
+        "models": entries
             .iter()
-            .map(|id| serde_json::json!({"name": id, "model": id}))
+            .map(|entry| {
+                serde_json::json!({
+                    "name": entry.id,
+                    "model": entry.id,
+                    "modified_at": MODIFIED_AT,
+                    "size": 0,
+                    "digest": digest(entry.id),
+                    "details": details(),
+                })
+            })
             .collect::<Vec<_>>(),
     })
+}
+
+/// The `/api/show` response for one model. A client reads what the model
+/// does from `capabilities`, its window from `model_info`'s
+/// `"<architecture>.context_length"` (present only when the catalog knows
+/// one) and its name from `general.basename`.
+pub fn encode_show_response(entry: &ShowEntry<'_>) -> Value {
+    let mut model_info = Map::new();
+    model_info.insert("general.architecture".to_owned(), serde_json::json!(FAMILY));
+    model_info.insert("general.basename".to_owned(), serde_json::json!(entry.id));
+    model_info.insert("general.parameter_count".to_owned(), serde_json::json!(0));
+    if let Some(context_length) = entry.context_length {
+        model_info.insert(
+            format!("{FAMILY}.context_length"),
+            serde_json::json!(context_length),
+        );
+    }
+    model_info.insert(format!("{FAMILY}.embedding_length"), serde_json::json!(0));
+    serde_json::json!({
+        "modelfile": "",
+        "parameters": "",
+        "template": "",
+        "details": details(),
+        "model_info": model_info,
+        "capabilities": CAPABILITIES,
+        "modified_at": MODIFIED_AT,
+    })
+}
+
+/// The model a `/api/show` request names: `model`, or else `name` as clients
+/// before Ollama 0.5 send it; `None` when neither carries a non-empty
+/// string.
+#[must_use]
+pub fn show_request_model(body: &Value) -> Option<&str> {
+    let request = body.as_object()?;
+    ["model", "name"]
+        .iter()
+        .filter_map(|key| request.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|model| !model.is_empty())
+}
+
+/// The `/api/version` response.
+#[must_use]
+pub fn version_response() -> Value {
+    serde_json::json!({"version": OLLAMA_API_VERSION})
 }
 
 /// The Ollama error body shape (`{"error": "<message>"}`).
 pub fn error_payload(message: &str) -> Value {
     serde_json::json!({"error": message})
+}
+
+/// An open tool call: the id and name from `ToolCallStart`, then the
+/// argument text buffered until `ToolCallStop`, because Ollama emits
+/// complete function objects.
+#[derive(Debug)]
+struct OpenToolCall {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
 /// Stateful encoder that converts [`CoreEvent`] values into NDJSON stream
@@ -599,9 +728,8 @@ pub fn error_payload(message: &str) -> Value {
 pub struct StreamEncoder {
     model: Arc<str>,
     generate: bool,
-    /// Open tool calls keyed by core content index; Ollama emits complete
-    /// function objects, so arguments buffer until `ToolCallStop`.
-    open_tool_calls: std::collections::HashMap<usize, (String, String)>,
+    /// Open tool calls keyed by core content index.
+    open_tool_calls: std::collections::HashMap<usize, OpenToolCall>,
     pending_usage: Option<Usage>,
     pending_stop: Option<StopReason>,
     finished: bool,
@@ -653,11 +781,20 @@ impl StreamEncoder {
             CoreEvent::ThinkingDelta { text, .. } => {
                 chunks.push(self.delta_object(&text));
             }
-            CoreEvent::ToolCallStart { index, name, .. } => {
-                self.open_tool_calls.insert(index, (name, String::new()));
+            CoreEvent::ToolCallStart {
+                index, id, name, ..
+            } => {
+                self.open_tool_calls.insert(
+                    index,
+                    OpenToolCall {
+                        id,
+                        name,
+                        arguments: String::new(),
+                    },
+                );
             }
             CoreEvent::ToolCallDelta { index, args_delta } => {
-                if let Some((_, arguments)) = self.open_tool_calls.get_mut(&index) {
+                if let Some(OpenToolCall { arguments, .. }) = self.open_tool_calls.get_mut(&index) {
                     arguments.push_str(&args_delta);
                 } else {
                     tracing::warn!(
@@ -667,7 +804,12 @@ impl StreamEncoder {
                 }
             }
             CoreEvent::ToolCallStop { index } => {
-                if let Some((name, arguments)) = self.open_tool_calls.remove(&index) {
+                if let Some(OpenToolCall {
+                    id,
+                    name,
+                    arguments,
+                }) = self.open_tool_calls.remove(&index)
+                {
                     let input: Value = serde_json::from_str(&arguments).unwrap_or_else(|_| {
                         tracing::warn!(
                             arguments = %arguments,
@@ -675,26 +817,30 @@ impl StreamEncoder {
                         );
                         Value::Object(Map::new())
                     });
-                    let mut object = serde_json::json!({
-                        "model": self.model.to_string(),
-                        "created_at": created_at(),
-                        "message": {
-                            "role": "assistant",
-                            "content": "",
-                            "tool_calls": [{"function": {"name": name, "arguments": input}}],
-                        },
-                        "done": false,
-                    });
-                    if self.generate {
+                    let object = if self.generate {
                         // /api/generate has no tool-call channel; the call is
                         // rendered as text so nothing vanishes.
-                        object = serde_json::json!({
+                        serde_json::json!({
                             "model": self.model.to_string(),
                             "created_at": created_at(),
                             "response": format!("{name}({input})"),
                             "done": false,
-                        });
-                    }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "model": self.model.to_string(),
+                            "created_at": created_at(),
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": id,
+                                    "function": {"name": name, "arguments": input},
+                                }],
+                            },
+                            "done": false,
+                        })
+                    };
                     chunks.push(object);
                 }
             }
@@ -772,6 +918,7 @@ impl StreamEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn core_response(content: Vec<CoreContent>, stop: StopReason) -> CoreResponse {
         CoreResponse {
@@ -902,12 +1049,21 @@ mod tests {
     }
 
     #[test]
-    fn unmapped_option_keys_are_rejected_by_name() {
-        let body = serde_json::json!({
-            "model": "m", "messages": [], "options": {"num_ctx": 4096, "temperature": 0.1}
+    fn an_unmapped_option_key_does_not_fail_the_decode() {
+        // The cross-format field policy settles such a key under its
+        // `options.<key>` name, where the route's lossy flag is known; the
+        // decode only maps what it can.
+        let chat = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "options": {"num_ctx": 4096, "temperature": 0.1, "num_predict": 64}
         });
-        let error = decode_chat_request(&body).expect_err("num_ctx has no equivalent");
-        assert!(error.to_string().contains("num_ctx"), "{error}");
+        let core =
+            decode_chat_request(&chat).expect("an unmapped option is not the decode's to refuse");
+        assert_eq!(core.sampling.temperature, Some(0.1));
+        assert_eq!(core.sampling.max_tokens, Some(64));
+        let generate = serde_json::json!({"model": "m", "prompt": "hi", "options": {"seed": 7}});
+        decode_generate_request(&generate).expect("generate decodes with an unmapped option too");
     }
 
     #[test]
@@ -1015,10 +1171,253 @@ mod tests {
         assert_eq!(terminal["eval_count"], 3);
     }
 
+    /// What a client requires of a `/api/tags` entry: every field here is
+    /// required, so one missing from the wire fails the parse.
+    #[derive(serde::Deserialize)]
+    struct ListedModel {
+        name: String,
+        model: String,
+        modified_at: String,
+        size: u64,
+        digest: String,
+        details: ListedDetails,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ListedDetails {
+        parent_model: String,
+        format: String,
+        family: String,
+        families: Vec<String>,
+        parameter_size: String,
+        quantization_level: String,
+    }
+
     #[test]
-    fn tags_response_lists_catalog_models() {
-        let value = encode_tags_response(&["llama3:latest".to_owned(), "qwen:7b".to_owned()]);
-        assert_eq!(value["models"][0]["name"], "llama3:latest");
-        assert_eq!(value["models"][1]["model"], "qwen:7b");
+    fn tags_entries_carry_what_a_client_requires() {
+        let entries = [
+            ShowEntry {
+                id: "llama3:latest",
+                context_length: Some(8192),
+            },
+            ShowEntry {
+                id: "qwen:7b",
+                context_length: None,
+            },
+        ];
+        let digest = |id: &str| format!("digest-of-{id}");
+        let listed: Vec<ListedModel> =
+            serde_json::from_value(encode_tags_response(&entries, digest)["models"].clone())
+                .expect("every entry parses");
+        assert_eq!(listed.len(), 2);
+        for (model, entry) in listed.iter().zip(&entries) {
+            assert_eq!(
+                model.name, entry.id,
+                "the client sends the name back as model"
+            );
+            assert_eq!(model.model, entry.id);
+            assert_eq!(
+                model.digest,
+                digest(entry.id),
+                "each entry carries its own digest"
+            );
+            assert_eq!(model.size, 0);
+            assert_eq!(
+                model.details.families.as_slice(),
+                std::slice::from_ref(&model.details.family)
+            );
+            // Nothing was pulled, so no format, size or quantization is
+            // claimed.
+            assert_eq!(
+                (
+                    model.details.parent_model.as_str(),
+                    model.details.format.as_str(),
+                    model.details.parameter_size.as_str(),
+                    model.details.quantization_level.as_str(),
+                ),
+                ("", "", "", "")
+            );
+            // `2025-01-01T00:00:00Z`: the date-time shape clients parse.
+            let stamp = model.modified_at.as_bytes();
+            assert!(
+                stamp.len() == 20
+                    && stamp.get(4) == Some(&b'-')
+                    && stamp.get(10) == Some(&b'T')
+                    && stamp.get(19) == Some(&b'Z'),
+                "{}",
+                model.modified_at
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_call_keeps_its_core_id_on_both_paths() {
+        let resp = core_response(
+            vec![CoreContent::ToolUse {
+                id: "callu_7".into(),
+                name: "get_weather".into(),
+                input: serde_json::json!({"city": "SF"}),
+                signature: None,
+            }],
+            StopReason::ToolUse,
+        );
+        let value = encode_chat_response(&resp).expect("encode");
+        assert_eq!(value["message"]["tool_calls"][0]["id"], "callu_7");
+
+        // Two calls open at once: each leaves with the id it opened with.
+        let mut encoder = StreamEncoder::new("llama3".into(), false);
+        let mut objects = Vec::new();
+        for event in [
+            CoreEvent::ToolCallStart {
+                index: 1,
+                id: "callu_7".into(),
+                name: "get_weather".into(),
+                signature: None,
+            },
+            CoreEvent::ToolCallStart {
+                index: 2,
+                id: "callu_8".into(),
+                name: "get_time".into(),
+                signature: None,
+            },
+            CoreEvent::ToolCallDelta {
+                index: 2,
+                args_delta: "{}".into(),
+            },
+            CoreEvent::ToolCallStop { index: 2 },
+            CoreEvent::ToolCallDelta {
+                index: 1,
+                args_delta: "{\"city\":\"SF\"}".into(),
+            },
+            CoreEvent::ToolCallStop { index: 1 },
+        ] {
+            objects.extend(encoder.encode_event(event).expect("encode"));
+        }
+        let calls: Vec<&Map<String, Value>> = objects
+            .iter()
+            .filter_map(|object| object["message"]["tool_calls"][0].as_object())
+            .collect();
+        assert_eq!(calls.len(), 2, "{objects:#?}");
+        assert_eq!(calls[0]["id"], "callu_8");
+        assert_eq!(calls[0]["function"]["name"], "get_time");
+        assert_eq!(calls[1]["id"], "callu_7");
+        assert_eq!(calls[1]["function"]["name"], "get_weather");
+    }
+
+    #[test]
+    fn wrapped_and_flat_tools_decode_to_the_same_definition() {
+        let definition = json!({
+            "name": "get_weather", "description": "Weather", "parameters": {"type": "object"}
+        });
+        let request = |tool: Value| json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [tool]});
+        let flat = decode_chat_request(&request(definition.clone())).expect("flat decodes");
+        let wrapped = decode_chat_request(&request(json!({
+            "type": "function", "function": definition
+        })))
+        .expect("wrapped decodes");
+        assert_eq!(flat.tools.len(), 1);
+        assert_eq!(flat.tools, wrapped.tools);
+        assert_eq!(flat.tools[0].name, "get_weather");
+        assert_eq!(flat.tools[0].description.as_deref(), Some("Weather"));
+        assert_eq!(flat.tools[0].input_schema["type"], "object");
+
+        let other = decode_chat_request(&request(json!({
+            "type": "web_search", "function": {"name": "search"}
+        })))
+        .expect_err("only function tools exist outside the Ollama engine");
+        assert!(other.to_string().contains("web_search"), "{other}");
+        let bare = decode_chat_request(&request(json!({"type": "function"})))
+            .expect_err("a function tool needs its function object");
+        assert!(bare.to_string().contains("function"), "{bare}");
+    }
+
+    #[test]
+    fn a_request_streams_until_it_says_not_to() {
+        for stream in [None, Some(Value::Bool(true)), Some(Value::Null)] {
+            let mut chat = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            let mut generate = json!({"model": "m", "prompt": "hi"});
+            if let Some(stream) = &stream {
+                chat["stream"] = stream.clone();
+                generate["stream"] = stream.clone();
+            }
+            assert!(
+                decode_chat_request(&chat).expect("decodes").stream,
+                "chat with stream {stream:?}"
+            );
+            assert!(
+                decode_generate_request(&generate).expect("decodes").stream,
+                "generate with stream {stream:?}"
+            );
+        }
+        assert!(
+            !decode_chat_request(&json!({"model": "m", "messages": [], "stream": false}))
+                .expect("decodes")
+                .stream
+        );
+        assert!(
+            !decode_generate_request(&json!({"model": "m", "prompt": "hi", "stream": false}))
+                .expect("decodes")
+                .stream
+        );
+        // A value Ollama would not read is refused, not guessed at.
+        let refused =
+            decode_chat_request(&json!({"model": "m", "messages": [], "stream": "false"}))
+                .expect_err("a string is not what Ollama reads as stream");
+        assert!(refused.to_string().contains("stream"), "{refused}");
+        let refused = decode_generate_request(&json!({"model": "m", "prompt": "hi", "stream": 0}))
+            .expect_err("a number is not what Ollama reads as stream");
+        assert!(refused.to_string().contains("stream"), "{refused}");
+    }
+
+    #[test]
+    fn show_reply_tells_capabilities_and_only_a_known_window() {
+        let value = encode_show_response(&ShowEntry {
+            id: "qwen:7b",
+            context_length: Some(32768),
+        });
+        assert_eq!(
+            value["capabilities"],
+            serde_json::json!(["completion", "tools"])
+        );
+        assert_eq!(value["details"]["family"], value["details"]["families"][0]);
+        let info = &value["model_info"];
+        let architecture = info["general.architecture"].as_str().expect("architecture");
+        assert_eq!(info["general.basename"], "qwen:7b");
+        assert_eq!(info["general.parameter_count"], 0);
+        assert_eq!(info[format!("{architecture}.context_length")], 32768);
+        assert_eq!(info[format!("{architecture}.embedding_length")], 0);
+
+        // An unknown window is left out rather than invented.
+        let unknown = encode_show_response(&ShowEntry {
+            id: "m",
+            context_length: None,
+        })["model_info"]
+            .clone();
+        assert!(
+            unknown
+                .as_object()
+                .expect("model_info is an object")
+                .keys()
+                .all(|key| !key.ends_with(".context_length")),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn show_request_reads_model_then_name() {
+        assert_eq!(show_request_model(&json!({"model": "a"})), Some("a"));
+        assert_eq!(show_request_model(&json!({"name": "b"})), Some("b"));
+        assert_eq!(
+            show_request_model(&json!({"model": "a", "name": "b"})),
+            Some("a")
+        );
+        assert_eq!(
+            show_request_model(&json!({"model": "  ", "name": "b"})),
+            Some("b")
+        );
+        assert_eq!(show_request_model(&json!({"name": " a "})), Some("a"));
+        assert_eq!(show_request_model(&json!({})), None);
+        assert_eq!(show_request_model(&json!({"model": 7})), None);
+        assert_eq!(show_request_model(&json!("[]")), None);
     }
 }

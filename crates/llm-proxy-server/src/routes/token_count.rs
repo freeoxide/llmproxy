@@ -186,6 +186,7 @@ async fn count_tokens_inner(
             cost: None,
             stop_reason: StopReason::EndTurn,
             latency_ms: latency.as_millis().try_into().unwrap_or(u64::MAX),
+            ttft_ms: None,
             credential_id: None,
             cache_hit: false,
         }));

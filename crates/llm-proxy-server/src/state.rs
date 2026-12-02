@@ -57,9 +57,21 @@ pub struct AppState {
     /// daemon when `[replica]` is configured: it replaces the in-process
     /// one wholesale — the rules are the same, the counters are shared.
     pub(crate) admission_override: Option<Arc<dyn llm_proxy_engine::Admission>>,
-    /// Replica-shared cooldowns (plan 09 step 1): one replica's cooldown is
-    /// every replica's.
-    pub(crate) cooldowns_override: Option<Arc<dyn llm_proxy_engine::Cooldowns>>,
+    /// Counter backend for single-node admission: held by the state so every
+    /// engine built (initial and after a hot reload) rebuilds its rules from
+    /// the live config and provider registry while keeping its counters.
+    admission_backend: Arc<dyn llm_proxy_engine::AdmissionBackend>,
+    /// Upstream cooldowns, held by the state so every engine it builds rests
+    /// members in the same store: a hot reload keeps the cooldowns the
+    /// serving engine wrote. This process's own until a replica deployment
+    /// swaps in the shared one through [`Self::with_cooldowns`] (plan 09
+    /// step 1).
+    cooldowns: Arc<dyn llm_proxy_engine::Cooldowns>,
+    /// Sticky-session pins (plan 04 step 10), held by the state so every
+    /// engine it builds reads and writes the same ones: a hot reload keeps
+    /// the pins the serving engine made. A replica deployment replaces the
+    /// local table through [`Self::with_affinity`].
+    affinity: Arc<dyn llm_proxy_engine::Affinity>,
     /// Client key ids a managed key store issued at startup (plan 09 step
     /// 2), recorded so a hot-reload diff can attribute the ids the running
     /// config carries but the file never had. Key ids only — never the
@@ -67,11 +79,43 @@ pub struct AppState {
     pub(crate) runtime_issued_keys: Arc<[String]>,
     /// Shared by every clone of this state: axum hands each request its own
     /// `AppState` clone, and the engine carries process-wide state (response
-    /// cache, single-flight, idempotency, cooldowns), so a per-clone cell
-    /// would give every request a fresh, empty engine. The slot itself can be
-    /// swapped by a hot reload (plan 07 step 11); requests already holding an
-    /// engine clone finish on it.
+    /// cache, single-flight, idempotency), so a per-clone cell would give
+    /// every request a fresh, empty engine. The slot itself can be swapped
+    /// by a hot reload (plan 07 step 11); requests already holding an engine
+    /// clone finish on it.
     engine: Arc<EngineSlot>,
+    /// The key digest placeholders are derived under, read or created when
+    /// the first engine that needs it is built and kept for the process
+    /// with the file it came from: a key file removed or replaced later
+    /// never changes the placeholders of a running proxy.
+    #[cfg(feature = "guardrails")]
+    guard_key: GuardKey,
+    /// The directory a relative `[server.guardrails] key_file` is taken
+    /// from: the config file's directory in the daemon. `None` leaves a
+    /// relative path to the working directory.
+    #[cfg(feature = "guardrails")]
+    config_dir: Option<std::path::PathBuf>,
+}
+
+/// The digest key the state's engines share, and the file it was read from.
+#[cfg(feature = "guardrails")]
+type GuardKey =
+    Arc<std::sync::Mutex<Option<(std::path::PathBuf, Arc<llm_proxy_guardrails::DigestKey>)>>>;
+
+/// The rejection a deny rule answers with. A config file without it is
+/// refused at load; this covers a config built in code.
+#[cfg(feature = "guardrails")]
+fn deny_reason(
+    rule: &llm_proxy_core::GuardRuleConfig,
+    name: &str,
+) -> Result<String, llm_proxy_engine::EngineError> {
+    match rule.reason.as_deref() {
+        Some(reason) if !reason.is_empty() => Ok(reason.to_owned()),
+        _ => Err(llm_proxy_engine::EngineError::Internal(format!(
+            "{name}.reason is required when action = \"deny\": it is the rejection the client \
+             receives"
+        ))),
+    }
 }
 
 /// The one engine slot, lazily built once and hot-swappable afterwards.
@@ -218,9 +262,15 @@ impl AppState {
             client_auth,
             config_source,
             admission_override: None,
-            cooldowns_override: None,
+            admission_backend: Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new()),
+            cooldowns: Arc::new(llm_proxy_engine::CooldownStore::new()),
+            affinity: Arc::new(llm_proxy_engine::AffinityTable::default()),
             runtime_issued_keys: Arc::from(Vec::new()),
             engine: Arc::new(EngineSlot::default()),
+            #[cfg(feature = "guardrails")]
+            guard_key: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "guardrails")]
+            config_dir: None,
         })
     }
 
@@ -308,11 +358,52 @@ impl AppState {
         self
     }
 
-    /// Replace the cooldown view with a replica-shared one (plan 09 step
-    /// 1).
+    /// Replace the counter backend that single-node admission builds its rules
+    /// over (builder-style): every engine this state builds, including after a
+    /// hot reload, constructs fresh rules from the live config and provider
+    /// registry over this backend so rebuilt and in-flight counters survive.
+    #[must_use]
+    pub fn with_admission_backend(
+        mut self,
+        backend: Arc<dyn llm_proxy_engine::AdmissionBackend>,
+    ) -> Self {
+        self.admission_backend = backend;
+        self
+    }
+
+    /// Replace this process's cooldown store with a replica-shared one
+    /// (plan 09 step 1), so a cooldown one replica wrote rests the member
+    /// on every engine this state builds.
     #[must_use]
     pub fn with_cooldowns(mut self, cooldowns: Arc<dyn llm_proxy_engine::Cooldowns>) -> Self {
-        self.cooldowns_override = Some(cooldowns);
+        self.cooldowns = cooldowns;
+        self
+    }
+
+    /// The cooldown store every engine this state builds rests providers
+    /// in, for a reader to list what is resting.
+    #[must_use]
+    pub fn cooldowns(&self) -> &Arc<dyn llm_proxy_engine::Cooldowns> {
+        &self.cooldowns
+    }
+
+    /// Replace the local pin table with a replica-shared one, so a pin made
+    /// by one replica, or before a restart, holds on every engine this
+    /// state builds.
+    #[must_use]
+    pub fn with_affinity(mut self, affinity: Arc<dyn llm_proxy_engine::Affinity>) -> Self {
+        self.affinity = affinity;
+        self
+    }
+
+    /// Take a relative `[server.guardrails] key_file` from `dir`
+    /// (builder-style). The daemon passes its config file's directory, so
+    /// the key does not follow the working directory a start happens in: a
+    /// key found nowhere is created, and that changes every placeholder.
+    #[cfg(feature = "guardrails")]
+    #[must_use]
+    pub fn with_config_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.config_dir = Some(dir);
         self
     }
 
@@ -470,14 +561,19 @@ impl AppState {
         if let Some(admission) = self.admission_override.clone() {
             builder = builder.admission(admission);
         } else {
-            let admission = llm_proxy_engine::PolicyAdmission::from_config(&config.auth, providers);
+            let admission = llm_proxy_engine::PolicyAdmission::over_config_backend(
+                &config.auth,
+                providers,
+                Arc::clone(&self.admission_backend),
+            );
             if !admission.is_noop() {
                 builder = builder.admission(Arc::new(admission));
             }
         }
-        if let Some(cooldowns) = self.cooldowns_override.clone() {
-            builder = builder.cooldowns(cooldowns);
-        }
+        // Always the state's own cooldowns and pins: a rebuilt engine must
+        // keep the members the last one rested and the sessions it pinned.
+        builder = builder.cooldowns(Arc::clone(&self.cooldowns));
+        builder = builder.affinity(Arc::clone(&self.affinity));
         // The opt-in response cache (plan 06): off by default, so with
         // no [server.cache] the engine keeps its store-nothing default.
         // The two cache opt-ins are mutually exclusive: a builder holds one
@@ -505,10 +601,140 @@ impl AppState {
             ));
             builder = builder.cache(semantic);
         }
+        #[cfg(feature = "guardrails")]
+        for guard in self.guards_from(&config.server.guardrails)? {
+            builder = builder.guard(guard);
+        }
         if !egress.is_empty() {
             builder = builder.egress_clients(egress);
         }
         builder.build().map(Arc::new)
+    }
+
+    /// One guard per rule of `[server.guardrails]`, in order, under the
+    /// section's fail policy: a mask rule is a masking guard on both sides,
+    /// deny and warn rules deny-only guards on the request side.
+    #[cfg(feature = "guardrails")]
+    fn guards_from(
+        &self,
+        guardrails: &llm_proxy_core::GuardrailsConfig,
+    ) -> Result<Vec<Arc<dyn llm_proxy_engine::Guard>>, llm_proxy_engine::EngineError> {
+        use llm_proxy_guardrails::FailPolicy;
+
+        let fail_policy = match guardrails.fail_policy {
+            llm_proxy_core::GuardFailPolicy::Open => FailPolicy::Open,
+            llm_proxy_core::GuardFailPolicy::Closed => FailPolicy::Closed,
+        };
+        guardrails
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(index, rule)| self.guard_from(guardrails, index, rule, fail_policy))
+            .collect()
+    }
+
+    /// The guard of rule `index` of the section. Its label is the reason a
+    /// deny rule rejects with and a warn rule logs under.
+    #[cfg(feature = "guardrails")]
+    fn guard_from(
+        &self,
+        guardrails: &llm_proxy_core::GuardrailsConfig,
+        index: usize,
+        rule: &llm_proxy_core::GuardRuleConfig,
+        fail_policy: llm_proxy_guardrails::FailPolicy,
+    ) -> Result<Arc<dyn llm_proxy_engine::Guard>, llm_proxy_engine::EngineError> {
+        use llm_proxy_core::GuardAction;
+        use llm_proxy_guardrails::{Guardrail, PatternRule, RuleAction, RuleScope};
+
+        let name = format!("server.guardrails.rules[{index}]");
+        let (action, scope, label) = match rule.action {
+            GuardAction::Deny => (
+                RuleAction::Deny,
+                RuleScope::Requests,
+                deny_reason(rule, &name)?,
+            ),
+            GuardAction::Warn => (
+                RuleAction::Warn,
+                RuleScope::Requests,
+                rule.reason.clone().unwrap_or_else(|| name.clone()),
+            ),
+            GuardAction::Mask => (
+                RuleAction::Mask {
+                    placeholder: self.mask_placeholder(guardrails, rule, &name)?,
+                },
+                RuleScope::Both,
+                "masked by pattern rule".to_owned(),
+            ),
+        };
+        let pattern = PatternRule::new(&rule.pattern, action, scope, &label)
+            .map_err(|error| llm_proxy_engine::EngineError::Internal(format!("{name}: {error}")))?;
+        let built: Arc<dyn llm_proxy_guardrails::GuardRule> = Arc::new(pattern);
+        Ok(if rule.action == GuardAction::Mask {
+            Arc::new(Guardrail::masking(built, fail_policy))
+        } else {
+            Arc::new(Guardrail::deny_only(built, fail_policy))
+        })
+    }
+
+    /// What a mask rule puts in place of a match: its `placeholder`, or a
+    /// digest under the section's key.
+    #[cfg(feature = "guardrails")]
+    fn mask_placeholder(
+        &self,
+        guardrails: &llm_proxy_core::GuardrailsConfig,
+        rule: &llm_proxy_core::GuardRuleConfig,
+        name: &str,
+    ) -> Result<llm_proxy_guardrails::Placeholder, llm_proxy_engine::EngineError> {
+        use llm_proxy_guardrails::Placeholder;
+
+        if let Some(fixed) = &rule.placeholder {
+            return Ok(Placeholder::Fixed(fixed.clone()));
+        }
+        let Some(path) = guardrails.key_file.as_deref() else {
+            return Err(llm_proxy_engine::EngineError::Internal(format!(
+                "{name} sets no placeholder, so it uses digest placeholders, but \
+                 server.guardrails.key_file is not set"
+            )));
+        };
+        Ok(Placeholder::Digest(self.digest_key(path)?))
+    }
+
+    /// The digest key at `path`: the one this state already read from that
+    /// file, else the file's 32 bytes, else a new key written there.
+    #[cfg(feature = "guardrails")]
+    fn digest_key(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<Arc<llm_proxy_guardrails::DigestKey>, llm_proxy_engine::EngineError> {
+        let path = &self.key_file_at(path);
+        let mut held = self
+            .guard_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((held_path, key)) = held.as_ref()
+            && held_path == path
+        {
+            return Ok(Arc::clone(key));
+        }
+        let key = Arc::new(
+            llm_proxy_guardrails::DigestKey::load_or_create(path).map_err(|error| {
+                llm_proxy_engine::EngineError::Internal(format!(
+                    "[server.guardrails] key_file: {error}"
+                ))
+            })?,
+        );
+        *held = Some((path.to_path_buf(), Arc::clone(&key)));
+        Ok(key)
+    }
+
+    /// Where a configured key file lives: a relative path is joined to the
+    /// config directory when one was given, and left alone otherwise.
+    #[cfg(feature = "guardrails")]
+    fn key_file_at<'a>(&self, path: &'a std::path::Path) -> std::borrow::Cow<'a, std::path::Path> {
+        match (&self.config_dir, path.is_absolute()) {
+            (Some(dir), false) => std::borrow::Cow::Owned(dir.join(path)),
+            _ => std::borrow::Cow::Borrowed(path),
+        }
     }
 
     /// Swaps in a freshly built engine (plan 07 step 11): new requests use
@@ -552,6 +778,7 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm_proxy_storage::{AttemptOutcome, ProxyEvent, RecordingBus};
     use std::net::SocketAddr;
 
     fn make_app_config() -> AppConfig {
@@ -576,8 +803,11 @@ mod tests {
                 endpoint_families: Default::default(),
                 upstream_timeouts: Default::default(),
                 bare_v1: Default::default(),
+                ollama: Default::default(),
+                tls: None,
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
+                guardrails: Default::default(),
             },
             auth: Default::default(),
             storage: None,
@@ -1066,6 +1296,325 @@ mod tests {
         assert_eq!(state.client_auth.current_client_auth().client_count(), 0);
     }
 
+    /// A member serving Anthropic messages at `endpoint`.
+    fn messages_member(name: &str, endpoint: String) -> llm_proxy_core::ProviderConfig {
+        use llm_proxy_core::{AuthStyle, ProviderAdapterConfig, ProviderRoutesConfig};
+        llm_proxy_core::ProviderConfig {
+            name: name.to_owned(),
+            api_key: secrecy::SecretString::from("key"),
+            auth_style: AuthStyle::XApiKey,
+            passthrough_auth: false,
+            api_keys: None,
+            retry: None,
+            egress: None,
+            adapters: HashMap::from([(
+                "messages".to_owned(),
+                ProviderAdapterConfig {
+                    protocol: "anthropic_messages".to_owned(),
+                    endpoint,
+                    headers: Arc::new(HashMap::new()),
+                    forward_inbound_headers: None,
+                    lossy: false,
+                },
+            )]),
+            routes: ProviderRoutesConfig {
+                messages: Some("messages".to_owned()),
+                ..Default::default()
+            },
+            model_aliases: HashMap::new(),
+            discovery: None,
+            catalog: None,
+            pricing: Default::default(),
+            concurrency: None,
+            pricing_sync: None,
+            prompt_cache: None,
+        }
+    }
+
+    /// A loopback upstream whose answers name it and report 2000 tokens read
+    /// from the prompt cache: its endpoint.
+    async fn cache_warm_upstream() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake upstream");
+        let addr = listener.local_addr().expect("fake upstream addr");
+        let app = axum::Router::new().route(
+            "/{*path}",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_live","type":"message","role":"assistant","content":[{"type":"text","text":"from-live"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":4,"cache_read_input_tokens":2000}}"#,
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::trace!(%error, "fake upstream stopped");
+            }
+        });
+        format!("http://{addr}/v1/messages")
+    }
+
+    /// A non-streaming request to `route` under `request_id`, carrying
+    /// `session` when set.
+    fn session_request(
+        route: &str,
+        session: Option<&str>,
+        request_id: &str,
+    ) -> llm_proxy_engine::EngineRequest {
+        use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+        use llm_proxy_core::ProviderRouteKind;
+        use llm_proxy_engine::{ClientDialect, EngineRequest, InboundRequest};
+        use llm_proxy_protocol::core::{
+            CoreContent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
+        };
+        let core = CoreRequest {
+            model: ModelRef {
+                requested: "claude-sonnet-4-6".to_owned(),
+                upstream: None,
+            },
+            messages: vec![CoreMessage {
+                role: CoreRole::User,
+                content: vec![CoreContent::Text {
+                    text: "hello".to_owned(),
+                    cache: None,
+                }],
+            }],
+            system: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            sampling: SamplingOptions::default(),
+            stream: false,
+            metadata: Default::default(),
+            provider_hints: Default::default(),
+        };
+        let mut request = EngineRequest::new(
+            route,
+            ProviderRouteKind::Messages,
+            ClientDialect::Anthropic,
+            core,
+            InboundRequest {
+                auth: None,
+                headers: Default::default(),
+                wire: ClientWireRequest::new(
+                    ClientWireFormat::AnthropicMessages,
+                    serde_json::json!({}),
+                ),
+            },
+        )
+        .with_request_id(request_id)
+        .with_body_hash("hash");
+        if let Some(session) = session {
+            request
+                .inbound
+                .headers
+                .insert("x-claude-code-session-id".to_owned(), session.to_owned());
+        }
+        request
+    }
+
+    #[tokio::test]
+    async fn an_engine_rebuilt_by_the_state_keeps_the_sessions_pinned() {
+        use llm_proxy_core::{AffinityConfig, PoolConfig, RetryConfig};
+
+        let live = messages_member("live", cache_warm_upstream().await);
+        // Port 9 refuses connections: the pool's first member never answers.
+        let dead = messages_member("dead", "http://127.0.0.1:9/v1/messages".to_owned());
+        let pool = PoolConfig {
+            name: "pooled".to_owned(),
+            members: vec!["dead".to_owned(), "live".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
+            retry: RetryConfig {
+                max_attempts: 1,
+                backoff: Duration::from_millis(5),
+                cooldown: Duration::from_secs(30),
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            affinity: AffinityConfig {
+                sticky: true,
+                pin_after_cache_tokens: Some(1024),
+                ..Default::default()
+            },
+            health: Default::default(),
+        };
+        let registry = ProviderRegistry::from_parts(vec![dead, live], vec![pool])
+            .expect("registry with pools");
+        let bus = Arc::new(RecordingBus::new());
+        let state = AppState::new(
+            make_app_config(),
+            registry,
+            ProviderAdapterRegistry::builtin(),
+            ProxyClient::try_new().expect("client"),
+            make_build_info(),
+        )
+        .expect("app state")
+        .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
+        let registry = state.providers();
+
+        // dead fails, and live's answer is worth a pin.
+        let first = state
+            .build_engine_from_parts(&registry, HashMap::new())
+            .expect("the engine builds");
+        first
+            .execute(session_request(
+                "pooled",
+                Some("sess-reload"),
+                "pinned-first",
+            ))
+            .await
+            .expect("served by live");
+
+        // The state's store still rests dead. Ended there, as a successful
+        // probe would end it, dead is the rebuilt engine's first candidate
+        // again: only the pin keeps the session on live.
+        state.cooldowns().clear_provider("dead").await;
+        let second = state
+            .build_engine_from_parts(&registry, HashMap::new())
+            .expect("the rebuilt engine builds");
+        second
+            .execute(session_request(
+                "pooled",
+                Some("sess-reload"),
+                "pinned-again",
+            ))
+            .await
+            .expect("served by live");
+        second
+            .execute(session_request("pooled", None, "anonymous"))
+            .await
+            .expect("served by live");
+
+        assert_eq!(
+            walked(&bus, "pinned-first"),
+            [
+                ("dead".to_owned(), AttemptOutcome::Failed),
+                ("live".to_owned(), AttemptOutcome::Succeeded),
+            ],
+            "the first engine fails over to live, whose answer pins the session"
+        );
+        assert_eq!(
+            walked(&bus, "pinned-again"),
+            [("live".to_owned(), AttemptOutcome::Succeeded)],
+            "the rebuilt engine goes straight to the pinned member"
+        );
+        assert_eq!(
+            walked(&bus, "anonymous"),
+            [
+                ("dead".to_owned(), AttemptOutcome::Failed),
+                ("live".to_owned(), AttemptOutcome::Succeeded),
+            ],
+            "without a session the rebuilt engine takes the configured order"
+        );
+    }
+
+    /// Which members `request` tried, in order, and how each attempt ended.
+    fn walked(bus: &RecordingBus, request_id: &str) -> Vec<(String, AttemptOutcome)> {
+        bus.snapshot()
+            .into_iter()
+            .filter_map(|event| match event {
+                ProxyEvent::AttemptCompleted(row) if row.request_id == request_id => {
+                    Some((row.provider, row.outcome))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The hot reload builds its engine through
+    /// [`AppState::build_engine_from_parts_with_config`] and swaps it in. A
+    /// rebuilt engine rests members in the state's store, so a cooldown the
+    /// last engine wrote still holds.
+    #[tokio::test]
+    async fn a_rebuilt_engine_keeps_the_cooldowns_the_last_one_wrote() {
+        use llm_proxy_core::{PoolConfig, RetryConfig};
+        use llm_proxy_engine::CooldownReason;
+
+        let live = messages_member("live", cache_warm_upstream().await);
+        // Port 9 refuses connections: the member fails at once and rests
+        // for the pool's cooldown.
+        let dead = messages_member("dead", "http://127.0.0.1:9/v1/messages".to_owned());
+        let pool = PoolConfig {
+            name: "pooled".to_owned(),
+            members: vec!["dead".to_owned(), "live".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
+            retry: RetryConfig {
+                max_attempts: 1,
+                backoff: Duration::from_millis(5),
+                cooldown: Duration::from_secs(30),
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            affinity: Default::default(),
+            health: Default::default(),
+        };
+        let registry = ProviderRegistry::from_parts(vec![dead, live], vec![pool])
+            .expect("registry with pools");
+        let bus = Arc::new(RecordingBus::new());
+        let state = AppState::new(
+            make_app_config(),
+            registry,
+            ProviderAdapterRegistry::builtin(),
+            ProxyClient::try_new().expect("client"),
+            make_build_info(),
+        )
+        .expect("app state")
+        .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
+        // The first engine serves from the state's slot, as the daemon's does.
+        let first = state.engine().expect("the engine builds");
+        first
+            .execute(session_request("pooled", None, "before-reload"))
+            .await
+            .expect("served by live");
+        let registry = state.providers();
+
+        let second = state
+            .build_engine_from_parts_with_config(&registry, HashMap::new(), &make_app_config())
+            .expect("the reloaded engine builds");
+        let previous = state
+            .swap_engine(Arc::clone(&second))
+            .expect("the serving engine is what a swap hands back");
+        assert!(
+            Arc::ptr_eq(&previous, &first),
+            "requests still holding the first engine finish on it"
+        );
+        state
+            .engine()
+            .expect("the engine slot holds the swapped-in engine")
+            .execute(session_request("pooled", None, "after-reload"))
+            .await
+            .expect("served by live");
+
+        assert_eq!(
+            walked(&bus, "before-reload"),
+            [
+                ("dead".to_owned(), AttemptOutcome::Failed),
+                ("live".to_owned(), AttemptOutcome::Succeeded),
+            ],
+            "the first engine finds dead down"
+        );
+        assert_eq!(
+            walked(&bus, "after-reload"),
+            [("live".to_owned(), AttemptOutcome::Succeeded)],
+            "the rebuilt engine skips the member the last one rested, without asking it"
+        );
+        let resting: Vec<(String, Option<CooldownReason>)> = state
+            .cooldowns()
+            .resting(time::OffsetDateTime::now_utc())
+            .await
+            .into_iter()
+            .map(|entry| (entry.provider, entry.reason))
+            .collect();
+        assert_eq!(
+            resting,
+            [("dead".to_owned(), Some(CooldownReason::UpstreamError))],
+            "the store a reader lists is the one both engines rested members in"
+        );
+    }
+
     #[derive(Clone)]
     struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -1198,5 +1747,181 @@ mod tests {
             "client secret/verifier must not appear in Debug, got: {debug}"
         );
         assert!(debug.contains("laptop"), "key id may appear: {debug}");
+    }
+
+    #[cfg(feature = "guardrails")]
+    mod guard_rules {
+        use super::*;
+        use llm_proxy_core::GuardrailsConfig;
+        use llm_proxy_protocol::core::{CoreContent, CoreMessage, CoreRequest, CoreRole, ModelRef};
+
+        fn bare_state() -> AppState {
+            AppState::new(
+                make_app_config(),
+                make_provider_registry(),
+                ProviderAdapterRegistry::builtin(),
+                ProxyClient::try_new().expect("client"),
+                make_build_info(),
+            )
+            .expect("app state")
+        }
+
+        fn section(toml_text: &str) -> GuardrailsConfig {
+            toml::from_str(toml_text).expect("a [server.guardrails] section")
+        }
+
+        async fn text_after_guards(
+            state: &AppState,
+            guardrails: &GuardrailsConfig,
+            text: &str,
+        ) -> String {
+            let mut core = CoreRequest {
+                model: ModelRef {
+                    requested: "m".to_owned(),
+                    upstream: None,
+                },
+                system: Vec::new(),
+                messages: vec![CoreMessage {
+                    role: CoreRole::User,
+                    content: vec![CoreContent::Text {
+                        text: text.to_owned(),
+                        cache: None,
+                    }],
+                }],
+                tools: Vec::new(),
+                tool_choice: None,
+                sampling: Default::default(),
+                stream: false,
+                metadata: Default::default(),
+                provider_hints: Default::default(),
+            };
+            for guard in state.guards_from(guardrails).expect("the guards build") {
+                guard
+                    .transform_request(&mut core)
+                    .await
+                    .expect("the transform runs");
+            }
+            match core.messages[0].content.first() {
+                Some(CoreContent::Text { text, .. }) => text.clone(),
+                other => panic!("text block expected, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn an_empty_section_builds_no_guard() {
+            let state = bare_state();
+            assert!(
+                state
+                    .guards_from(&GuardrailsConfig::default())
+                    .expect("no rules, nothing to fail")
+                    .is_empty()
+            );
+        }
+
+        #[tokio::test]
+        async fn a_key_file_replaced_or_removed_after_the_first_build_changes_no_placeholder() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("keys").join("guardrails.key");
+            let digest_rule = section(&format!(
+                "key_file = \"{}\"\n\n[[rules]]\npattern = 'sk-[a-z0-9]+'\naction = \"mask\"\n",
+                path.display()
+            ));
+            let state = bare_state();
+            let prompt = "rotate sk-clientsecret77 now";
+            let first = text_after_guards(&state, &digest_rule, prompt).await;
+            assert!(
+                first.starts_with("rotate [REDACTED:") && first.ends_with("] now"),
+                "got {first}"
+            );
+
+            std::fs::write(&path, [9u8; 32]).unwrap();
+            assert_eq!(
+                text_after_guards(&state, &digest_rule, prompt).await,
+                first,
+                "another key on disk changes nothing for a running proxy"
+            );
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                text_after_guards(&state, &digest_rule, prompt).await,
+                first,
+                "a removed key file changes nothing for a running proxy"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_relative_key_file_is_taken_from_the_config_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let digest_rule = section(
+                "key_file = \"keys/guardrails.key\"\n\n[[rules]]\npattern = 'a+'\naction = \
+                 \"mask\"\n",
+            );
+            let state = bare_state().with_config_dir(dir.path().to_path_buf());
+            let masked = text_after_guards(&state, &digest_rule, "aaa").await;
+            assert!(masked.starts_with("[REDACTED:"), "got {masked}");
+
+            let keys = dir.path().join("keys");
+            let left: Vec<_> = std::fs::read_dir(&keys)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                left,
+                [std::ffi::OsString::from("guardrails.key")],
+                "the key, and only the key, is created under the config directory"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_key_file_of_the_wrong_length_fails_the_build_naming_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("guardrails.key");
+            std::fs::write(&path, b"too short").unwrap();
+            let digest_rule = section(&format!(
+                "key_file = \"{}\"\n\n[[rules]]\npattern = 'a+'\naction = \"mask\"\n",
+                path.display()
+            ));
+            let error = bare_state()
+                .guards_from(&digest_rule)
+                .expect_err("a key file of another length never serves");
+            let shown = error.to_string();
+            assert!(
+                shown.contains("server.guardrails")
+                    && shown.contains(&path.display().to_string())
+                    && shown.contains("holds 9 bytes"),
+                "the error names the section, the file and its length: {shown}"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"too short",
+                "the file is left as it was"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_digest_rule_with_no_key_file_fails_the_build() {
+            let digest_rule = section("[[rules]]\npattern = 'a+'\naction = \"mask\"\n");
+            let error = bare_state()
+                .guards_from(&digest_rule)
+                .expect_err("a digest placeholder needs a key");
+            let shown = error.to_string();
+            assert!(
+                shown.contains("server.guardrails.rules[0]")
+                    && shown.contains("server.guardrails.key_file is not set"),
+                "got {shown}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_deny_rule_with_no_reason_fails_the_build() {
+            let section = section("[[rules]]\npattern = 'a+'\naction = \"deny\"\n");
+            let error = bare_state()
+                .guards_from(&section)
+                .expect_err("a deny rule needs its rejection");
+            let shown = error.to_string();
+            assert!(
+                shown.contains("server.guardrails.rules[0].reason is required"),
+                "got {shown}"
+            );
+        }
     }
 }

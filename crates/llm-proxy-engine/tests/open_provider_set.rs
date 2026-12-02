@@ -318,8 +318,11 @@ fn config() -> AppConfig {
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
         },
         auth: Default::default(),
         storage: None,
@@ -452,8 +455,11 @@ async fn the_engine_drives_admission_reserve_then_settle() {
         "a successful request reserves then settles"
     );
 
-    // A guard rejection settles as failed without egress.
+    // A request the guards refuse reserves once and settles as failed,
+    // without egress: the refusal counts toward the caller's windows and
+    // nothing leaks.
     admission.events.lock().expect("admission lock").clear();
+    let bus = Arc::new(RecordingBus::new());
     let failing = EngineBuilder::new(config())
         .register_adapter(Arc::new(EchoAdapter))
         .expect("adapter registers")
@@ -466,7 +472,7 @@ async fn the_engine_drives_admission_reserve_then_settle() {
         ))
         .admission(Arc::clone(&admission) as Arc<dyn Admission>)
         .guard(Arc::new(BlockSecretText) as Arc<dyn Guard>)
-        .event_bus(Arc::new(NoopBus) as Arc<dyn EventBus>)
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
         .build()
         .expect("engine builds");
     let error = failing
@@ -477,7 +483,16 @@ async fn the_engine_drives_admission_reserve_then_settle() {
     assert_eq!(
         admission.events.lock().expect("admission lock").as_slice(),
         ["reserve", "settle-failed"],
-        "a rejected request refunds its reservation"
+        "a request the guards refuse reserves once and refunds its reservation"
+    );
+    let failed = bus
+        .snapshot()
+        .into_iter()
+        .filter(|event| matches!(event, ProxyEvent::ResponseFailed(_)))
+        .count();
+    assert_eq!(
+        failed, 1,
+        "the refusal is still recorded as a failed request"
     );
 
     // An upstream failure after a successful reserve must not leak the

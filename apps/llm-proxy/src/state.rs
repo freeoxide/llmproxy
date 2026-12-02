@@ -135,19 +135,14 @@ pub async fn load_toml_state_from_config(
 
     warn_admin_posture(&app_config);
 
-    // [server.semantic_cache] with the feature off is a startup error,
+    // An opt-in that needs a feature this build lacks is a startup error,
     // never a silent skip (the same posture as [replica]).
     #[cfg(not(feature = "semantic-cache"))]
-    if app_config.server.semantic_cache.enabled {
-        anyhow::bail!(
-            "[server.semantic_cache] is enabled but this build lacks the semantic-cache \
-             feature; rebuild with --features semantic-cache"
-        );
-    }
-
-    // [auth.admin] key_store with the feature off is a startup error,
-    // never a silent skip (the same posture as [replica] and
-    // semantic-cache).
+    refuse_semantic_cache_without_the_feature(&app_config)?;
+    #[cfg(not(feature = "tls"))]
+    refuse_tls_without_the_feature(&app_config)?;
+    #[cfg(not(feature = "guardrails"))]
+    refuse_guard_rules_without_the_feature(&app_config)?;
     #[cfg(not(feature = "admin-ui"))]
     refuse_key_store_without_admin_ui(&app_config)?;
 
@@ -162,6 +157,8 @@ pub async fn load_toml_state_from_config(
     .context("building app state")?
     .with_egress_clients(egress_clients)
     .with_event_bus(event_bus);
+    #[cfg(feature = "guardrails")]
+    let base = base.with_config_dir(config_dir_of(path));
 
     // A daemon on a managed key store enforces through ONE swappable
     // (authenticator, admission rules) pair: the refresh loop (below)
@@ -187,7 +184,107 @@ pub async fn load_toml_state_from_config(
             .0
     };
 
+    #[cfg(feature = "guardrails")]
+    build_guarded_engine(&state)?;
+
     Ok(state)
+}
+
+/// The guards of `[server.guardrails]` read their key file when the engine
+/// is built. With rules configured the engine is built now, so a key file
+/// that cannot be read or created stops startup naming it, instead of
+/// failing every request later.
+#[cfg(feature = "guardrails")]
+fn build_guarded_engine(state: &AppState) -> Result<()> {
+    if state.app_config().server.guardrails.rules.is_empty() {
+        return Ok(());
+    }
+    state
+        .engine()
+        .map(|_| ())
+        .with_context(|| "building the engine for [server.guardrails]")
+}
+
+/// `[server.semantic_cache]` with the feature off is a startup error, never
+/// a silent skip.
+#[cfg(not(feature = "semantic-cache"))]
+fn refuse_semantic_cache_without_the_feature(app_config: &AppConfig) -> Result<()> {
+    if app_config.server.semantic_cache.enabled {
+        anyhow::bail!(
+            "[server.semantic_cache] is enabled but this build lacks the semantic-cache \
+             feature; rebuild with --features semantic-cache"
+        );
+    }
+    Ok(())
+}
+
+/// Whether any configured key carries a budget window.
+fn carries_windows(auth: &llm_proxy_core::AuthConfig) -> bool {
+    auth.clients.values().any(|spec| {
+        matches!(
+            spec,
+            llm_proxy_core::ClientKeySpec::Policy { windows, .. } if !windows.is_empty()
+        )
+    })
+}
+
+/// Starts the in-process backend's budget windows at what the usage ledger
+/// recorded since each window's own bucket began, so a week or month window
+/// outlives a restart and a shorter one beside it is not filled with the
+/// longer one's rows. Only the in-process backend needs it (a replica store
+/// keeps its own counters) and only `[storage]` has a ledger to read;
+/// without one the windows start empty. So do all of them when the ledger
+/// cannot be read: that is logged, and is not a reason to refuse to start.
+async fn rebuild_budget_windows(
+    backend: &llm_proxy_engine::MemoryAdmissionBackend,
+    config: &AppConfig,
+    now: time::OffsetDateTime,
+) {
+    let Some(storage) = config.storage.as_ref() else {
+        return;
+    };
+    if !carries_windows(&config.auth) {
+        return;
+    }
+    let rebuilt = async {
+        let starts = llm_proxy_engine::window_starts(&config.auth, now)
+            .map_err(|error| error.to_string())?;
+        let reader = llm_proxy_storage::UsageReader::new(&storage.path);
+        let mut usage_since = std::collections::BTreeMap::new();
+        for since in starts {
+            let since_ms = since
+                .checked_mul(1000)
+                .ok_or_else(|| "a budget window starts before the ledger can be read".to_owned())?;
+            let rows = reader
+                .spend_since(since_ms)
+                .await
+                .map_err(|error| error.to_string())?;
+            let usage: Vec<llm_proxy_engine::CallerUsage> = rows
+                .iter()
+                .map(|row| llm_proxy_engine::CallerUsage {
+                    caller: row.caller.clone(),
+                    model: row.model.clone(),
+                    requests: row.requests,
+                    tokens: row.tokens,
+                    cost: row.cost,
+                })
+                .collect();
+            usage_since.insert(since, usage);
+        }
+        llm_proxy_engine::seed_windows(backend, &config.auth, &usage_since, now)
+            .map_err(|error| error.to_string())
+    }
+    .await;
+    match rebuilt {
+        Ok(0) => {}
+        Ok(windows) => {
+            tracing::info!(windows, "budget windows rebuilt from the usage ledger")
+        }
+        Err(error) => tracing::warn!(
+            %error,
+            "budget windows could not be rebuilt from the usage ledger; they start empty"
+        ),
+    }
 }
 
 /// The managed-key arm of [`load_toml_state_from_config`]: one swappable
@@ -206,6 +303,12 @@ async fn managed_key_state(
     let memory_backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
     if let (Some(storage), None) = (&app_config.storage, &app_config.replica) {
         seed_day_budgets(&memory_backend, &storage.path).await;
+        rebuild_budget_windows(
+            memory_backend.as_ref(),
+            app_config,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await;
     }
     let backend = memory_backend as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>;
     // The same merged `[auth]` the state itself validated above; re-parsed
@@ -284,6 +387,44 @@ fn refuse_key_store_without_admin_ui(app_config: &AppConfig) -> Result<()> {
         anyhow::bail!(
             "[auth.admin] key_store is configured but this build lacks the admin-ui \
              feature; rebuild with --features admin-ui or remove key_store"
+        );
+    }
+    Ok(())
+}
+
+/// `[server.tls]` with the feature off is a startup error, never a silent
+/// skip: its sockets would then be served in plain TCP.
+#[cfg(not(feature = "tls"))]
+fn refuse_tls_without_the_feature(app_config: &AppConfig) -> Result<()> {
+    if app_config.server.tls.is_some() {
+        anyhow::bail!(
+            "[server.tls] is set but this build lacks the tls feature; rebuild with --features tls"
+        );
+    }
+    Ok(())
+}
+
+/// The directory a relative `[server.guardrails] key_file` is taken from:
+/// the config file's, like `providers/`, so the key does not follow the
+/// working directory. The working directory when the path has no parent.
+#[cfg(feature = "guardrails")]
+fn config_dir_of(config_path: &Path) -> std::path::PathBuf {
+    config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .to_path_buf()
+}
+
+/// `[server.guardrails]` rules with the feature off are a startup error,
+/// never a silent skip: the operator asked for guards that would never run.
+#[cfg(not(feature = "guardrails"))]
+fn refuse_guard_rules_without_the_feature(app_config: &AppConfig) -> Result<()> {
+    let rules = app_config.server.guardrails.rules.len();
+    if rules > 0 {
+        anyhow::bail!(
+            "[server.guardrails] has {rules} rule(s) but this build lacks the guardrails \
+             feature; rebuild with --features guardrails"
         );
     }
     Ok(())
@@ -504,8 +645,9 @@ fn spawn_managed_key_refresh(
 /// Loads the provider and pool registry from the directory beside
 /// `config_path` and runs every cross-check that needs both the app config
 /// and the registry: known protocol names, self-loop refusal (backlog 32),
-/// bare `/v1/*` target resolution, and the auth/passthrough combination.
-/// Shared by startup and `llm-proxy validate`, so both refuse the same set.
+/// bare `/v1/*` target resolution, the root Ollama API's target, and the
+/// auth/passthrough combination. Shared by startup and `llm-proxy validate`,
+/// so both refuse the same set.
 pub fn load_registry_with_checks(
     app_config: &AppConfig,
     config_path: &Path,
@@ -560,6 +702,18 @@ pub fn load_registry_with_checks(
         );
     }
 
+    // The root Ollama API's target, for the same reason.
+    let ollama_problems = llm_proxy_core::provider_config::ollama_target_problems(
+        &app_config.server.ollama,
+        |name| registry.contains_route(name),
+    );
+    if !ollama_problems.is_empty() {
+        anyhow::bail!(
+            "validating [server.ollama] against the loaded providers and pools: {}",
+            ollama_problems.join("; ")
+        );
+    }
+
     let providers: Vec<llm_proxy_core::ProviderConfig> = registry.iter().cloned().collect();
     llm_proxy_core::validate_passthrough_auth_combination(&app_config.auth, &providers)
         .with_context(|| "validating auth against provider passthrough configuration")?;
@@ -572,12 +726,14 @@ pub fn load_registry_with_checks(
         if !configured.is_empty() {
             anyhow::bail!(
                 "providers {} route a non-chat endpoint family (embeddings, rerank, audio, \
-                 images, files or batches) but this build lacks the endpoint-families \
-                 feature; rebuild with --features endpoint-families",
+                 images, files, batches or native) but this build lacks the \
+                 endpoint-families feature; rebuild with --features endpoint-families",
                 configured.join(", ")
             );
         }
     }
+
+    warn_native_routes(&registry);
 
     Ok(registry)
 }
@@ -586,7 +742,7 @@ pub fn load_registry_with_checks(
 #[cfg(not(feature = "endpoint-families"))]
 fn providers_with_family_routes(registry: &ProviderRegistry) -> Vec<String> {
     use llm_proxy_core::ProviderRouteKind as Kind;
-    const FAMILIES: [Kind; 7] = [
+    const FAMILIES: [Kind; 8] = [
         Kind::Embeddings,
         Kind::Rerank,
         Kind::AudioTranscriptions,
@@ -594,6 +750,7 @@ fn providers_with_family_routes(registry: &ProviderRegistry) -> Vec<String> {
         Kind::ImagesGenerations,
         Kind::Files,
         Kind::Batches,
+        Kind::Native,
     ];
     registry
         .iter()
@@ -604,6 +761,48 @@ fn providers_with_family_routes(registry: &ProviderRegistry) -> Vec<String> {
         })
         .map(|provider| provider.name.clone())
         .collect()
+}
+
+/// Base URL of a provider's mapped `native` adapter with the userinfo,
+/// query and fragment stripped (`endpoint_for_display`), or `None` when the
+/// provider does not map `native`.
+pub(crate) fn native_route_base(provider: &ProviderConfig) -> Option<String> {
+    let native = provider.routes.native.as_deref()?;
+    Some(match provider.adapters.get(native) {
+        Some(adapter) => llm_proxy_core::provider_config::endpoint_for_display(&adapter.endpoint),
+        None => "<no such adapter>".to_owned(),
+    })
+}
+
+/// Warning text for one provider that maps `native`, naming the provider and
+/// the mapped base URL without its userinfo, query or fragment.
+pub fn native_route_warning(provider: &ProviderConfig) -> Option<String> {
+    let base = native_route_base(provider)?;
+    Some(format!(
+        "NATIVE ROUTE: provider '{}' maps native to {base} — every path under this base is \
+         forwarded with this provider's own credential; a vendor that serves account management \
+         under the same base exposes it to every caller that passes client auth",
+        provider.name
+    ))
+}
+
+/// Emit one warning per provider that maps `native`: the route hands that
+/// provider's credential to every path under the mapped adapter's base
+/// URL. The base is named without its userinfo or query, either of which
+/// can carry a key.
+pub fn warn_native_routes(registry: &ProviderRegistry) {
+    for provider in registry.iter() {
+        let Some(base) = native_route_base(provider) else {
+            continue;
+        };
+        tracing::warn!(
+            provider = %provider.name,
+            base = %base,
+            "NATIVE ROUTE: every path under this base is forwarded with this provider's own \
+             credential; a vendor that serves account management under the same base exposes \
+             it to every caller that passes client auth"
+        );
+    }
 }
 
 /// Per-provider egress-proxy clients from `[provider.egress]` — also the
@@ -738,12 +937,15 @@ async fn seed_day_budgets(backend: &llm_proxy_engine::MemoryAdmissionBackend, le
     info!(callers, "seeded daily budgets from the usage ledger");
 }
 
-/// Single-node admission over an app-owned backend so the day windows can
-/// be seeded from the usage ledger before serving. Only the `[storage]`
-/// single-node case deviates from the engine's own default: without
-/// `[storage]` everything resets on restart anyway, and a `[replica]` store
-/// is the durable counter already. Rules stay identical to the default
-/// (`PolicyAdmission::from_config`).
+/// Single-node admission over an app-owned backend so the day windows and
+/// the budget windows can be seeded from the usage ledger before serving.
+/// Only the `[storage]` single-node case deviates from the engine's own
+/// default: without `[storage]` everything resets on restart anyway, and a
+/// `[replica]` store is the durable counter already. The backend is handed
+/// to the state rather than a built admission step: every engine the state
+/// builds, a hot reload's included, constructs the default rules
+/// (`PolicyAdmission::from_config`) over it, so a new provider's pricing and
+/// caps reach admission while the seeded counters survive.
 async fn seeded_single_node_admission(
     app_config: &AppConfig,
     registry: &ProviderRegistry,
@@ -753,16 +955,25 @@ async fn seeded_single_node_admission(
         return base;
     };
     let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
-    let admission = llm_proxy_engine::PolicyAdmission::over_config_backend(
+    // The engine keeps its allow-all default over a policy set that
+    // restricts nothing, so a seeded backend would never be read.
+    if llm_proxy_engine::PolicyAdmission::over_config_backend(
         &app_config.auth,
         registry,
         std::sync::Arc::clone(&backend) as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>,
-    );
-    if admission.is_noop() {
+    )
+    .is_noop()
+    {
         return base;
     }
     seed_day_budgets(&backend, &storage.path).await;
-    base.with_admission(std::sync::Arc::new(admission))
+    rebuild_budget_windows(
+        backend.as_ref(),
+        app_config,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await;
+    base.with_admission_backend(backend)
 }
 
 /// Emit the startup warnings naming the admin `/usage` mount posture.
@@ -1231,6 +1442,7 @@ path = \"{}\"
                     }),
                     stop_reason: llm_proxy_protocol::core::StopReason::EndTurn,
                     latency_ms: 12,
+                    ttft_ms: None,
                     credential_id: None,
                     cache_hit,
                 },
@@ -1477,6 +1689,610 @@ enabled = true
         .expect("a bare /v1 target naming a configured provider builds the state");
     }
 
+    fn write_ollama_config(dir: &std::path::Path, target: &str) -> std::path::PathBuf {
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "ollama-test"
+
+[server.ollama]
+enabled = true
+target = "{target}"
+"#
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn load_toml_state_rejects_an_ollama_target_naming_nothing_loadable() {
+        let dir = tempfile::tempdir().unwrap();
+        write_provider_file(dir.path(), None);
+        let path = write_ollama_config(dir.path(), "ghost-pool");
+
+        let err = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect_err("an Ollama target naming no provider or pool must fail startup");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("server.ollama") && message.contains("ghost-pool"),
+            "the error names the section and the unknown target: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_toml_state_builds_with_an_ollama_target_that_is_a_real_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        write_provider_file(dir.path(), None);
+        let path = write_ollama_config(dir.path(), "egress-test");
+
+        load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect("an Ollama target naming a configured provider builds the state");
+    }
+
+    /// A client-keys config for provider `seeded` whose `[auth]` holds key
+    /// `laptop`, with `auth_tables` written after its verifier: its windows,
+    /// and whatever other keys the test adds.
+    /// Two requests a week for `laptop`.
+    const WEEK_WINDOW: &str =
+        "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\nmax = 2\n";
+    const TEST_PHC: &str = "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$bi0KNLfLnc1qQxSai7uQDVMEMeSRpD/+rFoYCc/kku8";
+
+    fn windowed_config(
+        dir: &std::path::Path,
+        ledger: Option<&std::path::Path>,
+        auth_tables: &str,
+    ) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir.join("providers")).expect("providers dir");
+        std::fs::write(
+            dir.join("providers/seeded.toml"),
+            r#"[provider]
+name = "seeded"
+api_key = "k"
+auth_style = "bearer"
+
+[provider.adapters.messages]
+protocol = "anthropic_messages"
+# Nothing listens on the discard port: a request that gets past admission
+# fails there without leaving the machine.
+endpoint = "http://127.0.0.1:9/v1/messages"
+
+[provider.routes]
+messages = "messages"
+"#,
+        )
+        .expect("provider file");
+        let storage = ledger.map_or(String::new(), |db| {
+            format!("[storage]\npath = \"{}\"\n", db.display())
+        });
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "windows"
+
+[auth]
+mode = "client-keys"
+
+[auth.clients.laptop]
+verifier = "{phc}"
+{auth_tables}
+{storage}"#,
+                phc = TEST_PHC,
+                auth_tables = auth_tables,
+                storage = storage,
+            ),
+        )
+        .expect("config file");
+        path
+    }
+
+    fn laptop_request() -> llm_proxy_engine::EngineRequest {
+        use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+        use llm_proxy_engine::{ClientDialect, EngineRequest, InboundRequest};
+        use llm_proxy_protocol::core::{
+            CoreContent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
+        };
+        EngineRequest::new(
+            "seeded",
+            llm_proxy_core::ProviderRouteKind::Messages,
+            ClientDialect::Anthropic,
+            CoreRequest {
+                model: ModelRef {
+                    requested: "m".to_owned(),
+                    upstream: None,
+                },
+                messages: vec![CoreMessage {
+                    role: CoreRole::User,
+                    content: vec![CoreContent::Text {
+                        text: "hi".to_owned(),
+                        cache: None,
+                    }],
+                }],
+                system: Vec::new(),
+                tools: Vec::new(),
+                tool_choice: None,
+                sampling: SamplingOptions::default(),
+                stream: false,
+                metadata: Default::default(),
+                provider_hints: Default::default(),
+            },
+            InboundRequest {
+                auth: None,
+                headers: std::collections::HashMap::new(),
+                wire: ClientWireRequest::new(
+                    ClientWireFormat::AnthropicMessages,
+                    serde_json::json!({}),
+                ),
+            },
+        )
+        .with_request_id("req-windows")
+        .with_body_hash("hash")
+        .with_caller("laptop".to_owned())
+    }
+
+    /// A ledger holding two of `laptop`'s requests this week, written by an
+    /// earlier run of the daemon: its directory and the database file.
+    async fn week_ledger() -> (tempfile::TempDir, std::path::PathBuf) {
+        ledger_at(time::OffsetDateTime::now_utc(), 2).await
+    }
+
+    /// A ledger holding `requests` of `laptop`'s that failed upstream, all
+    /// written by an earlier run of the daemon at `at`.
+    async fn ledger_at(
+        at: time::OffsetDateTime,
+        requests: usize,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        ledger_kinds(at, &vec!["Upstream"; requests]).await
+    }
+
+    /// A ledger holding one failed request of `laptop`'s per error kind, all
+    /// written by an earlier run of the daemon at `at`: its directory and
+    /// the database file.
+    async fn ledger_kinds(
+        at: time::OffsetDateTime,
+        kinds: &[&str],
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        use llm_proxy_protocol::core::ModelRef;
+        use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived, ResponseFailed};
+        let ledger_dir = tempfile::tempdir().expect("tempdir");
+        let ledger = ledger_dir.path().join("usage.db");
+        let bus = llm_proxy_storage::SqliteEventBus::open(
+            &ledger,
+            llm_proxy_storage::RetentionPolicy {
+                max_age: None,
+                max_rows: None,
+                prune_every: std::time::Duration::from_secs(3600),
+            },
+        )
+        .expect("ledger");
+        for (index, kind) in kinds.iter().enumerate() {
+            let request_id = format!("seed-{index}");
+            let model = ModelRef {
+                requested: "m".to_owned(),
+                upstream: None,
+            };
+            bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
+                request_id: request_id.clone(),
+                timestamp: at,
+                caller: "laptop".to_owned(),
+                provider: "seeded".to_owned(),
+                route_kind: "messages".to_owned(),
+                client_protocol: "anthropic".to_owned(),
+                model: model.clone(),
+                streaming: false,
+                body_hash: "h".to_owned(),
+                session_id: None,
+            }));
+            bus.emit(&ProxyEvent::ResponseFailed(ResponseFailed {
+                request_id,
+                timestamp: at,
+                provider: Some("seeded".to_owned()),
+                model: Some(model),
+                error_kind: (*kind).to_owned(),
+                message: "x".to_owned(),
+                http_status: 502,
+                latency_ms: 1,
+            }));
+        }
+        // The writer flushes on its own task, so the close waits off the
+        // test's thread.
+        tokio::task::spawn_blocking(move || bus.close())
+            .await
+            .expect("close task");
+        (ledger_dir, ledger)
+    }
+
+    async fn state_over(config: &std::path::Path) -> llm_proxy_server::AppState {
+        load_toml_state(
+            config,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect("state builds")
+    }
+
+    /// A week window outlives a restart when `[storage]` is set: the
+    /// ledger's rows for this week are what the window starts with. Without
+    /// a ledger there is nothing to rebuild from, and the window starts
+    /// empty.
+    #[tokio::test]
+    async fn a_budget_window_is_rebuilt_from_the_ledger_at_startup() {
+        use llm_proxy_engine::EngineError;
+        let (ledger_dir, ledger) = week_ledger().await;
+        let with_ledger = tempfile::tempdir().expect("tempdir");
+        let path = windowed_config(with_ledger.path(), Some(&ledger), WEEK_WINDOW);
+        let error = state_over(&path)
+            .await
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("the ledger's two requests fill the week window");
+        assert!(
+            matches!(
+                &error,
+                EngineError::RateLimited { message, .. }
+                    if message.contains("requests limit 2 per week")
+            ),
+            "got {error:?}"
+        );
+        assert_eq!(error.status_code(), 429);
+        drop(ledger_dir);
+
+        let without_ledger = tempfile::tempdir().expect("tempdir");
+        let path = windowed_config(without_ledger.path(), None, WEEK_WINDOW);
+        let error = state_over(&path)
+            .await
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("nothing listens on the discard port");
+        assert!(
+            !matches!(error, EngineError::RateLimited { .. }),
+            "without a ledger the window starts empty: {error:?}"
+        );
+    }
+
+    /// How many plain requests `laptop` is admitted after a restart at `now`
+    /// over the ledger an earlier run left, and the refusal that follows:
+    /// the config loaded from disk, its windows rebuilt, and the policy
+    /// clock pinned to `now`.
+    async fn laptop_after_restart(
+        ledger: &std::path::Path,
+        auth_tables: &str,
+        now: time::OffsetDateTime,
+    ) -> (u64, llm_proxy_engine::EngineError) {
+        use llm_proxy_engine::Admission;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = windowed_config(dir.path(), Some(ledger), auth_tables);
+        let config = llm_proxy_core::load_app_config(&path).expect("config loads");
+        let registry = load_registry_with_checks(
+            &config,
+            &path,
+            &llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+        )
+        .expect("providers");
+        let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
+        rebuild_budget_windows(backend.as_ref(), &config, now).await;
+        let admission = llm_proxy_engine::PolicyAdmission::over_config_backend(
+            &config.auth,
+            &registry,
+            backend as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>,
+        )
+        .with_clock(move || now);
+        let request = llm_proxy_engine::AdmissionClaim {
+            caller: "laptop",
+            provider: "seeded",
+            member: "seeded",
+            model: "m",
+            requested_model: "m",
+            body_hash: "h",
+            estimated_input_tokens: 0,
+            max_output_tokens: None,
+        };
+        let mut admitted = 0;
+        loop {
+            match admission.reserve(&request).await {
+                Ok(_ticket) => admitted += 1,
+                Err(error) => return (admitted, error),
+            }
+            assert!(admitted < 20, "nothing refuses the request");
+        }
+    }
+
+    /// A restart seeds each window from its own bucket. A day window beside
+    /// a week window, or beside another key's month, must not open with rows
+    /// from before today, or the key is refused requests it has not made.
+    #[tokio::test]
+    async fn a_short_window_beside_a_long_one_starts_with_only_its_own_rows() {
+        use time::format_description::well_known::Rfc3339;
+        let at = |iso: &str| time::OffsetDateTime::parse(iso, &Rfc3339).expect("instant");
+        // Restarted on Wednesday over a ledger holding two requests made on
+        // Monday the 23rd.
+        let restart = at("2026-11-25T09:00:00Z");
+        let (_ledger_dir, ledger) = ledger_at(at("2026-11-23T10:00:00Z"), 2).await;
+        let windows = |week: u32, extra: &str| {
+            format!(
+                "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\n\
+                 max = {week}\n\n[[auth.clients.laptop.windows]]\nperiod = \"day\"\n\
+                 metric = \"requests\"\nmax = 3\n{extra}"
+            )
+        };
+        let month_key = format!(
+            "\n[auth.clients.phone]\nverifier = \"{TEST_PHC}\"\n\n\
+             [[auth.clients.phone.windows]]\nperiod = \"month\"\nmetric = \"requests\"\n\
+             max = 100\n"
+        );
+        // The week holds Monday's two requests, so two more fill a week of
+        // four; the day window alone would have taken three.
+        let (admitted, refused) = laptop_after_restart(&ledger, &windows(4, ""), restart).await;
+        assert_eq!(admitted, 2, "got {refused}");
+        assert!(
+            refused.to_string().contains("requests limit 4 per week"),
+            "got {refused}"
+        );
+        // The day began on Wednesday and holds none of Monday's requests:
+        // three fit under three, whether or not another key's month window
+        // reaches further back.
+        for extra in ["", month_key.as_str()] {
+            let (admitted, refused) =
+                laptop_after_restart(&ledger, &windows(10, extra), restart).await;
+            assert_eq!(admitted, 3, "got {refused}");
+            assert!(
+                refused.to_string().contains("requests limit 3 per day"),
+                "got {refused}"
+            );
+        }
+    }
+
+    /// A restart counts what passed admission and nothing else. The kinds
+    /// are the engine's own, so one renamed there cannot drop out of the
+    /// ledger query's list unnoticed.
+    #[tokio::test]
+    async fn a_rebuilt_window_counts_what_passed_admission_and_nothing_else() {
+        use llm_proxy_engine::{AuthOwner, EngineError};
+        use time::format_description::well_known::Rfc3339;
+        let at = |iso: &str| time::OffsetDateTime::parse(iso, &Rfc3339).expect("instant");
+        let refused_before = [
+            EngineError::InvalidProviderName("../x".to_owned()),
+            EngineError::UnknownProvider("nope".to_owned()),
+            EngineError::UnsupportedRoute("nope".to_owned()),
+            EngineError::ModelNotAllowed("m".to_owned()),
+            EngineError::IdempotencyInFlight,
+            EngineError::RateLimited {
+                message: String::new(),
+                retry_after: None,
+            },
+            EngineError::BudgetExhausted {
+                message: String::new(),
+                retry_after: None,
+            },
+            EngineError::Overloaded {
+                message: String::new(),
+                retry_after: None,
+            },
+            EngineError::Forbidden("m".to_owned()),
+        ];
+        // `InvalidRequest` is here rather than above on purpose: a guard can
+        // refuse a request after admission, and the ledger cannot tell.
+        let admitted = [
+            EngineError::InvalidRequest("refused by a guard".to_owned()),
+            EngineError::ProviderDecode("garbage".to_owned()),
+            EngineError::Upstream {
+                status: 500,
+                body: String::new(),
+                auth_owner: AuthOwner::Operator,
+                retry_after: None,
+                quota_reset: None,
+            },
+            EngineError::UpstreamTimeout("late".to_owned()),
+            EngineError::RetryExhausted {
+                attempts: 3,
+                last: Box::new(EngineError::UpstreamTimeout("late".to_owned())),
+                retry_after: None,
+            },
+            EngineError::AffinityRefused {
+                pinned: "p".to_owned(),
+                session: "s".to_owned(),
+            },
+            EngineError::Internal("broke".to_owned()),
+        ];
+        let kinds: Vec<&str> = refused_before
+            .iter()
+            .chain(&admitted)
+            .map(|error| error.kind_name())
+            .collect();
+        let (_ledger_dir, ledger) = ledger_kinds(at("2026-11-23T10:00:00Z"), &kinds).await;
+        // The week has room for one request more than the seven that passed
+        // admission: none of the nine refused before it.
+        let window = format!(
+            "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\n\
+             max = {}\n",
+            admitted.len() + 1
+        );
+        let (count, refused) =
+            laptop_after_restart(&ledger, &window, at("2026-11-25T09:00:00Z")).await;
+        assert_eq!(count, 1, "got {refused}");
+        assert!(
+            refused
+                .to_string()
+                .contains(&format!("requests limit {} per week", admitted.len() + 1)),
+            "got {refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_reload_sees_new_provider_pricing_and_keeps_rebuilt_windows() {
+        use llm_proxy_engine::EngineError;
+        let (_ledger_dir, ledger) = week_ledger().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cost_window = "[[auth.clients.laptop.windows]]\nperiod = \"week\"\n\
+             metric = \"cost\"\nmax = 10.0\n";
+        let path = windowed_config(dir.path(), Some(&ledger), cost_window);
+        let state = state_over(&path).await;
+
+        // Add a new priced provider on disk and hot-reload.
+        std::fs::write(
+            dir.path().join("providers").join("fresh.toml"),
+            r#"
+[provider]
+name = "fresh"
+api_key = "sk-test"
+auth_style = "bearer"
+
+[provider.adapters.messages]
+protocol = "anthropic_messages"
+endpoint = "http://127.0.0.1:9/v1/messages"
+
+[provider.routes]
+messages = "messages"
+
+[provider.pricing."m"]
+input = "0.000001"
+output = "0.000001"
+"#,
+        )
+        .expect("write fresh provider");
+        crate::reload::reload_registry(&state, &path, None)
+            .await
+            .expect("reload applies new provider");
+
+        let mut req = laptop_request();
+        req.provider_name = "fresh".to_owned();
+        let error = state
+            .engine()
+            .expect("engine")
+            .execute(req)
+            .await
+            .expect_err("reaches discard port rather than failing admission");
+        assert!(
+            !matches!(error, EngineError::BudgetExhausted { .. }),
+            "reloaded provider pricing must be visible to admission, got {error:?}"
+        );
+
+        // Rebuilt request-window counters also survive a hot reload.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let path2 = windowed_config(dir2.path(), Some(&ledger), WEEK_WINDOW);
+        let state2 = state_over(&path2).await;
+        crate::reload::reload_registry(&state2, &path2, None)
+            .await
+            .expect("reload succeeds");
+        let error = state2
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("rebuilt count still fills week window after reload");
+        assert!(
+            matches!(
+                &error,
+                EngineError::RateLimited { message, .. }
+                    if message.contains("requests limit 2 per week")
+            ),
+            "got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_reload_without_storage_keeps_in_memory_budget_windows() {
+        use llm_proxy_engine::EngineError;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let one_window = "[[auth.clients.laptop.windows]]\nperiod = \"week\"\n\
+             metric = \"requests\"\nmax = 1\n";
+        let path = windowed_config(dir.path(), None, one_window);
+        let state = state_over(&path).await;
+
+        // First request passes admission (takes 1/1) and fails at discard port.
+        let first = state
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("nothing listens on discard port");
+        assert!(
+            !matches!(first, EngineError::RateLimited { .. }),
+            "first request must pass admission, got {first:?}"
+        );
+
+        // Hot-reload the config; in-memory window counter must survive.
+        crate::reload::reload_registry(&state, &path, None)
+            .await
+            .expect("reload succeeds");
+
+        let second = state
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("window is already full across reload");
+        assert!(
+            matches!(
+                &second,
+                EngineError::RateLimited { message, .. }
+                    if message.contains("requests limit 1 per week")
+            ),
+            "in-memory window counter must survive hot reload, got {second:?}"
+        );
+    }
+
+    /// The same on a daemon with a managed key store, whose admission step
+    /// lives in the swap pair: a file key's window is rebuilt there too.
+    #[cfg(feature = "admin-ui")]
+    #[tokio::test]
+    async fn a_managed_key_daemon_rebuilds_file_keys_windows_too() {
+        use llm_proxy_engine::EngineError;
+        let (_ledger_dir, ledger) = week_ledger().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = windowed_config(dir.path(), Some(&ledger), WEEK_WINDOW);
+        let mut config = std::fs::read_to_string(&path).expect("config");
+        config.push_str(&format!(
+            "\n[auth.admin]\ntoken = \"admin-tok\"\nkey_store = \"{}\"\n",
+            dir.path().join("managed-keys.db").display()
+        ));
+        std::fs::write(&path, config).expect("config");
+        let error = state_over(&path)
+            .await
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("the ledger's two requests fill the week window");
+        assert!(
+            matches!(
+                &error,
+                EngineError::RateLimited { message, .. }
+                    if message.contains("requests limit 2 per week")
+            ),
+            "got {error:?}"
+        );
+    }
+
     /// A configured `[auth.admin] key_store` in a build without the
     /// admin-ui feature is a startup error, never a silent skip: the
     /// store's keys could never load here.
@@ -1551,8 +2367,11 @@ path = "usage.db"
                 endpoint_families: Default::default(),
                 upstream_timeouts: Default::default(),
                 bare_v1: Default::default(),
+                ollama: Default::default(),
+                tls: None,
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
+                guardrails: Default::default(),
             },
             auth: llm_proxy_core::AuthConfig {
                 mode: llm_proxy_core::AuthMode::None,
@@ -1620,6 +2439,62 @@ path = "usage.db"
         assert!(
             captured.contains("non-loopback"),
             "a non-loopback admin listener must be called out: {captured}"
+        );
+    }
+
+    fn captured_native_warnings(registry: &ProviderRegistry) -> Vec<u8> {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let layer = build_log_layer(&LogFormat::Json, BufferWriter(std::sync::Arc::clone(&buf)));
+        use tracing_subscriber::layer::SubscriberExt;
+        let subscriber = tracing_subscriber::registry().with(layer);
+        {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            warn_native_routes(registry);
+        }
+        buf.lock().expect("buffer lock not poisoned").clone()
+    }
+
+    #[test]
+    fn a_native_route_is_warned_about_by_provider_and_base_without_its_query() {
+        let vendor = provider_config(
+            r#"[provider]
+name = "vendor"
+api_key = "k"
+auth_style = "bearer"
+[provider.adapters.native]
+protocol = "openai_chat_completions"
+endpoint = "https://api.example.com/v1?key=query-secret-0d1f"
+[provider.routes]
+native = "native"
+"#,
+        );
+        let quiet = provider_config(
+            r#"[provider]
+name = "quiet"
+api_key = "k"
+auth_style = "bearer"
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "https://quiet.example.com/v1/chat/completions"
+[provider.routes]
+chat_completions = "chat"
+"#,
+        );
+        let registry = ProviderRegistry::from_providers(vec![vendor, quiet]).expect("registry");
+        let captured = String::from_utf8(captured_native_warnings(&registry))
+            .expect("captured bytes are UTF-8");
+        assert_eq!(
+            captured.matches("NATIVE ROUTE").count(),
+            1,
+            "one line, for the one provider that maps native: {captured}"
+        );
+        assert!(
+            captured.contains("vendor") && captured.contains("https://api.example.com/v1"),
+            "the provider and its base are named: {captured}"
+        );
+        assert!(
+            !captured.contains("query-secret"),
+            "the base's query can carry a key and stays out: {captured}"
         );
     }
 }
@@ -1856,6 +2731,58 @@ server_name = "family-refusal"
     }
 
     #[tokio::test]
+    async fn native_routes_need_the_endpoint_families_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            dir.path().join("providers/vendor.toml"),
+            r#"[provider]
+name = "vendor"
+api_key = "k"
+auth_style = "bearer"
+[provider.adapters.native]
+protocol = "openai_chat_completions"
+endpoint = "https://api.example.com/v1"
+[provider.routes]
+native = "native"
+"#,
+        )
+        .unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"[server]
+bind = "127.0.0.1:3461"
+request_timeout = "300s"
+log_level = "info"
+server_name = "native-refusal"
+"#,
+        )
+        .unwrap();
+        let result = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await;
+        // The native route is mounted by the same feature as the families:
+        // without it the route would 404 forever, so startup refuses.
+        #[cfg(feature = "endpoint-families")]
+        assert!(result.is_ok(), "with the feature the native route serves");
+        #[cfg(not(feature = "endpoint-families"))]
+        match result {
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("vendor") && message.contains("endpoint-families"),
+                    "the refusal names the provider and the feature, got: {message}"
+                );
+            }
+            Ok(_) => panic!("a native route must never be silently unserved"),
+        }
+    }
+
+    #[tokio::test]
     async fn semantic_cache_without_the_feature_refuses_to_start() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -1893,6 +2820,49 @@ enabled = true
                 );
             }
             Ok(_) => panic!("[server.semantic_cache] must never be silently skipped"),
+        }
+    }
+
+    /// `[server.tls]` asks for sockets the daemon must never serve in plain
+    /// TCP instead: with the feature the section loads, without it startup
+    /// refuses.
+    #[tokio::test]
+    async fn server_tls_loads_with_the_feature_and_refuses_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[server]
+bind = "127.0.0.1:3459"
+request_timeout = "300s"
+log_level = "info"
+server_name = "tls-refusal"
+
+[server.tls]
+cert = "certs/localhost.crt"
+key = "certs/localhost.key"
+"#,
+        )
+        .unwrap();
+        let result = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await;
+        #[cfg(feature = "tls")]
+        assert!(result.is_ok(), "with the feature the section loads");
+        #[cfg(not(feature = "tls"))]
+        match result {
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("[server.tls]") && message.contains("--features tls"),
+                    "the refusal names the section and the feature, got: {message}"
+                );
+            }
+            Ok(_) => panic!("[server.tls] must never fall back to plain TCP"),
         }
     }
 
@@ -2736,5 +3706,451 @@ endpoint = "{endpoint}"
             !captured.contains("invalid [auth] config"),
             "a store-managed deployment must not log a false auth ERROR, got: {captured}"
         );
+    }
+}
+
+/// `[server.guardrails]` in the daemon: the feature gate, and what each
+/// action does to a request through the router.
+#[cfg(test)]
+mod guardrails_daemon_tests {
+    use std::path::{Path, PathBuf};
+
+    use super::load_toml_state;
+
+    const KEY_PATTERN: &str = "sk-[a-z0-9]{8,}";
+    const UPSTREAM_PORT: u16 = 4567;
+
+    fn endpoint_at(port: u16) -> String {
+        format!("http://127.0.0.1:{port}/v1/chat/completions")
+    }
+
+    fn write_config(dir: &Path, endpoint: &str, section: &str) -> PathBuf {
+        std::fs::create_dir_all(dir.join("providers")).unwrap();
+        std::fs::write(
+            dir.join("providers/loopy.toml"),
+            format!(
+                r#"[provider]
+name = "loopy"
+api_key = "k"
+auth_style = "bearer"
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "{endpoint}"
+[provider.routes]
+chat_completions = "chat"
+"#
+            ),
+        )
+        .unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"[server]
+bind = "127.0.0.1:3463"
+request_timeout = "300s"
+log_level = "info"
+server_name = "guardrails"
+{section}"#
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn rule(body: &str) -> String {
+        format!("[[server.guardrails.rules]]\npattern = '{KEY_PATTERN}'\n{body}\n")
+    }
+
+    #[tokio::test]
+    async fn guard_rules_need_the_guardrails_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            &endpoint_at(UPSTREAM_PORT),
+            &rule("action = \"warn\""),
+        );
+        let result = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await;
+        // With the feature the rules serve; without it they would never
+        // run, which is a startup error and never a silent skip.
+        #[cfg(feature = "guardrails")]
+        assert!(result.is_ok(), "with the feature the rules serve");
+        #[cfg(not(feature = "guardrails"))]
+        match result {
+            Err(error) => {
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains("guardrails"),
+                    "the refusal names the feature, got: {message}"
+                );
+            }
+            Ok(_) => panic!("configured guard rules must never be silently skipped"),
+        }
+    }
+
+    #[cfg(feature = "guardrails")]
+    mod serving {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode, header};
+        use axum::response::IntoResponse;
+        use tower::ServiceExt as _;
+
+        use super::*;
+
+        const SECRET: &str = "sk-clientsecret77";
+        const OTHER_SECRET: &str = "sk-othersecret12";
+        const UPSTREAM_SECRET: &str = "sk-upstreamsecret99";
+
+        const PLAIN_COMPLETION: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"The upstream saw sk-upstreamsecret99"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}"#;
+
+        /// What the upstream answers: a chat completion that carries a
+        /// secret of its own, or the same text as a stream when the request
+        /// asked for one.
+        fn answer(streaming: bool) -> axum::response::Response {
+            let (content_type, body) = if streaming {
+                ("text/event-stream", streamed_completion())
+            } else {
+                ("application/json", PLAIN_COMPLETION.to_owned())
+            };
+            (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response()
+        }
+
+        fn streamed_completion() -> String {
+            const CHUNKS: [&str; 2] = [
+                r#"{"id":"chatcmpl-s","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"The upstream saw sk-upstreamsecret99"},"finish_reason":null}]}"#,
+                r#"{"id":"chatcmpl-s","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            ];
+            let mut frames = String::new();
+            for chunk in CHUNKS {
+                frames.push_str("data: ");
+                frames.push_str(chunk);
+                frames.push_str("\n\n");
+            }
+            frames.push_str("data: [DONE]\n\n");
+            frames
+        }
+
+        /// A loopback upstream that records each request body.
+        async fn spawn_upstream() -> (String, Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>) {
+            let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let sink = Arc::clone(&captured);
+            let app = axum::Router::new().route(
+                "/{*path}",
+                axum::routing::post(move |body: String| {
+                    let sink = Arc::clone(&sink);
+                    async move {
+                        let value: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+                        let streaming = value
+                            .get("stream")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        sink.lock().await.push(value);
+                        answer(streaming)
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind upstream");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                if let Err(error) = axum::serve(listener, app).await {
+                    tracing::trace!(%error, "fake upstream stopped");
+                }
+            });
+            (format!("http://{addr}/v1/chat/completions"), captured)
+        }
+
+        #[cfg(feature = "guardrails")]
+        async fn router(config: &Path) -> axum::Router {
+            let state = load_toml_state(
+                config,
+                llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+                None,
+            )
+            .await
+            .expect("the daemon starts");
+            llm_proxy_server::build_router(state)
+        }
+
+        #[cfg(feature = "guardrails")]
+        async fn post(app: axum::Router, content: &str, stream: bool) -> (StatusCode, String) {
+            let body = serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": content}],
+                "stream": stream,
+            });
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/providers/loopy/v1/chat/completions")
+                        .header(header::HOST, "127.0.0.1:3463")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("request"),
+                )
+                .await
+                .expect("oneshot is infallible");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+        #[tokio::test]
+        async fn with_no_section_nothing_is_guarded() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let app = router(&write_config(dir.path(), &endpoint, "")).await;
+
+            let (status, body) = post(app.clone(), "stream it", true).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body.contains("data: [DONE]") && body.contains(UPSTREAM_SECRET),
+                "the stream is served as it was: {body}"
+            );
+
+            let (status, body) = post(app, &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body.contains(UPSTREAM_SECRET),
+                "the answer reaches the client as it was: {body}"
+            );
+            let upstream = captured
+                .lock()
+                .await
+                .pop()
+                .expect("the upstream saw the plain request")
+                .to_string();
+            assert!(
+                upstream.contains(SECRET) && !upstream.contains("REDACTED"),
+                "with no rule the text reaches the upstream as it was: {upstream}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_mask_rule_masks_a_plain_request_and_refuses_a_stream() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let section = rule("action = \"mask\"\nplaceholder = \"[REDACTED]\"");
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+
+            let (status, body) = post(app.clone(), &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let upstream = captured
+                .lock()
+                .await
+                .pop()
+                .expect("the upstream saw the masked request")
+                .to_string();
+            assert!(
+                !upstream.contains(SECRET) && upstream.contains("rotate [REDACTED] now"),
+                "the masked form reached the upstream: {upstream}"
+            );
+            assert!(
+                !body.contains(UPSTREAM_SECRET) && body.contains("[REDACTED]"),
+                "the answer's own secret is masked on its way back: {body}"
+            );
+
+            let (status, body) = post(app, "stream it", true).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                body.contains("chunk"),
+                "the refusal names the chunk boundary: {body}"
+            );
+            assert!(
+                captured.lock().await.is_empty(),
+                "the refused stream never reached the upstream"
+            );
+        }
+
+        /// Rules run in the order the file lists them, each over what the
+        /// earlier rules left.
+        #[tokio::test]
+        async fn rules_run_in_the_order_the_file_lists_them() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let section = format!(
+                "{}\n{}",
+                rule("action = \"deny\"\nreason = \"no client keys\""),
+                rule("action = \"mask\"\nplaceholder = \"[REDACTED]\"")
+            );
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+            let (status, body) = post(app, &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("no client keys"), "{body}");
+            assert!(captured.lock().await.is_empty());
+
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let section = format!(
+                "{}\n{}",
+                rule("action = \"mask\"\nplaceholder = \"[REDACTED]\""),
+                rule("action = \"deny\"\nreason = \"no client keys\"")
+            );
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+            let (status, body) = post(app, &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let upstream = captured
+                .lock()
+                .await
+                .pop()
+                .expect("the upstream saw the masked request")
+                .to_string();
+            assert!(
+                !upstream.contains(SECRET) && upstream.contains("[REDACTED]"),
+                "behind a mask, the deny rule judged a placeholder: {upstream}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_deny_rule_refuses_the_request_with_its_reason() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let section = rule("action = \"deny\"\nreason = \"no client keys in prompts\"");
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+
+            let (status, body) = post(app.clone(), &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("no client keys in prompts"), "{body}");
+            assert!(
+                captured.lock().await.is_empty(),
+                "a denied request never reaches the upstream"
+            );
+
+            let (status, body) = post(app.clone(), "a clean prompt", false).await;
+            assert_eq!(status, StatusCode::OK, "a clean request passes: {body}");
+            assert!(
+                body.contains(UPSTREAM_SECRET),
+                "a deny rule judges the request alone, so the answer passes: {body}"
+            );
+            let (status, body) = post(app, "a clean prompt", true).await;
+            assert_eq!(status, StatusCode::OK, "a clean stream passes: {body}");
+        }
+
+        #[tokio::test]
+        async fn a_warn_rule_lets_the_request_through_unchanged() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            let section = rule("action = \"warn\"\nreason = \"client key in the prompt\"");
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+
+            let (status, body) = post(app.clone(), &format!("rotate {SECRET} now"), false).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body.contains(UPSTREAM_SECRET),
+                "the answer reaches the client as it was: {body}"
+            );
+            let (stream_status, stream_body) = post(app, &format!("stream {SECRET}"), true).await;
+            assert_eq!(stream_status, StatusCode::OK, "{stream_body}");
+
+            let seen = captured.lock().await;
+            assert_eq!(seen.len(), 2, "both requests reached the upstream");
+            assert!(
+                seen.iter().all(|body| body.to_string().contains(SECRET)),
+                "a warn rule changes nothing: {seen:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_digest_mask_rule_creates_its_key_at_startup_and_masks_stably() {
+            let dir = tempfile::tempdir().unwrap();
+            let (endpoint, captured) = spawn_upstream().await;
+            // A relative path: the key lives beside the config file, not in
+            // whatever directory the daemon was started from.
+            let section = format!(
+                "[server.guardrails]\nkey_file = \"keys/guardrails.key\"\n\n{}",
+                rule("action = \"mask\"")
+            );
+            let app = router(&write_config(dir.path(), &endpoint, &section)).await;
+
+            let key_file = dir.path().join("keys/guardrails.key");
+            let metadata =
+                std::fs::metadata(&key_file).expect("the key file is created at startup");
+            assert!(
+                !std::path::Path::new("keys/guardrails.key").exists(),
+                "the key was not created in the working directory"
+            );
+            let left: Vec<_> = std::fs::read_dir(key_file.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            assert_eq!(left, [std::ffi::OsString::from("guardrails.key")]);
+            assert_eq!(metadata.len(), 32);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            }
+
+            let prompt = format!("rotate {SECRET} now");
+            let (status, answer) = post(app.clone(), &prompt, false).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert!(
+                !answer.contains(UPSTREAM_SECRET) && answer.contains("[REDACTED:"),
+                "the answer's own secret becomes a digest too: {answer}"
+            );
+            assert_eq!(post(app.clone(), &prompt, false).await.0, StatusCode::OK);
+            let other = format!("rotate {OTHER_SECRET} now");
+            assert_eq!(post(app, &other, false).await.0, StatusCode::OK);
+
+            let seen = captured.lock().await;
+            let bodies: Vec<String> = seen.iter().map(serde_json::Value::to_string).collect();
+            let first = bodies.first().cloned().expect("two identical requests");
+            assert!(
+                first.contains("rotate [REDACTED:") && !first.contains(SECRET),
+                "the digest placeholder replaced the secret: {first}"
+            );
+            assert_eq!(
+                bodies.get(1),
+                Some(&first),
+                "the same request reaches the upstream as the same bytes, so the provider's prompt cache still hits"
+            );
+            assert_ne!(
+                bodies.get(2),
+                Some(&first),
+                "another value becomes another placeholder"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_key_file_that_cannot_serve_stops_startup_naming_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let key_file = dir.path().join("guardrails.key");
+            std::fs::write(&key_file, b"too short").unwrap();
+            let section = format!(
+                "[server.guardrails]\nkey_file = \"guardrails.key\"\n\n{}",
+                rule("action = \"mask\"")
+            );
+            let path = write_config(dir.path(), &endpoint_at(UPSTREAM_PORT), &section);
+            let error = load_toml_state(
+                &path,
+                llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+                None,
+            )
+            .await
+            .expect_err("a key file of another length never serves");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("server.guardrails")
+                    && message.contains(&key_file.display().to_string())
+                    && message.contains("holds 9 bytes"),
+                "startup names the section, the file beside the config, and its length: {message}"
+            );
+            assert_eq!(
+                std::fs::read(&key_file).unwrap(),
+                b"too short",
+                "the file is left as it was"
+            );
+        }
     }
 }

@@ -31,6 +31,69 @@ pub(crate) async fn handle_responses(
     }
 }
 
+/// Bare `/v1/responses`: resolve the model to a provider or pool, then run
+/// the same handler the provider-scoped route runs.
+pub(crate) async fn handle_bare_responses(
+    state: State<AppState>,
+    meta: RequestMeta,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response<Body> {
+    let start = std::time::Instant::now();
+    if !state.app_config().server.bare_v1.enabled {
+        let error = RouteError::NotFound;
+        core_pipeline::emit_response_failed(
+            &state.event_bus,
+            &meta.request_id.0,
+            None,
+            None,
+            &error,
+            start,
+        );
+        return route_error_response(ClientProtocol::OpenAiResponses, &error);
+    }
+    let model = match core_pipeline::bare_model_of(&body) {
+        Ok(model) => model,
+        Err(error) => {
+            warn!(error = %error, "bare /v1/responses request failed");
+            core_pipeline::emit_response_failed(
+                &state.event_bus,
+                &meta.request_id.0,
+                None,
+                None,
+                &error,
+                start,
+            );
+            return route_error_response(ClientProtocol::OpenAiResponses, &error);
+        }
+    };
+    match core_pipeline::resolve_bare_target(&state, &model) {
+        Ok(target) => match handle_responses_inner(state.0, meta, target, headers, body).await {
+            Ok(response) => response,
+            Err(error) => {
+                warn!(error = %error, "request failed");
+                route_error_response(ClientProtocol::OpenAiResponses, &error)
+            }
+        },
+        Err(error) => {
+            warn!(error = %error, "bare /v1/responses target resolution failed");
+            let model_ref = llm_proxy_protocol::core::ModelRef {
+                requested: model,
+                upstream: None,
+            };
+            core_pipeline::emit_response_failed(
+                &state.event_bus,
+                &meta.request_id.0,
+                None,
+                Some(&model_ref),
+                &error,
+                start,
+            );
+            route_error_response(ClientProtocol::OpenAiResponses, &error)
+        }
+    }
+}
+
 async fn handle_responses_inner(
     state: AppState,
     meta: RequestMeta,

@@ -58,6 +58,12 @@ unless real use says otherwise.
   Settlement charges spend before releasing the reservation (settle-vs-
   admit is ordering, not a transaction), and one lease settles its
   counters exactly once.
+  A cooldown's reset and its reason are two keys written in one step.
+  Their names share no hash tag, so a Redis Cluster deployment needs one:
+  Cluster keeps every key of a step in one slot.
+  A write never shortens a cooldown, in either store: a reset is kept
+  only when it is later than the one already there, and its reason moves
+  with it.
   Postgres: one transaction per admission (windows, caps and the lease
   commit together or not at all), deadpool-managed pool, a purge timer;
   the same done-when holds. Both suites also ran against the real

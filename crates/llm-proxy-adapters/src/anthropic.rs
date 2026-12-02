@@ -667,6 +667,7 @@ fn encode_normalized_request(
 ) -> Result<serde_json::Value, ProviderError> {
     let carried = super::client_wire::apply_field_policy(
         client,
+        &target.provider_name,
         &ProtocolName::new(protocols::ANTHROPIC_MESSAGES),
         target.lossy,
     )?;
@@ -846,7 +847,8 @@ fn map_anthropic_stop_reason(reason: &str) -> StopReason {
 }
 
 /// Builds core usage from resolved Anthropic usage fields; the cache-creation
-/// total prefers the plain field and falls back to the 5m+1h split.
+/// total prefers the plain field and falls back to the 5m+1h split, whose
+/// 1-hour part is kept beside the total.
 fn core_usage_from_fields(
     input_tokens: i32,
     output_tokens: i32,
@@ -859,11 +861,15 @@ fn core_usage_from_fields(
             .map(|split| split.total_input_tokens())
             .filter(|total| *total != 0)
     });
+    let cache_creation_1h = cache_creation_split
+        .and_then(|split| split.ephemeral_1h_input_tokens)
+        .filter(|one_hour| *one_hour > 0);
     llm_proxy_protocol::core::Usage {
         input_tokens,
         output_tokens,
         reasoning_tokens: None,
         cache_creation_input_tokens: cache_creation,
+        cache_creation_1h_input_tokens: cache_creation_1h,
         cache_read_input_tokens: cache_read,
         provenance: UsageProvenance::ProviderReported,
     }
@@ -1344,7 +1350,7 @@ mod tests {
             SseFrame {
                 event: None,
                 id: None,
-                data: r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-20250514","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":25,"output_tokens":1,"cache_read_input_tokens":7,"cache_creation_input_tokens":3}}}"#.to_owned(),
+                data: r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-20250514","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":25,"output_tokens":1,"cache_read_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}}}}"#.to_owned(),
             },
             SseFrame {
                 event: None,
@@ -1366,7 +1372,16 @@ mod tests {
         assert_eq!(usage.input_tokens, 25, "input comes from message_start");
         assert_eq!(usage.output_tokens, 15);
         assert_eq!(usage.cache_read_input_tokens, Some(7));
-        assert_eq!(usage.cache_creation_input_tokens, Some(3));
+        assert_eq!(
+            usage.cache_creation_input_tokens,
+            Some(10),
+            "the cache writes reach the delta as their 5m+1h total"
+        );
+        assert_eq!(
+            usage.cache_creation_1h_input_tokens,
+            Some(6),
+            "and the 1-hour share of them beside it"
+        );
         let stop = events
             .iter()
             .find_map(|e| match e {
@@ -1380,13 +1395,51 @@ mod tests {
     #[test]
     fn anthropic_cache_creation_split_maps_to_total() {
         let target = make_target();
-        let resp = AnthropicAdapter::new()
-            .decode_response(
-                br#"{"id":"msg_c","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}}}"#,
-                &target,
+        let decode = |usage: &str| {
+            AnthropicAdapter::new()
+                .decode_response(
+                    format!(
+                        r#"{{"id":"msg_c","type":"message","role":"assistant","model":"claude-sonnet-4-20250514","content":[{{"type":"text","text":"ok"}}],"stop_reason":"end_turn","usage":{usage}}}"#
+                    )
+                    .as_bytes(),
+                    &target,
+                )
+                .unwrap()
+                .usage
+        };
+        let split = |usage: &str| {
+            let usage = decode(usage);
+            (
+                usage.cache_creation_input_tokens,
+                usage.cache_creation_1h_input_tokens,
             )
-            .unwrap();
-        assert_eq!(resp.usage.cache_creation_input_tokens, Some(10));
+        };
+        assert_eq!(
+            split(
+                r#"{"input_tokens":10,"output_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}}"#
+            ),
+            (Some(10), Some(6)),
+            "the split sums to the total and keeps its 1-hour share"
+        );
+        assert_eq!(
+            split(
+                r#"{"input_tokens":10,"output_tokens":2,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6}}"#
+            ),
+            (Some(10), Some(6)),
+            "a provider that sends both agrees with itself"
+        );
+        assert_eq!(
+            split(r#"{"input_tokens":10,"output_tokens":2,"cache_creation_input_tokens":10}"#),
+            (Some(10), None),
+            "a plain total has no 1-hour share to report"
+        );
+        assert_eq!(
+            split(
+                r#"{"input_tokens":10,"output_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":0}}"#
+            ),
+            (Some(10), None),
+            "a zero 1-hour share is no share"
+        );
     }
 
     #[test]

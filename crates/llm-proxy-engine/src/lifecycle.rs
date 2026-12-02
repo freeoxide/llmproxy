@@ -15,7 +15,7 @@ use llm_proxy_adapters::client_wire::ClientWireRequest;
 use llm_proxy_adapters::request::ProxyRequest;
 use llm_proxy_adapters::sse::SseFramer;
 use llm_proxy_adapters::{ProtocolName, ProviderStreamDecoder};
-use llm_proxy_core::{AffinityConflictPolicy, ModelPricing, ProviderRouteKind};
+use llm_proxy_core::{AffinityConfig, AffinityConflictPolicy, ModelPricing, ProviderRouteKind};
 use llm_proxy_protocol::core::{
     CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, CoreStreamErrorKind, Cost,
     ModelRef, StopReason, Usage, UsageProvenance,
@@ -33,9 +33,10 @@ use crate::cache::{
     StoredOutcome, StreamAcquire, StreamLead, StreamShare, is_flight_leader_lost,
     is_stream_leader_lost,
 };
-use crate::classification::{ErrorClass, classify, next_wait};
+use crate::classification::{ErrorClass, classify, longest_advised, next_wait};
 use crate::error::{AuthOwner, EngineError, map_provider_error, sanitize_upstream_error_body};
 use crate::headers::select_forwarded_headers;
+use crate::health::CooldownReason;
 use crate::traits::{
     AdmissionClaim, AdmissionOutcome, AdmissionTicket, CacheEntry, CacheKey, CredentialFeedback,
     CredentialPick, CredentialQuery, GuardDecision, ResolvedTarget, RoutePlan, RouteQuery,
@@ -83,6 +84,7 @@ pub(crate) fn route_kind_str(kind: ProviderRouteKind) -> &'static str {
         ProviderRouteKind::ImagesGenerations => "images_generations",
         ProviderRouteKind::Files => "files",
         ProviderRouteKind::Batches => "batches",
+        ProviderRouteKind::Native => "native",
     }
 }
 
@@ -119,10 +121,26 @@ fn compute_cost(usage: &Usage, pricing: &ModelPricing) -> Cost {
 
     let input = priced(usage.input_tokens, pricing.input);
     let output = priced(usage.output_tokens, pricing.output);
-    let cache_creation = priced(
-        usage.cache_creation_input_tokens.unwrap_or(0),
-        pricing.cache_creation,
-    );
+    // A reported 1-hour share of the cache writes is priced apart: at the
+    // 1-hour price when the model quotes one, otherwise as an ordinary
+    // write. The rest of the total is 5-minute writes.
+    let cache_creation = match usage.cache_creation_1h_input_tokens {
+        None => priced(
+            usage.cache_creation_input_tokens.unwrap_or(0),
+            pricing.cache_creation,
+        ),
+        Some(one_hour) => {
+            let price_1h = pricing.cache_creation_1h.unwrap_or(pricing.cache_creation);
+            let five_minute = usage
+                .cache_creation_input_tokens
+                .unwrap_or(0)
+                .saturating_sub(one_hour);
+            sum(
+                priced(five_minute, pricing.cache_creation),
+                priced(one_hour, price_1h),
+            )
+        }
+    };
     let cache_read = priced(
         usage.cache_read_input_tokens.unwrap_or(0),
         pricing.cache_read,
@@ -140,6 +158,51 @@ fn compute_cost(usage: &Usage, pricing: &ModelPricing) -> Cost {
         reasoning,
         total,
     }
+}
+
+/// The prompt cache tokens a response reported, read or written: what makes
+/// a session worth pinning to the member that served it. Plain input tokens
+/// never count, and a count below zero is none.
+fn cache_tokens(usage: Option<&Usage>) -> u64 {
+    let Some(usage) = usage else {
+        return 0;
+    };
+    [
+        usage.cache_read_input_tokens.unwrap_or(0),
+        usage.cache_creation_input_tokens.unwrap_or(0),
+    ]
+    .into_iter()
+    .map(|count| u64::try_from(count).unwrap_or(0))
+    .sum()
+}
+
+/// Records the session's pin when the route is a sticky pool (plan 04 step
+/// 10): the member that served it, with the cache tokens its response
+/// reported. A direct route or a non-sticky pool leaves the session's pin
+/// alone.
+async fn pin_served(
+    inner: &EngineInner,
+    policy: &AffinityConfig,
+    session: Option<&str>,
+    member: &str,
+    usage: Option<&Usage>,
+) {
+    if !policy.sticky {
+        return;
+    }
+    let Some(session) = session else {
+        return;
+    };
+    let tokens = cache_tokens(usage);
+    // Skip below-threshold responses so usage-less stream heads do not clobber
+    // an existing pin and unpinned single-turn sessions do not evict warm pins.
+    if tokens < policy.pin_after_cache_tokens.unwrap_or(0) {
+        return;
+    }
+    inner
+        .affinity
+        .record(session, member, tokens, OffsetDateTime::now_utc())
+        .await;
 }
 
 pub(crate) fn emit_request_received(inner: &EngineInner, req: &EngineRequest, streaming: bool) {
@@ -176,7 +239,7 @@ pub(crate) fn emit_response_failed(
         status,
         body,
         auth_owner,
-        retry_after: _,
+        ..
     } = error
     {
         tracing::warn!(
@@ -359,22 +422,41 @@ pub fn billed_cost(usage: &Usage, pricing: Option<&ModelPricing>) -> Option<Cost
     pricing.map(|p| compute_cost(usage, p))
 }
 
-/// The member and upstream model the ladder will try first — cooldown
-/// reorder included (plan 05 step 4). Slot 2's allowlist verdict and slot
-/// 6's reservation both key on this pair, so they judge the same target.
-async fn first_member_and_model<'a>(
-    inner: &EngineInner,
-    plan: &'a RoutePlan,
-) -> (&'a str, &'a str) {
-    let first = ordered_candidates(inner, plan, OffsetDateTime::now_utc())
-        .await
-        .first()
-        .and_then(|index| plan.candidates.get(*index))
+/// The member and upstream model of the candidate at `head`, or of the
+/// plan's first when `head` is `None` or out of range.
+fn member_and_model(plan: &RoutePlan, head: Option<usize>) -> (&str, &str) {
+    let first = head
+        .and_then(|index| plan.candidates.get(index))
         .or_else(|| plan.candidates.first());
     (
         first.map_or("", |candidate| candidate.target.provider_name.as_str()),
         first.map_or("", |candidate| candidate.target.upstream_model.as_str()),
     )
+}
+
+/// The member and upstream model the plan starts on, cooldown reorder
+/// included (plan 05 step 4): the first candidate past its cooldown, in the
+/// plan's order. A pool's strategy is not consulted here: it takes a turn,
+/// and a replay, a cache hit or a joined flight must take none (plan 04 step
+/// 4). [`admit`] asks the verdict again for the member the strategy does
+/// start on.
+async fn first_member_and_model<'a>(
+    inner: &EngineInner,
+    plan: &'a RoutePlan,
+) -> (&'a str, &'a str) {
+    let now = OffsetDateTime::now_utc();
+    let mut head = None;
+    for (index, candidate) in plan.candidates.iter().enumerate() {
+        if inner
+            .health
+            .provider_available(&candidate.target.provider_name, now)
+            .await
+        {
+            head = Some(index);
+            break;
+        }
+    }
+    member_and_model(plan, head)
 }
 
 /// The admission claim for one request against the member the ladder starts
@@ -394,27 +476,23 @@ fn admission_claim<'a>(
         requested_model: &req.core.model.requested,
         body_hash: &req.body_hash,
         estimated_input_tokens,
-        max_output_tokens: req
-            .core
-            .sampling
-            .max_tokens
-            .and_then(|n| u64::try_from(n).ok()),
+        max_output_tokens: max_output_tokens(&req.core),
     }
 }
 
 /// Slot 2 for one request: the per-key allowlist verdict
-/// ([`Admission::authorize`](crate::traits::Admission::authorize)). It runs
-/// once the route plan (slot 3) names the member and model the allowlists
-/// match, and before the idempotency claim (slot 4), the cache lookup and
-/// single-flight (slot 5): a replay, a cached answer or a joined flight must
-/// never answer a key that may no longer run the request. Nothing is
-/// estimated or reserved here.
+/// ([`Admission::authorize`](crate::traits::Admission::authorize)) for the
+/// member and model [`first_member_and_model`] names. It runs once the route
+/// plan (slot 3) names them, and before the idempotency claim (slot 4), the
+/// cache lookup and single-flight (slot 5): a replay, a cached answer or a
+/// joined flight must never answer a key that may no longer run the request.
+/// Nothing is estimated or reserved here.
 async fn authorize_step(
     inner: &EngineInner,
     req: &EngineRequest,
-    plan: &RoutePlan,
+    judged: (&str, &str),
 ) -> Result<(), EngineError> {
-    let (member, model) = first_member_and_model(inner, plan).await;
+    let (member, model) = judged;
     inner
         .admission
         .authorize(&admission_claim(req, member, model, 0))
@@ -423,17 +501,27 @@ async fn authorize_step(
 
 /// Slot 6 for one request: the token estimate, the context-window
 /// preflight (plan 05 step 8) and the admission reservation against the
-/// member the ladder will try first — cooldown reorder included, so the
-/// concurrency slot starts on the member that will actually serve (plan 05
-/// step 4). Cache hits never reach here, so they are neither preflighted
-/// nor charged.
+/// member the ladder will try first — cooldown reorder and pool strategy
+/// included, so the pricing and the concurrency slot start on the member
+/// that will actually serve (plan 05 step 4). `order` is the ladder's
+/// candidate order, settled once per request before this,
+/// `estimated_input_tokens` the count it was settled with and `judged` the
+/// pair slot 2 authorized. Cache hits never reach here, so they are neither
+/// preflighted nor charged.
 async fn admit(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
     plan: &RoutePlan,
+    order: &[usize],
+    estimated_input_tokens: u64,
+    judged: (&str, &str),
 ) -> Result<AdmissionTicket, EngineError> {
-    let (member, model) = first_member_and_model(inner, plan).await;
-    let estimated_input_tokens = crate::preflight::estimate_input_tokens(&inner.counter, &req.core);
+    let (member, model) = member_and_model(plan, order.first().copied());
+    // The strategy started the ladder elsewhere than the member slot 2
+    // judged: the verdict is asked again for the one that will serve.
+    if (member, model) != judged {
+        authorize_step(inner, req, (member, model)).await?;
+    }
     let claim = admission_claim(req, member, model, estimated_input_tokens);
     let preflight_config = inner
         .config
@@ -454,6 +542,12 @@ async fn admit(
         },
     )?;
     inner.admission.reserve(&claim).await
+}
+
+/// The request's `max_tokens` when it is a count: what a cost estimate
+/// prices the output at.
+fn max_output_tokens(core: &CoreRequest) -> Option<u64> {
+    core.sampling.max_tokens.and_then(|n| u64::try_from(n).ok())
 }
 
 /// The result of [`strip_provider_bound_state`]: the core request to encode
@@ -717,31 +811,6 @@ impl Ladder {
     }
 }
 
-/// The candidate order the ladder walks (plan 04 step 9): members past their
-/// cooldown first in configured order; when every member is cooling, the
-/// configured order stands — cooldowns reorder, they never refuse service.
-async fn ordered_candidates(
-    inner: &EngineInner,
-    plan: &RoutePlan,
-    now: OffsetDateTime,
-) -> Vec<usize> {
-    let mut available = Vec::new();
-    for (index, candidate) in plan.candidates.iter().enumerate() {
-        if inner
-            .health
-            .provider_available(&candidate.target.provider_name, now)
-            .await
-        {
-            available.push(index);
-        }
-    }
-    if available.is_empty() {
-        (0..plan.candidates.len()).collect()
-    } else {
-        available
-    }
-}
-
 /// The one deadline across all attempts (plan 04 step 3): the tighter of the
 /// route's ladder deadline and the server-wide upstream total, when set.
 fn ladder_deadline(inner: &EngineInner, plan: &RoutePlan, start: Instant) -> Option<Instant> {
@@ -840,13 +909,59 @@ fn class_for_ladder(inner: &EngineInner, member: &str, error: &EngineError) -> E
     }
 }
 
+/// Whether the failure spent a quota until a reset: the upstream's body
+/// named one.
+fn quota_spent(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::Upstream {
+            quota_reset: Some(_),
+            ..
+        }
+    )
+}
+
+/// Whether a spent quota refused a single-candidate route's only call. The
+/// proxy made one call with no other member to try, so the client gets the
+/// upstream's own 429, not the `RetryExhausted` wrap. Multi-member pools always
+/// wrap so stock SDKs see `x-should-retry: false` when every member is spent or
+/// unavailable.
+fn single_spent_call(error: &EngineError, plan: &RoutePlan, calls: u32) -> bool {
+    quota_spent(error) && calls == 1 && plan.candidates.len() <= 1
+}
+
+/// The wait before another attempt against the same member, or `None` to
+/// leave it for the next one at once. A header's advice is slept as it is,
+/// unless the same failure's body names a reset: a spent quota does not
+/// come back inside one request, so nothing is waited for it. The ladder
+/// returns to the member only for an untried key, after the configured
+/// backoff.
+fn same_member_wait(
+    advised: Option<Duration>,
+    spent: bool,
+    untried_key: bool,
+    attempts_left: bool,
+    backoff: Duration,
+    remaining: Option<Duration>,
+) -> Option<Duration> {
+    if !attempts_left || (spent && !untried_key) {
+        return None;
+    }
+    Some(next_wait(
+        if spent { None } else { advised },
+        backoff,
+        remaining,
+    ))
+}
+
 /// Updates passive health (plan 04 step 9): a throttle with real reset
-/// advice cools until the reported reset; any other transient failure cools
-/// for the ladder's configured cooldown. A failure that belongs to one
-/// operator key cools that key, and the member only while it has no other
-/// key to serve with; a failure deterministic for this request (a
-/// client-side 4xx, the client's own passthrough token being rejected)
-/// cools nothing — see [`member_cooldown_applies`].
+/// advice, from a header or from a 429's body, cools until the longer of
+/// them; any other transient failure cools for the ladder's configured
+/// cooldown. A failure that belongs to one operator key cools that key, and
+/// the member only while it has no other key to serve with; a failure
+/// deterministic for this request (a client-side 4xx, the client's own
+/// passthrough token being rejected) cools nothing — see
+/// [`member_cooldown_applies`].
 async fn apply_cooldowns(
     inner: &EngineInner,
     ladder: &Ladder,
@@ -857,19 +972,42 @@ async fn apply_cooldowns(
 ) {
     let now = OffsetDateTime::now_utc();
     let advised = match error {
-        EngineError::Upstream { retry_after, .. } => *retry_after,
+        EngineError::Upstream {
+            retry_after,
+            quota_reset,
+            ..
+        } => longest_advised(*retry_after, *quota_reset),
         _ => None,
     };
     let until = now + advised.unwrap_or(ladder.plan.retry.cooldown);
+    let reason = cooldown_reason(error);
     let credential_id = ladder.current_credential.as_deref();
     if feedback == CredentialFeedback::Rejected
         && let Some(id) = credential_id
     {
-        inner.health.cooldown_credential(provider, id, until).await;
+        inner
+            .health
+            .cooldown_credential(provider, id, until, reason)
+            .await;
     }
     let another_key = another_key_available(inner, provider, credential_id, now).await;
     if member_cooldown_applies(class, error, feedback, another_key) {
-        inner.health.cooldown_provider(provider, until).await;
+        inner
+            .health
+            .cooldown_provider(provider, until, reason)
+            .await;
+    }
+}
+
+/// Why the failure rests what it cools: the status says, and the upstream's
+/// error text is never read for it.
+fn cooldown_reason(error: &EngineError) -> CooldownReason {
+    match error {
+        EngineError::Upstream { status: 429, .. } => CooldownReason::RateLimited,
+        EngineError::Upstream {
+            status: 401 | 403, ..
+        } => CooldownReason::AuthRejected,
+        _ => CooldownReason::UpstreamError,
     }
 }
 
@@ -1004,14 +1142,22 @@ async fn record_attempt_failure(
 /// 6): a session pinned to one member may not land on another with state it
 /// cannot honour — not after a failed first attempt, and not because the
 /// pinned member was cooling down when the ladder ordered its candidates.
-fn refuse_switch(inner: &EngineInner, ladder: &Ladder, member: &str) -> Result<(), EngineError> {
+async fn refuse_switch(
+    inner: &EngineInner,
+    ladder: &Ladder,
+    member: &str,
+) -> Result<(), EngineError> {
     if ladder.plan.affinity.on_conflict != AffinityConflictPolicy::Refuse {
         return Ok(());
     }
     let Some(session) = &ladder.session_id else {
         return Ok(());
     };
-    let Some(pinned) = inner.affinity.pinned_provider(session) else {
+    let Some(pinned) = inner
+        .affinity
+        .pinned(session, &ladder.plan.affinity, OffsetDateTime::now_utc())
+        .await
+    else {
         return Ok(());
     };
     if pinned != member {
@@ -1034,7 +1180,11 @@ pub(crate) async fn execute(
 
     emit_request_received(&inner, &req, false);
 
-    let outcome = run_once(&inner, &req).await;
+    let mut req = req;
+    let outcome = match run_request_guards(&inner, &mut req).await {
+        Ok(()) => run_once(&inner, &req).await,
+        Err(refusal) => Err(refuse_after_reservation(&inner, &req, refusal, false).await),
+    };
     match outcome {
         Ok(response) => Ok(response),
         Err(error) => {
@@ -1052,34 +1202,82 @@ pub(crate) async fn execute(
     }
 }
 
-/// Slot 8 for non-streaming and streaming alike: the guards' request
-/// rewrites (masking, plan 09 step 4), applied once per request after the
-/// pre-call guards judged the client's original words (slot 7) and after the
-/// reservation (slot 6), so every attempt encodes the same redacted core
-/// while the cache, idempotency and single-flight identity stays what the
-/// client sent. Returns the rewritten request, or `None` when no guard
-/// changed the text. With no guards configured this is a no-op.
-async fn apply_request_transforms(
+/// The pre-call guards (slot 7 by number, run before slot 3), once per
+/// request and before anything is replayed, looked up, joined or reserved:
+/// guard by guard in order, each inspecting the request as those before it
+/// left it and then rewriting it. With no guards configured this is a no-op.
+async fn run_request_guards(
+    inner: &Arc<EngineInner>,
+    req: &mut EngineRequest,
+) -> Result<(), EngineError> {
+    if inner.guards.is_empty() {
+        return Ok(());
+    }
+    // The whole core is compared, not only its text blocks: a rewrite can
+    // sit inside a tool result. Guards that cannot rewrite skip it.
+    let rewrites = inner
+        .guards
+        .iter()
+        .any(|guard| guard.may_transform_request());
+    let rendered = |core: &CoreRequest| serde_json::to_vec(core).ok();
+    let before = rewrites.then(|| rendered(&req.core));
+    for guard in &inner.guards {
+        if let GuardDecision::Reject(message) = guard.inspect_request(&req.core).await? {
+            return Err(EngineError::InvalidRequest(message));
+        }
+        guard.transform_request(&mut req.core).await?;
+    }
+    let after = rewrites.then(|| rendered(&req.core));
+    match (before, after) {
+        (None, None) => {}
+        (Some(before), Some(after)) if before == after => {}
+        // Rewritten, or it does not render: the client's raw bytes are no
+        // longer the truth, so the same-format passthrough must not go on.
+        _ => req.inbound.wire.force_core_encode = true,
+    }
+    Ok(())
+}
+
+/// A pre-call guard's `refusal` of `req` goes through slot 6 first, so it
+/// counts toward rpm/rpd, streaming and non-streaming alike (fix brief
+/// 03-2). An admission refusal is the answer instead when the allowlist, the
+/// preflight or the budget refuses too; a granted reservation is settled as
+/// failed with nothing charged. Nothing is replayed, looked up or joined on
+/// the way, and the caller records the failure row.
+async fn refuse_after_reservation(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
-) -> Result<Option<EngineRequest>, EngineError> {
-    if inner.guards.is_empty() {
-        return Ok(None);
+    refusal: EngineError,
+    streaming: bool,
+) -> EngineError {
+    let reserved = async {
+        let plan = resolve_plan(inner, req).await?;
+        let judged = first_member_and_model(inner, &plan).await;
+        authorize_step(inner, req, judged).await?;
+        let estimated_input_tokens =
+            crate::preflight::estimate_input_tokens(&inner.counter, &req.core);
+        let order = crate::ordering::candidate_order(
+            inner,
+            session_id_of(req).as_deref(),
+            &plan,
+            crate::ordering::TokenEstimate::new(
+                estimated_input_tokens,
+                max_output_tokens(&req.core),
+            ),
+            OffsetDateTime::now_utc(),
+            streaming,
+        )
+        .await;
+        admit(inner, req, &plan, &order, estimated_input_tokens, judged).await
     }
-    let before: Vec<String> = crate::guard_texts(&req.core).collect();
-    let mut rewritten = req.clone();
-    for guard in &inner.guards {
-        guard.transform_request(&mut rewritten.core).await?;
+    .await;
+    match reserved {
+        Ok(ticket) => {
+            settle(inner, &ticket, false, None, None);
+            refusal
+        }
+        Err(error) => error,
     }
-    let after: Vec<String> = crate::guard_texts(&rewritten.core).collect();
-    if before == after {
-        return Ok(None);
-    }
-    // A guard rewrote the request's words. The client's raw bytes are
-    // no longer the truth: the same-format passthrough shortcut must
-    // not carry the un-redacted text to the upstream.
-    rewritten.inbound.wire.force_core_encode = true;
-    Ok(Some(rewritten))
 }
 
 async fn resolve_plan(
@@ -1177,6 +1375,7 @@ fn record_served_copy(
             cost: None,
             stop_reason: served.stop_reason.clone(),
             latency_ms,
+            ttft_ms: Some(latency_ms),
             credential_id: None,
             cache_hit: true,
         }));
@@ -1223,7 +1422,8 @@ async fn run_once_attempt(
     // member, so it follows slot 3 — and precedes slots 4 and 5, so a key
     // restricted since an answer was stored for it is refused, not served
     // that answer. `execute` records the failure row for this error.
-    authorize_step(inner, req, &plan).await?;
+    let judged = first_member_and_model(inner, &plan).await;
+    authorize_step(inner, req, judged).await?;
     let first_model = plan
         .candidates
         .first()
@@ -1345,7 +1545,22 @@ async fn run_once_attempt(
     // provider still billed (a guard-rejected response) charges its usage.
     // An admission refusal reaches the followers as itself (402/429/…), not
     // through the lead drop backstop's internal error.
-    let ticket = match admit(inner, req, &plan).await {
+    // The candidate order is settled here, once per request: the reservation
+    // is made against the member that will serve, and a pool's strategy
+    // takes one step whether the request then succeeds or not. The token
+    // estimate is counted here too, once, since `cheapest` prices the
+    // request by the same count admission reserves against.
+    let estimated_input_tokens = crate::preflight::estimate_input_tokens(&inner.counter, &req.core);
+    let order = crate::ordering::candidate_order(
+        inner,
+        session_id_of(req).as_deref(),
+        &plan,
+        crate::ordering::TokenEstimate::new(estimated_input_tokens, max_output_tokens(&req.core)),
+        OffsetDateTime::now_utc(),
+        false,
+    )
+    .await;
+    let ticket = match admit(inner, req, &plan, &order, estimated_input_tokens, judged).await {
         Ok(ticket) => ticket,
         Err(error) => {
             if let Some(lead) = lead {
@@ -1360,7 +1575,7 @@ async fn run_once_attempt(
     // below, which settle explicitly.
     let mut settle_guard = UnsettledLeaseGuard::new(Arc::clone(&inner.admission), &ticket);
 
-    match run_ladder_once(inner, req, plan, &ticket, &cache_key).await {
+    match run_ladder_once(inner, req, plan, order, &ticket, &cache_key).await {
         Ok(response) => {
             // run_ladder_once settled on success (slot 13) before
             // returning; dropping here must not settle twice.
@@ -1395,8 +1610,9 @@ async fn run_once_attempt(
     }
 }
 
-/// Slots 7-13 of the non-streaming lifecycle against a reserved ticket: the
-/// attempt loop (plan 04 steps 1-5). The success path settles the ticket;
+/// The non-streaming lifecycle from slot 9, against a reserved ticket: the
+/// attempt loop (plan 04 steps 1-5), walking `order` — the candidate order
+/// the reservation was made against. The success path settles the ticket;
 /// every failure propagates to [`run_once`], which settles it as failed
 /// (with the billed usage when the failure carries one).
 #[expect(
@@ -1409,36 +1625,16 @@ async fn run_ladder_once(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
     plan: RoutePlan,
+    order: Vec<usize>,
     ticket: &AdmissionTicket,
     cache_key: &CacheKey<'_>,
 ) -> Result<EngineResponse, LadderFailure> {
-    // Slot 7: pre-call guards, once per request — the request does not
-    // change between attempts (only provider-bound hints do, which are not
-    // the client's words).
-    for guard in &inner.guards {
-        match guard.inspect_request(&req.core).await? {
-            GuardDecision::Allow => {}
-            GuardDecision::Reject(message) => {
-                return Err(EngineError::InvalidRequest(message).into());
-            }
-        }
-    }
-
-    // Slot 8: the guards' request rewrites. They follow the pre-call guards,
-    // so a rejecting guard judges the client's original words, and follow the
-    // reservation: routing, idempotency, cache and single-flight above keyed
-    // the original request (`cache_key` borrows it) — identity is what the
-    // client sent, and a rewrite failure refunds through the ladder's
-    // failure path like any other attempt error.
-    let rewritten = apply_request_transforms(inner, req).await?;
-    let req = rewritten.as_ref().unwrap_or(req);
-
     let mut ladder = Ladder {
         session_id: session_id_of(req),
         deadline: ladder_deadline(inner, &plan, req.start),
         seq: 0,
         first_member: None,
-        order: ordered_candidates(inner, &plan, OffsetDateTime::now_utc()).await,
+        order,
         request_id: req.request_id.clone(),
         current_credential: None,
         plan,
@@ -1451,7 +1647,7 @@ async fn run_ladder_once(
             return Err(EngineError::Internal("candidate index out of range".to_owned()).into());
         };
         let member = candidate.target.provider_name.clone();
-        refuse_switch(inner, &ladder, &member)?;
+        refuse_switch(inner, &ladder, &member).await?;
         // The cap follows the ladder (plan 05 step 7): move the in-flight
         // slot to the member about to serve — failover and the first
         // candidate both land here — and skip the member when its cap is
@@ -1546,12 +1742,23 @@ async fn run_ladder_once(
                     ) {
                         return Err(engine_error.into());
                     }
-                    if attempt_in_member + 1 < ladder.attempts_per_member() {
-                        let wait = next_wait(
-                            engine_error.retry_after(),
-                            ladder.plan.retry.backoff,
-                            ladder.remaining(),
-                        );
+                    let spent = quota_spent(&engine_error);
+                    let untried_key = spent
+                        && another_key_available(
+                            inner,
+                            &member,
+                            ladder.current_credential.as_deref(),
+                            OffsetDateTime::now_utc(),
+                        )
+                        .await;
+                    if let Some(wait) = same_member_wait(
+                        engine_error.retry_after(),
+                        spent,
+                        untried_key,
+                        attempt_in_member + 1 < ladder.attempts_per_member(),
+                        ladder.plan.retry.backoff,
+                        ladder.remaining(),
+                    ) {
                         tokio::time::sleep(wait).await;
                         continue;
                     }
@@ -1660,6 +1867,7 @@ async fn run_ladder_once(
 
             let latency = req.start.elapsed();
             core_resp.cost = cost.clone();
+            let latency_ms = latency.as_millis().try_into().unwrap_or(u64::MAX);
 
             emit_attempt(
                 inner,
@@ -1685,13 +1893,14 @@ async fn run_ladder_once(
             };
             inner.cache.store(cache_key, &entry).await;
 
-            // Pinning is the pool's opt-in (`affinity.sticky`); a direct
-            // route or a non-sticky pool leaves the session's pin alone.
-            if ladder.plan.affinity.sticky
-                && let Some(session) = &ladder.session_id
-            {
-                inner.affinity.pin(session, &member);
-            }
+            pin_served(
+                inner,
+                &ladder.plan.affinity,
+                ladder.session_id.as_deref(),
+                &member,
+                Some(&core_resp.usage),
+            )
+            .await;
             inner.credentials.feedback(
                 &member,
                 attempt.credential_id.as_deref(),
@@ -1719,7 +1928,10 @@ async fn run_ladder_once(
                     usage: resp_usage,
                     cost,
                     stop_reason: resp_stop_reason,
-                    latency_ms: latency.as_millis().try_into().unwrap_or(u64::MAX),
+                    latency_ms,
+                    // A non-streaming answer arrives whole: its first token
+                    // is its last.
+                    ttft_ms: Some(latency_ms),
                     credential_id,
                     cache_hit: false,
                 }));
@@ -1747,11 +1959,12 @@ async fn run_ladder_once(
     }
 
     // Every candidate exhausted: wrap for the client when the route had a
-    // ladder (plan 04 step 12).
+    // ladder (plan 04 step 12), unless a spent quota refused the ladder's
+    // only call: the proxy did not retry.
     let last = last_error.unwrap_or_else(|| {
         EngineError::Internal("retry ladder ended without attempting".to_owned())
     });
-    if ladder_had_capacity(&ladder.plan) {
+    if ladder_had_capacity(&ladder.plan) && !single_spent_call(&last, &ladder.plan, ladder.seq) {
         Err(exhausted(inner, &ladder.plan, ladder.seq, last)
             .await
             .into())
@@ -1792,6 +2005,23 @@ pub(crate) async fn execute_stream(
     inner.metrics.record_request(true);
 
     emit_request_received(&inner, &req, true);
+
+    // The pre-call guards run here, once per request and before any share
+    // is joined: a joiner is refused by its own guard, so a refused request
+    // never starts or follows a flight.
+    let mut req = req;
+    if let Err(refusal) = run_request_guards(&inner, &mut req).await {
+        let error = refuse_after_reservation(&inner, &req, refusal, true).await;
+        emit_response_failed(
+            &inner,
+            &req.request_id,
+            Some(&req.provider_name),
+            Some(&req.core.model),
+            &error,
+            start,
+        );
+        return Err(error);
+    }
 
     let mut leader_losses_left = 1;
     loop {
@@ -1837,7 +2067,8 @@ async fn execute_stream_attempt(
     // Slot 2: the per-key allowlist verdict, ahead of the idempotency
     // replay and the stream shares — the same rule the non-streaming path
     // follows. No lead exists yet, so there is nothing to publish.
-    if let Err(error) = authorize_step(&inner, &req, &plan).await {
+    let judged = first_member_and_model(&inner, &plan).await;
+    if let Err(error) = authorize_step(&inner, &req, judged).await {
         emit_response_failed(
             &inner,
             &req.request_id,
@@ -1913,10 +2144,10 @@ async fn execute_stream_attempt(
                     "stream single-flight join"
                 );
                 // The joiner waits for the leader's first-byte outcome before
-                // it answers: a leader that fails before committing (guards,
-                // admission, a pre-stream upstream error) fails the joiner
-                // with that same error, not with a 200 whose stream then ends
-                // in a generic in-band failure.
+                // it answers: a leader that fails before committing (admission,
+                // a pre-stream upstream error) fails the joiner with that same
+                // error, not with a 200 whose stream then ends in a generic
+                // in-band failure.
                 if let Err(error) = share.committed().await {
                     if !is_stream_leader_lost(&error) {
                         emit_response_failed(
@@ -1952,60 +2183,22 @@ async fn execute_stream_attempt(
     // An admission refusal reaches the joiners as itself (402/429/…), not
     // through the lead drop backstop's internal error — same rule as the
     // non-streaming path.
-    let ticket = match admit(&inner, &req, &plan).await {
+    // The candidate order is settled here, once per request, as in
+    // [`run_once_attempt`]: the task below walks the order the reservation
+    // was made against.
+    let estimated_input_tokens = crate::preflight::estimate_input_tokens(&inner.counter, &req.core);
+    let order = crate::ordering::candidate_order(
+        &inner,
+        session_id_of(&req).as_deref(),
+        &plan,
+        crate::ordering::TokenEstimate::new(estimated_input_tokens, max_output_tokens(&req.core)),
+        OffsetDateTime::now_utc(),
+        true,
+    )
+    .await;
+    let ticket = match admit(&inner, &req, &plan, &order, estimated_input_tokens, judged).await {
         Ok(ticket) => ticket,
         Err(error) => {
-            emit_response_failed(
-                &inner,
-                &req.request_id,
-                Some(&req.provider_name),
-                Some(&req.core.model),
-                &error,
-                start,
-            );
-            if let Some(lead) = stream_lead.take() {
-                lead.publish(Err(error.clone()));
-            }
-            return Err(error);
-        }
-    };
-
-    // Slot 7: pre-call guards, once per request — after the reservation, so
-    // a refusal reserves and refunds exactly like the non-streaming path's
-    // (the refusal counts toward rpm/rpd). A refusal reaches the joiners
-    // through the lead as itself, not through the drop backstop's internal
-    // error.
-    for guard in &inner.guards {
-        let refusal = match guard.inspect_request(&req.core).await {
-            Ok(GuardDecision::Allow) => continue,
-            Ok(GuardDecision::Reject(message)) => EngineError::InvalidRequest(message),
-            Err(error) => error,
-        };
-        settle(&inner, &ticket, false, None, None);
-        emit_response_failed(
-            &inner,
-            &req.request_id,
-            Some(&req.provider_name),
-            Some(&req.core.model),
-            &refusal,
-            start,
-        );
-        if let Some(lead) = stream_lead.take() {
-            lead.publish(Err(refusal.clone()));
-        }
-        return Err(refusal);
-    }
-
-    // Slot 8: the guards' request rewrites, after the pre-call guards judged
-    // the client's original words and the reservation. Routing, idempotency
-    // and the stream shares above keyed the original request — identity is
-    // what the client sent. A rewrite failure reserves and refunds like a
-    // guard refusal and reaches the joiners through the lead as itself.
-    let req = match apply_request_transforms(&inner, &req).await {
-        Ok(Some(rewritten)) => rewritten,
-        Ok(None) => req,
-        Err(error) => {
-            settle(&inner, &ticket, false, None, None);
             emit_response_failed(
                 &inner,
                 &req.request_id,
@@ -2035,6 +2228,7 @@ async fn execute_stream_attempt(
         Arc::clone(&inner),
         req,
         plan,
+        order,
         ticket,
         first_byte_tx,
         Arc::clone(&failure_recorded),
@@ -2098,6 +2292,14 @@ struct StreamContext {
     /// identical concurrent requests from the same caller may join it
     /// (plan 06 step 2).
     share: Option<Arc<StreamShare>>,
+    /// The route's affinity policy and the request's session id: the stream
+    /// records its pin with the head's usage at commit and with its final
+    /// usage at the end.
+    affinity: AffinityConfig,
+    session_id: Option<String>,
+    /// Milliseconds from the request's start to the first event that was not
+    /// an `Error`, once one has been captured.
+    ttft_ms: Option<u64>,
 }
 
 impl StreamContext {
@@ -2133,6 +2335,9 @@ impl StreamContext {
             ticket,
             credential_id,
             share: None,
+            affinity: AffinityConfig::default(),
+            session_id: None,
+            ttft_ms: None,
         }
     }
 
@@ -2198,6 +2403,15 @@ fn capture_lifecycle(ctx: &mut StreamContext, event: &CoreEvent) {
     if let Some(share) = &ctx.share {
         share.record(event);
     }
+    if ctx.ttft_ms.is_none() && !matches!(event, CoreEvent::Error { .. }) {
+        ctx.ttft_ms = Some(
+            ctx.start
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(u64::MAX),
+        );
+    }
     match event {
         CoreEvent::MessageStart { id: Some(id), .. } => {
             ctx.upstream_message_id = Some(id.clone());
@@ -2256,6 +2470,7 @@ fn record_stream_success(inner: &EngineInner, ctx: &StreamContext) {
                 .as_millis()
                 .try_into()
                 .unwrap_or(u64::MAX),
+            ttft_ms: ctx.ttft_ms,
             credential_id: ctx.credential_id.clone(),
             cache_hit: false,
         }));
@@ -2332,6 +2547,7 @@ fn build_core_event_stream(
     inner: Arc<EngineInner>,
     req: EngineRequest,
     plan: RoutePlan,
+    order: Vec<usize>,
     ticket: AdmissionTicket,
     first_byte_tx: tokio::sync::oneshot::Sender<FirstByteResult>,
     failure_recorded: Arc<AtomicBool>,
@@ -2360,7 +2576,7 @@ fn build_core_event_stream(
                     deadline: ladder_deadline(&inner, &plan, req.start),
                     seq: 0,
                     first_member: None,
-                    order: ordered_candidates(&inner, &plan, OffsetDateTime::now_utc()).await,
+                    order,
                     request_id: req.request_id.clone(),
                     current_credential: None,
                     plan,
@@ -2384,11 +2600,13 @@ fn build_core_event_stream(
                 }
             }
 
-            // Every candidate exhausted before commit.
+            // Every candidate exhausted before commit: wrap for the client
+            // unless a spent quota refused the ladder's only call.
             let last = stream.last_error.clone().unwrap_or_else(|| {
                 EngineError::Internal("retry ladder ended without attempting".to_owned())
             });
-            stop_with(&inner, &mut stream, last, true).await;
+            let wrap = !single_spent_call(&last, &stream.ladder.plan, stream.ladder.seq);
+            stop_with(&inner, &mut stream, last, wrap).await;
         }
         .instrument(stream_span),
     );
@@ -2464,6 +2682,16 @@ async fn commit_and_stream(
     let ladder = &mut stream.ladder;
     let member = committed.ctx.provider_name.clone();
     let head = std::mem::take(&mut committed.head);
+    // Only a head with events says when the first one came; an empty one
+    // means the hold budget ran out on an upstream still silent.
+    if !head.is_empty() {
+        crate::ordering::note_first_event(
+            inner,
+            &ladder.plan.route,
+            &member,
+            attempt_start.elapsed(),
+        );
+    }
     // The head's usage is captured before the guards see it: a rejected
     // prefix was still billed by the provider, so its settlement charges
     // what was reported (plan 05 step 6).
@@ -2492,12 +2720,16 @@ async fn commit_and_stream(
         stream.finish_stream(StreamEnd::Failed(error));
         return;
     }
-    // Same opt-in as the non-streaming path: only sticky pools pin.
-    if ladder.plan.affinity.sticky
-        && let Some(session) = &ladder.session_id
-    {
-        inner.affinity.pin(session, &member);
-    }
+    // Same opt-in as the non-streaming path: only sticky pools pin. The
+    // stream's end records its final usage over the head's.
+    pin_served(
+        inner,
+        &ladder.plan.affinity,
+        ladder.session_id.as_deref(),
+        &member,
+        committed.ctx.pending_usage.as_ref(),
+    )
+    .await;
     emit_attempt(
         inner,
         &AttemptRecord {
@@ -2576,7 +2808,7 @@ async fn stream_attempt(
         return false;
     };
     let member = candidate.target.provider_name.clone();
-    if let Err(error) = refuse_switch(inner, &stream.ladder, &member) {
+    if let Err(error) = refuse_switch(inner, &stream.ladder, &member).await {
         stop_with(inner, stream, error, false).await;
         return false;
     }
@@ -2689,7 +2921,7 @@ async fn stream_attempt(
             Ok(Ok(byte_stream)) => byte_stream,
             Ok(Err(error)) => {
                 let engine_error = map_provider_error(&error, attempt.passthrough);
-                if !pre_commit_failure(
+                match pre_commit_failure(
                     inner,
                     stream,
                     &member,
@@ -2699,25 +2931,28 @@ async fn stream_attempt(
                 )
                 .await
                 {
-                    return false;
+                    FailureMove::Retry => continue,
+                    FailureMove::Stop => return false,
+                    FailureMove::NextMember => break,
                 }
-                continue;
             }
             Err(engine_error) => {
                 // Same rule as the non-streaming ladder (fix brief 04-2): the
                 // deadline that ran out mid-attempt still writes its row
                 // through the failure path, then the loop's deadline check
                 // ends the ladder.
-                if !pre_commit_failure(
-                    inner,
-                    stream,
-                    &member,
-                    &engine_error,
-                    attempt_start,
-                    attempt_in_member,
-                )
-                .await
-                {
+                if matches!(
+                    pre_commit_failure(
+                        inner,
+                        stream,
+                        &member,
+                        &engine_error,
+                        attempt_start,
+                        attempt_in_member,
+                    )
+                    .await,
+                    FailureMove::Stop
+                ) {
                     return false;
                 }
                 continue;
@@ -2739,6 +2974,7 @@ async fn stream_attempt(
         .await
         {
             PreCommit::Retry => continue,
+            PreCommit::NextMember => break,
             PreCommit::Stop => return false,
             PreCommit::Committed(committed) => {
                 commit_and_stream(
@@ -2831,6 +3067,16 @@ struct CommittedStream {
     head: Vec<CoreEvent>,
 }
 
+/// How one pre-commit failure moves the ladder on.
+enum FailureMove {
+    /// The task must return: the failure was signalled and the ticket settled.
+    Stop,
+    /// Another attempt against the same member.
+    Retry,
+    /// Leave this member for the next one.
+    NextMember,
+}
+
 /// The buffered pre-commit phase's outcome.
 enum PreCommit {
     /// The stream is committed: the (possibly empty) head crosses the
@@ -2838,6 +3084,8 @@ enum PreCommit {
     Committed(Box<CommittedStream>),
     /// The attempt failed pre-commit and the ladder continues.
     Retry,
+    /// The attempt failed pre-commit and the ladder leaves this member.
+    NextMember,
     /// The task must return: cancelled, terminal or exhausted — the caller
     /// was signalled and the ticket settled inside.
     Stop,
@@ -3011,6 +3259,8 @@ async fn buffer_pre_commit(
     // The share joiners replay from (plan 06 step 2): the leader's events
     // are tapped as they are forwarded.
     ctx.share = stream_ladder.lead.as_ref().map(StreamLead::share);
+    ctx.affinity = ladder.plan.affinity.clone();
+    ctx.session_id = ladder.session_id.clone();
     let ladder_deadline = ladder.deadline;
     let hold_deadline =
         (!hold.is_zero()).then(|| tokio::time::Instant::from_std(Instant::now() + hold));
@@ -3112,7 +3362,7 @@ async fn failure_or_retry(
     attempt_start: Instant,
     attempt_in_member: u32,
 ) -> PreCommit {
-    if pre_commit_failure(
+    match pre_commit_failure(
         inner,
         stream_ladder,
         member,
@@ -3122,20 +3372,19 @@ async fn failure_or_retry(
     )
     .await
     {
-        PreCommit::Retry
-    } else {
-        PreCommit::Stop
+        FailureMove::Retry => PreCommit::Retry,
+        FailureMove::NextMember => PreCommit::NextMember,
+        FailureMove::Stop => PreCommit::Stop,
     }
 }
 
 /// Handles one pre-commit streaming failure inside the buffer phase:
-/// record it (row, cooldowns, feedback) and decide the next move. Returns
-/// `true` when the ladder continues with another attempt (the caller breaks
-/// the buffer loop and retries), `false` when the task must return — the
-/// terminal and exhausted cases signal the caller and settle here. The
-/// settles charge the prefix usage the caller stashed on the ladder, at the
-/// pricing of the attempt that reported it (a retried attempt may report
-/// its own; the last reported one is what settlement charges).
+/// record it (row, cooldowns, feedback) and decide the next move. `Stop`
+/// when the task must return — the terminal and exhausted cases signal the
+/// caller and settle here. The settles charge the prefix usage the caller
+/// stashed on the ladder, at the pricing of the attempt that reported it (a
+/// retried attempt may report its own; the last reported one is what
+/// settlement charges).
 async fn pre_commit_failure(
     inner: &Arc<EngineInner>,
     stream: &mut StreamLadder,
@@ -3143,7 +3392,7 @@ async fn pre_commit_failure(
     error: &EngineError,
     attempt_start: Instant,
     attempt_in_member: u32,
-) -> bool {
+) -> FailureMove {
     stream.last_error = Some(error.clone());
     let ladder = &mut stream.ladder;
     record_attempt_failure(inner, ladder, member, error, attempt_start).await;
@@ -3165,35 +3414,56 @@ async fn pre_commit_failure(
                     .and_then(|(_, cost)| cost.as_ref()),
             );
             stream.finish_stream(StreamEnd::Failed(final_error));
-            false
+            FailureMove::Stop
         }
         ErrorClass::Transient { retry_after } => {
-            if is_last_member_attempt && ladder.is_last_member(member) {
-                // Ladder exhausted (plan 04 step 12): wrap for the client.
-                let final_error = exhausted(inner, &ladder.plan, ladder.seq, error.clone()).await;
-                inner.metrics.record_failure();
-                signal_pre_stream_error(inner, stream, final_error.clone());
-                settle(
+            let attempts_left = !is_last_member_attempt;
+            let spent = quota_spent(error);
+            let untried_key = spent
+                && attempts_left
+                && another_key_available(
                     inner,
-                    &stream.ticket,
-                    false,
-                    stream.last_billed.as_ref().map(|(usage, _)| usage),
-                    stream
-                        .last_billed
-                        .as_ref()
-                        .and_then(|(_, cost)| cost.as_ref()),
-                );
-                stream.finish_stream(StreamEnd::Failed(final_error));
-                false
-            } else {
-                if !is_last_member_attempt {
-                    // Another attempt against the same member: honour the
-                    // advised wait, clamped to the deadline.
-                    let wait =
-                        next_wait(retry_after, ladder.plan.retry.backoff, ladder.remaining());
+                    member,
+                    ladder.current_credential.as_deref(),
+                    OffsetDateTime::now_utc(),
+                )
+                .await;
+            let wait = same_member_wait(
+                retry_after,
+                spent,
+                untried_key,
+                attempts_left,
+                ladder.plan.retry.backoff,
+                ladder.remaining(),
+            );
+            match wait {
+                Some(wait) => {
+                    // Another attempt against the same member: after the
+                    // advised wait, or after the backoff when a spent quota
+                    // leaves an untried key; clamped to the deadline.
                     tokio::time::sleep(wait).await;
+                    FailureMove::Retry
                 }
-                true
+                // Ladder exhausted (plan 04 step 12): wrap for the client.
+                None if !spent && is_last_member_attempt && ladder.is_last_member(member) => {
+                    let final_error =
+                        exhausted(inner, &ladder.plan, ladder.seq, error.clone()).await;
+                    inner.metrics.record_failure();
+                    signal_pre_stream_error(inner, stream, final_error.clone());
+                    settle(
+                        inner,
+                        &stream.ticket,
+                        false,
+                        stream.last_billed.as_ref().map(|(usage, _)| usage),
+                        stream
+                            .last_billed
+                            .as_ref()
+                            .and_then(|(_, cost)| cost.as_ref()),
+                    );
+                    stream.finish_stream(StreamEnd::Failed(final_error));
+                    FailureMove::Stop
+                }
+                None => FailureMove::NextMember,
             }
         }
     }
@@ -3425,6 +3695,18 @@ async fn stream_committed(
             );
         }
     }
+    // The final usage replaces the head's on the pin, on a clean end and on
+    // a failed one that reported usage.
+    if failure.is_none() || ctx.pending_usage.is_some() {
+        pin_served(
+            inner,
+            &ctx.affinity,
+            ctx.session_id.as_deref(),
+            &ctx.provider_name,
+            ctx.pending_usage.as_ref(),
+        )
+        .await;
+    }
     match failure {
         Some(error) => {
             ctx.settle(inner, false);
@@ -3482,6 +3764,8 @@ struct StreamReplay {
     /// drop otherwise (failures are not stored). An idempotent replay of
     /// stored events never carries one — its key already holds the outcome.
     idempotency: Option<IdempotencyClaim>,
+    /// Milliseconds from the request's start to the first event handed out.
+    ttft_ms: Option<u64>,
 }
 
 enum ReplayPhase {
@@ -3541,6 +3825,7 @@ impl StreamReplay {
                     .as_millis()
                     .try_into()
                     .unwrap_or(u64::MAX),
+                ttft_ms: self.ttft_ms,
                 credential_id: None,
                 cache_hit: true,
             }));
@@ -3642,7 +3927,19 @@ async fn replay_next(mut state: StreamReplay) -> Option<(CoreEvent, StreamReplay
         return None;
     };
     match events.next() {
-        Some(event) => Some((event, state)),
+        Some(event) => {
+            if state.ttft_ms.is_none() {
+                state.ttft_ms = Some(
+                    state
+                        .start
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .unwrap_or(u64::MAX),
+                );
+            }
+            Some((event, state))
+        }
         None => {
             state.record_terminal_row();
             state.phase = ReplayPhase::Done;
@@ -3688,6 +3985,7 @@ fn joined_stream(
                 failure: None,
                 recorded: false,
                 idempotency,
+                ttft_ms: None,
             },
             replay_next,
         )
@@ -3717,6 +4015,7 @@ fn replay_events_stream(
                 failure: None,
                 recorded: false,
                 idempotency: None,
+                ttft_ms: None,
             },
             replay_next,
         )
@@ -3728,12 +4027,18 @@ fn replay_events_stream(
 mod tests {
     use super::*;
 
-    fn upstream(status: u16, retry_after: Option<Duration>, auth_owner: AuthOwner) -> EngineError {
+    fn upstream(
+        status: u16,
+        retry_after: Option<Duration>,
+        quota_reset: Option<Duration>,
+        auth_owner: AuthOwner,
+    ) -> EngineError {
         EngineError::Upstream {
             status,
             body: String::new(),
             auth_owner,
             retry_after,
+            quota_reset,
         }
     }
 
@@ -3745,16 +4050,33 @@ mod tests {
         member_cooldown_applies(&class, error, feedback, another_key_available)
     }
 
+    /// The wait before the next attempt, as both ladders compute it.
+    fn next_attempt_wait(
+        error: &EngineError,
+        untried_key: bool,
+        attempts_left: bool,
+    ) -> Option<Duration> {
+        let spent = quota_spent(error);
+        same_member_wait(
+            error.retry_after(),
+            spent,
+            spent && untried_key,
+            attempts_left,
+            Duration::from_millis(10),
+            None,
+        )
+    }
+
     #[test]
     fn client_faults_never_cool_the_member() {
         for status in [400, 404, 413, 422] {
             assert!(
-                !cools_member(&upstream(status, None, AuthOwner::Operator), false),
+                !cools_member(&upstream(status, None, None, AuthOwner::Operator), false),
                 "a {status} is deterministic for this request, not a verdict on the member"
             );
         }
         assert!(
-            !cools_member(&upstream(401, None, AuthOwner::Client), false),
+            !cools_member(&upstream(401, None, None, AuthOwner::Client), false),
             "a rejected passthrough token is the client's to fix"
         );
     }
@@ -3762,7 +4084,7 @@ mod tests {
     #[test]
     fn upstream_faults_cool_the_member() {
         assert!(cools_member(
-            &upstream(500, None, AuthOwner::Operator),
+            &upstream(500, None, None, AuthOwner::Operator),
             true
         ));
         assert!(cools_member(
@@ -3770,19 +4092,19 @@ mod tests {
             true
         ));
         assert!(
-            cools_member(&upstream(429, None, AuthOwner::Operator), true),
+            cools_member(&upstream(429, None, None, AuthOwner::Operator), true),
             "a throttle without reset advice is not attributed to one key"
         );
         assert!(
             cools_member(
-                &upstream(503, Some(Duration::from_secs(5)), AuthOwner::Operator),
+                &upstream(503, Some(Duration::from_secs(5)), None, AuthOwner::Operator),
                 true
             ),
             "a 5xx with Retry-After is still the member's fault"
         );
         assert!(
             cools_member(
-                &upstream(429, Some(Duration::from_secs(5)), AuthOwner::Client),
+                &upstream(429, Some(Duration::from_secs(5)), None, AuthOwner::Client),
                 true
             ),
             "a throttled passthrough token cannot be pinned on one operator key"
@@ -3791,9 +4113,20 @@ mod tests {
 
     #[test]
     fn a_rejected_operator_key_cools_the_member_only_when_no_other_key_can_serve() {
-        let rejected = upstream(401, None, AuthOwner::Operator);
-        let throttled = upstream(429, Some(Duration::from_secs(30)), AuthOwner::Operator);
-        for error in [&rejected, &throttled] {
+        let rejected = upstream(401, None, None, AuthOwner::Operator);
+        let throttled = upstream(
+            429,
+            Some(Duration::from_secs(30)),
+            None,
+            AuthOwner::Operator,
+        );
+        let spent = upstream(
+            429,
+            None,
+            Some(Duration::from_secs(30)),
+            AuthOwner::Operator,
+        );
+        for error in [&rejected, &throttled, &spent] {
             assert!(
                 !cools_member(error, true),
                 "with a spare key the member keeps serving: {error:?}"
@@ -3801,6 +4134,76 @@ mod tests {
             assert!(
                 cools_member(error, false),
                 "with no spare key the member cannot serve: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_spent_quota_is_never_waited_for_and_a_headers_advice_is() {
+        let advised = Duration::from_secs(90);
+        let by_header = upstream(429, Some(advised), None, AuthOwner::Operator);
+        let by_body = upstream(429, None, Some(advised), AuthOwner::Operator);
+        assert_eq!(
+            next_attempt_wait(&by_header, false, true),
+            Some(advised),
+            "a header's advice is slept before the same member is tried again"
+        );
+        assert_eq!(
+            next_attempt_wait(&by_body, false, true),
+            None,
+            "a reset the body named is never slept: the ladder moves on"
+        );
+        assert_eq!(
+            next_attempt_wait(&by_body, true, true),
+            Some(Duration::from_millis(10)),
+            "with an untried key the member is tried again after the backoff"
+        );
+        assert_eq!(
+            next_attempt_wait(&by_header, true, false),
+            None,
+            "with no attempt left the ladder moves on"
+        );
+    }
+
+    fn cache_write_cost(total: i32, one_hour: Option<i32>, pricing: &ModelPricing) -> Cost {
+        let usage = Usage {
+            cache_creation_input_tokens: Some(total),
+            cache_creation_1h_input_tokens: one_hour,
+            provenance: UsageProvenance::ProviderReported,
+            ..Usage::default()
+        };
+        billed_cost(&usage, Some(pricing)).expect("provider-reported usage is priced")
+    }
+
+    /// Cache writes at $3 per million, and at $5 when `one_hour_price` is
+    /// set. Every product below is exact at six decimal places.
+    fn writes_at_5m_and_1h(one_hour_price: bool) -> ModelPricing {
+        ModelPricing {
+            cache_creation: Decimal::new(3, 6),
+            cache_creation_1h: one_hour_price.then(|| Decimal::new(5, 6)),
+            ..ModelPricing::default()
+        }
+    }
+
+    #[test]
+    fn the_1h_share_of_cache_writes_costs_the_1h_price_and_the_rest_the_5m_one() {
+        let four_5m = Decimal::new(12, 6);
+        let six_1h = Decimal::new(30, 6);
+        let ten_5m = Decimal::new(30, 6);
+        let cost = cache_write_cost(10, Some(6), &writes_at_5m_and_1h(true));
+        assert_eq!(cost.cache_creation, four_5m + six_1h);
+        assert_eq!(cost.total, cost.cache_creation, "nothing else was used");
+
+        assert_eq!(
+            cache_write_cost(10, Some(6), &writes_at_5m_and_1h(false)).cache_creation,
+            ten_5m,
+            "with no 1-hour price every write is an ordinary one"
+        );
+        for with_1h_price in [true, false] {
+            assert_eq!(
+                cache_write_cost(10, None, &writes_at_5m_and_1h(with_1h_price)).cache_creation,
+                ten_5m,
+                "a report with no split is priced whole, whatever the 1-hour price"
             );
         }
     }

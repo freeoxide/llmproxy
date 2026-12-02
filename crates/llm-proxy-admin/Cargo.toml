@@ -14,7 +14,9 @@ categories = ["web-programming::http-server"]
 workspace = true
 
 [dependencies]
+llm-proxy-api = { workspace = true }
 llm-proxy-core = { workspace = true }
+llm-proxy-engine = { workspace = true }
 llm-proxy-storage = { workspace = true, features = ["sqlite"] }
 
 argon2 = { workspace = true, features = ["rand_core"] }

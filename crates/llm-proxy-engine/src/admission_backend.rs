@@ -14,10 +14,12 @@
 //! never a float, matching the workspace's money rule.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use llm_proxy_core::WindowMetric;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use time::{Date, OffsetDateTime};
@@ -69,6 +71,279 @@ impl LeaseId {
     }
 }
 
+const SECONDS_PER_DAY: i64 = 86_400;
+const SECONDS_PER_HOUR: i64 = 3_600;
+
+fn usd(micro_usd: u64) -> String {
+    from_micro_usd(i64::try_from(micro_usd).unwrap_or(i64::MAX))
+        .normalize()
+        .to_string()
+}
+
+/// Which budget window a counter belongs to: its period or, for a cycle,
+/// the cycle's length in seconds. Windows with one [`LimitWindow`] and one
+/// scope share a set of counters, whatever each of them caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LimitWindow {
+    /// The UTC day, from 00:00.
+    Day,
+    /// The week, from Monday 00:00 UTC.
+    Week,
+    /// The calendar month, from the first day at 00:00 UTC.
+    Month,
+    /// A cycle of `seconds`, counted from the unix epoch: no anchor is
+    /// stored, so a restart cannot move it.
+    Cycle {
+        /// The cycle's length in seconds; never zero.
+        seconds: u64,
+    },
+}
+
+/// The window as the stores name it: `day`, `week`, `month` or
+/// `cycle-<seconds>`.
+impl std::fmt::Display for LimitWindow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Day => formatter.write_str("day"),
+            Self::Week => formatter.write_str("week"),
+            Self::Month => formatter.write_str("month"),
+            Self::Cycle { seconds } => write!(formatter, "cycle-{seconds}"),
+        }
+    }
+}
+
+/// One period of a [`LimitWindow`]: when it began and when the next one
+/// begins, as unix seconds. `start` is inclusive and `end` exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowBucket {
+    /// Unix seconds at which the bucket began.
+    pub start: i64,
+    /// Unix seconds at which the next bucket begins.
+    pub end: i64,
+}
+
+impl LimitWindow {
+    /// The bucket that holds `now` (unix seconds). Calendar periods start
+    /// at 00:00 UTC; a cycle at a multiple of its length. `None` only for an
+    /// instant the calendar cannot represent.
+    #[must_use]
+    pub fn bucket_containing(self, now: i64) -> Option<WindowBucket> {
+        if let Self::Cycle { seconds } = self {
+            let seconds = i64::try_from(seconds).ok().filter(|seconds| *seconds > 0)?;
+            let start = now.div_euclid(seconds).checked_mul(seconds)?;
+            return Some(WindowBucket {
+                start,
+                end: start.checked_add(seconds)?,
+            });
+        }
+        let date = OffsetDateTime::from_unix_timestamp(now).ok()?.date();
+        let (first, length) = match self {
+            Self::Day => (date, SECONDS_PER_DAY),
+            Self::Week => {
+                // `Date::prev_occurrence` is strictly earlier: on a Monday
+                // it would answer the week before.
+                let since_monday = i64::from(date.weekday().number_from_monday()) - 1;
+                (
+                    date.checked_sub(time::Duration::days(since_monday))?,
+                    7 * SECONDS_PER_DAY,
+                )
+            }
+            Self::Month => (
+                Date::from_calendar_date(date.year(), date.month(), 1).ok()?,
+                i64::from(date.month().length(date.year())) * SECONDS_PER_DAY,
+            ),
+            Self::Cycle { .. } => return None,
+        };
+        let start = first.midnight().assume_utc().unix_timestamp();
+        Some(WindowBucket {
+            start,
+            end: start.checked_add(length)?,
+        })
+    }
+
+    /// The window a store named with its [`Display`](Self) form; `None`
+    /// for any other name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "day" => Some(Self::Day),
+            "week" => Some(Self::Week),
+            "month" => Some(Self::Month),
+            other => other
+                .strip_prefix("cycle-")
+                .and_then(|seconds| seconds.parse().ok())
+                .filter(|seconds: &u64| *seconds > 0)
+                .map(|seconds| Self::Cycle { seconds }),
+        }
+    }
+
+    /// The window as a refusal names it: `day`, `week`, `month`,
+    /// `5-hour cycle`, `3-day cycle`.
+    #[must_use]
+    pub fn describe(self) -> String {
+        match self {
+            Self::Day => "day".to_owned(),
+            Self::Week => "week".to_owned(),
+            Self::Month => "month".to_owned(),
+            Self::Cycle { seconds } => {
+                let length = i64::try_from(seconds).unwrap_or(i64::MAX);
+                if length % SECONDS_PER_DAY == 0 {
+                    format!("{}-day cycle", length / SECONDS_PER_DAY)
+                } else if length % SECONDS_PER_HOUR == 0 {
+                    format!("{}-hour cycle", length / SECONDS_PER_HOUR)
+                } else {
+                    format!("{seconds}-second cycle")
+                }
+            }
+        }
+    }
+}
+
+impl WindowBucket {
+    /// Seconds from `now` until the next bucket begins; at least 1, so a
+    /// client is never told to retry at once.
+    #[must_use]
+    pub fn until_end(self, now: i64) -> Duration {
+        Duration::from_secs(u64::try_from(self.end.saturating_sub(now).max(1)).unwrap_or(u64::MAX))
+    }
+
+    /// How long the bucket lasts: the lifetime every store gives its
+    /// counters, before its own settlement grace.
+    #[must_use]
+    pub fn len_secs(self) -> u64 {
+        u64::try_from(self.end.saturating_sub(self.start)).unwrap_or(u64::MAX)
+    }
+}
+
+/// The error for an instant no calendar can represent: a request whose
+/// window cannot be placed is refused rather than admitted uncounted.
+pub(crate) fn unplaced_window(window: LimitWindow) -> EngineError {
+    EngineError::Internal(format!(
+        "the current {} window cannot be placed on the calendar",
+        window.describe()
+    ))
+}
+
+/// One budget window a reservation is held in. `reserved` and `max` are in
+/// the metric's unit: requests, tokens, or micro-USD for cost.
+#[derive(Debug, Clone)]
+pub struct WindowDemand {
+    /// Which window, shared by every window of this period and scope.
+    pub window: LimitWindow,
+    /// The model globs the window counts, joined by commas; empty for the
+    /// whole key.
+    pub scope: Arc<str>,
+    /// What the window caps.
+    pub metric: WindowMetric,
+    /// The cap per bucket, in the metric's unit.
+    pub max: u64,
+    /// What this request takes from the window: 1 for requests, the token
+    /// estimate for tokens, the estimated cost for cost.
+    pub reserved: u64,
+}
+
+/// What a window's bucket holds at a check: completed work and what
+/// in-flight requests have reserved, in the window's unit. A store that
+/// keeps tokens in one counter reports their sum as `used`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowLoad {
+    /// Completed work: requests, tokens, or micro-USD spent.
+    pub used: u64,
+    /// Reserved by in-flight requests.
+    pub reserved: u64,
+}
+
+impl WindowLoad {
+    /// The load of micro-USD counters, clamped at zero: a refund never
+    /// takes a counter below nothing.
+    pub fn money(spent: MicroUsd, reserved: MicroUsd) -> Self {
+        Self {
+            used: u64::try_from(spent.max(0)).unwrap_or(0),
+            reserved: u64::try_from(reserved.max(0)).unwrap_or(0),
+        }
+    }
+}
+
+/// What a budget window's bucket already holds when the backend starts:
+/// what an earlier process recorded for it. Nothing is reserved in it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowUsage {
+    /// Requests admitted into the bucket.
+    pub requests: u64,
+    /// Tokens those requests reported.
+    pub tokens: u64,
+    /// What those requests were charged.
+    pub spent_usd: MicroUsd,
+}
+
+impl WindowDemand {
+    /// The bucket of this window that holds `now` (unix seconds). A request
+    /// whose window cannot be placed on the calendar is refused, never
+    /// admitted uncounted.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Internal`] when no calendar can represent `now`.
+    pub fn bucket_at(&self, now: i64) -> Result<WindowBucket, EngineError> {
+        self.window
+            .bucket_containing(now)
+            .ok_or_else(|| unplaced_window(self.window))
+    }
+
+    /// Whether a request holding `reserved` would take the bucket past the
+    /// cap, on top of `load`.
+    #[must_use]
+    pub fn is_exhausted_by(&self, load: WindowLoad) -> bool {
+        load.used
+            .saturating_add(load.reserved)
+            .saturating_add(self.reserved)
+            > self.max
+    }
+
+    /// The refusal of a request that would take the window past its cap:
+    /// 429 for requests and tokens, 402 for cost. It names the window and
+    /// advises waiting until the bucket ends.
+    pub fn exhausted(&self, bucket: WindowBucket, now: i64, load: WindowLoad) -> EngineError {
+        let scope = if self.scope.is_empty() {
+            String::new()
+        } else {
+            format!(" on {}", self.scope)
+        };
+        let window = self.window.describe();
+        let retry_after = Some(bucket.until_end(now));
+        match self.metric {
+            WindowMetric::Requests => EngineError::RateLimited {
+                message: format!(
+                    "requests limit {} per {window}{scope} reached for this key",
+                    self.max
+                ),
+                retry_after,
+            },
+            WindowMetric::Tokens => EngineError::RateLimited {
+                message: format!(
+                    "tokens limit {} per {window}{scope} would be exceeded for this key \
+                     (held {}, this request {})",
+                    self.max,
+                    load.used.saturating_add(load.reserved),
+                    self.reserved
+                ),
+                retry_after,
+            },
+            WindowMetric::Cost => EngineError::BudgetExhausted {
+                message: format!(
+                    "cost limit {} USD per {window}{scope} would be exceeded for this key \
+                     (spent {} USD, reserved in flight {} USD, this request {} USD)",
+                    usd(self.max),
+                    usd(load.used),
+                    usd(load.reserved),
+                    usd(self.reserved),
+                ),
+                retry_after,
+            },
+        }
+    }
+}
+
 /// What one reservation asks a backend to enforce and record, atomically:
 /// every check and every counter mutation in [`AdmissionBackend::admit`]
 /// happens as one unit, so concurrent reservations cannot overspend a
@@ -91,10 +366,13 @@ pub struct ReservationDemand<'a> {
     pub rpd: Option<u64>,
     /// The key's daily spend budget, in micro-USD, when it carries one.
     pub budget_usd_per_day: Option<MicroUsd>,
-    /// The reservation's USD estimate in micro-USD. `Some` only when the
-    /// key carries a budget (that is what makes it demand-able); the
+    /// The reservation's USD estimate in micro-USD: `Some` when the key
+    /// carries a daily budget or a cost window counts the request. Only the
+    /// daily budget takes it from here, and only when
+    /// [`budget_usd_per_day`](Self::budget_usd_per_day) is `Some`: the
     /// backend must refuse when `spent + reserved + estimate` would exceed
-    /// the budget.
+    /// that budget. A cost window takes it from the window's own
+    /// [`reserved`](WindowDemand::reserved).
     pub estimate_usd: Option<MicroUsd>,
     /// Tokens to reserve against the tpm window (input estimate plus
     /// `max_tokens`).
@@ -103,6 +381,12 @@ pub struct ReservationDemand<'a> {
     pub member_cap: Option<u32>,
     /// The member's per-model in-flight cap, when configured.
     pub model_cap: Option<u32>,
+    /// The key's budget windows this request is held in, in configured
+    /// order: each is checked, and each holds its `reserved` amount until
+    /// settlement. Empty for a key that carries none or names no model they
+    /// count. At most one per window, scope and metric: windows configured
+    /// alike share a counter and would reserve twice over.
+    pub windows: &'a [WindowDemand],
 }
 
 impl ReservationDemand<'_> {
@@ -115,6 +399,7 @@ impl ReservationDemand<'_> {
             || self.tpm.is_some()
             || self.rpd.is_some()
             || self.budget_usd_per_day.is_some()
+            || !self.windows.is_empty()
     }
 }
 
@@ -126,11 +411,13 @@ pub struct Settlement {
     /// Whether the request completed.
     pub succeeded: bool,
     /// The provider-reported total token count, when the attempt produced
-    /// usage; charged into the minute window the reservation was made in.
+    /// usage; charged into the minute window the reservation was made in
+    /// and into the bucket of each tokens window current at settlement.
     pub usage_tokens: Option<u64>,
     /// What the provider billed, in micro-USD, when a cost was computable;
-    /// charged to the day's spend. `None` means unpriced or failed-before-
-    /// cost: the reservation release alone is the refund.
+    /// charged to the day's spend and into the bucket of each cost window
+    /// current at settlement. `None` means unpriced or failed-before-cost:
+    /// the reservation release alone is the refund.
     pub charged_usd: Option<MicroUsd>,
 }
 
@@ -151,14 +438,18 @@ pub trait AdmissionBackend: std::fmt::Debug + Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`EngineError::RateLimited`] when an rpm/tpm/rpd window is full,
-    /// [`EngineError::BudgetExhausted`] when the daily budget would be
-    /// overspent, [`EngineError::Overloaded`] when an in-flight cap is
-    /// saturated — the same refusals the in-process backend answers with.
+    /// [`EngineError::RateLimited`] when an rpm/tpm/rpd window or a
+    /// requests/tokens budget window is full, [`EngineError::BudgetExhausted`]
+    /// when the daily budget or a cost window would be overspent, and
+    /// [`EngineError::Overloaded`] when an in-flight cap is saturated. A
+    /// refusal leaves none of the other counters moved.
     async fn admit(&self, demand: &ReservationDemand<'_>) -> Result<LeaseId, EngineError>;
 
     /// Release the reservation and charge the outcome. Called exactly once
-    /// per successful `admit`; an unknown lease is logged and ignored.
+    /// per successful `admit`; an unknown lease is logged and ignored. Each
+    /// budget window's hold is released into the bucket it was made in and
+    /// what the request actually used is charged to the bucket current at
+    /// settlement, so nothing is dropped at a boundary.
     fn settle(&self, lease: &LeaseId, settlement: &Settlement);
 
     /// Move the reservation's in-flight slot to `member`/`model` (failover):
@@ -211,10 +502,56 @@ struct DayWindow {
     reserved: MicroUsd,
 }
 
+/// Counters of one budget window and scope, for the bucket they were taken
+/// in. `tokens` counts tokens and `money` micro-USD; each holds what
+/// completed and what in-flight requests reserved.
+#[derive(Debug)]
+struct WindowCounters {
+    bucket: WindowBucket,
+    requests: u64,
+    tokens: WindowLoad,
+    money: WindowLoad,
+}
+
+impl WindowCounters {
+    fn fresh(bucket: WindowBucket) -> Self {
+        Self {
+            bucket,
+            requests: 0,
+            tokens: WindowLoad::default(),
+            money: WindowLoad::default(),
+        }
+    }
+
+    fn load(&self, metric: WindowMetric) -> WindowLoad {
+        match metric {
+            WindowMetric::Requests => WindowLoad {
+                used: self.requests,
+                reserved: 0,
+            },
+            WindowMetric::Tokens => self.tokens,
+            WindowMetric::Cost => self.money,
+        }
+    }
+}
+
+/// What one reservation holds in one budget window: only the metrics that
+/// settlement releases or charges.
+#[derive(Debug)]
+struct WindowHold {
+    window: LimitWindow,
+    scope: Arc<str>,
+    bucket: WindowBucket,
+    metric: WindowMetric,
+    reserved: u64,
+}
+
 #[derive(Debug)]
 struct KeyState {
     minute: MinuteWindow,
     day: DayWindow,
+    /// By window and scope (empty for the whole key).
+    windows: HashMap<(LimitWindow, Arc<str>), WindowCounters>,
 }
 
 impl KeyState {
@@ -230,6 +567,7 @@ impl KeyState {
                 spent: 0,
                 reserved: 0,
             },
+            windows: HashMap::new(),
         }
     }
 
@@ -250,6 +588,72 @@ impl KeyState {
                 reserved: 0,
             };
         }
+        let now = now.unix_timestamp();
+        self.windows
+            .retain(|_, counters| counters.bucket.start <= now && now < counters.bucket.end);
+    }
+
+    /// The counters of one window and scope in `bucket`: a bucket that has
+    /// ended starts empty.
+    fn window_at(
+        &mut self,
+        window: LimitWindow,
+        scope: &Arc<str>,
+        bucket: WindowBucket,
+    ) -> &mut WindowCounters {
+        match self.windows.entry((window, Arc::clone(scope))) {
+            Entry::Occupied(entry) if entry.get().bucket == bucket => entry.into_mut(),
+            Entry::Occupied(mut entry) => {
+                entry.insert(WindowCounters::fresh(bucket));
+                entry.into_mut()
+            }
+            Entry::Vacant(entry) => entry.insert(WindowCounters::fresh(bucket)),
+        }
+    }
+
+    /// Settles one hold: it is released into the bucket it was made in, if
+    /// that bucket is still current, and what the request used is charged
+    /// to the bucket current at settlement.
+    fn settle_window(
+        &mut self,
+        hold: &WindowHold,
+        now_bucket: WindowBucket,
+        usage_tokens: Option<u64>,
+        charged_usd: Option<MicroUsd>,
+    ) {
+        if let Some(counters) = self
+            .windows
+            .get_mut(&(hold.window, Arc::clone(&hold.scope)))
+            && counters.bucket == hold.bucket
+        {
+            match hold.metric {
+                WindowMetric::Tokens => {
+                    counters.tokens.reserved =
+                        counters.tokens.reserved.saturating_sub(hold.reserved);
+                }
+                WindowMetric::Cost => {
+                    counters.money.reserved = counters.money.reserved.saturating_sub(hold.reserved);
+                }
+                WindowMetric::Requests => {}
+            }
+        }
+        let counters = self.window_at(hold.window, &hold.scope, now_bucket);
+        match hold.metric {
+            WindowMetric::Tokens => {
+                if let Some(tokens) = usage_tokens {
+                    counters.tokens.used = counters.tokens.used.saturating_add(tokens);
+                }
+            }
+            WindowMetric::Cost => {
+                if let Some(charged) = charged_usd {
+                    counters.money.used = counters
+                        .money
+                        .used
+                        .saturating_add(u64::try_from(charged.max(0)).unwrap_or(0));
+                }
+            }
+            WindowMetric::Requests => {}
+        }
     }
 }
 
@@ -266,6 +670,7 @@ struct Lease {
     reserved_usd: MicroUsd,
     holds_member_slot: bool,
     holds_model_slot: bool,
+    window_holds: Vec<WindowHold>,
 }
 
 #[derive(Debug, Default)]
@@ -279,7 +684,10 @@ struct State {
 /// The default [`AdmissionBackend`]: every counter in one process, behind
 /// one `Mutex`, so a reservation is atomic across all four rules. This is
 /// exactly the admission state the proxy kept before the replica stores
-/// existed; a single node runs on it with no external services.
+/// existed; a single node runs on it with no external services. Its budget
+/// windows are rebuilt from the usage ledger at startup by
+/// [`seed_windows`](crate::seed_windows), since a restart would otherwise
+/// start them empty.
 #[derive(Debug, Default)]
 pub struct MemoryAdmissionBackend {
     state: std::sync::Mutex<State>,
@@ -316,6 +724,39 @@ impl MemoryAdmissionBackend {
         key.roll(now);
         key.day.requests = requests;
         key.day.spent = spent;
+    }
+
+    /// Starts the bucket `bucket` of one budget window at `usage`, what an
+    /// earlier process recorded for it, with nothing reserved in it. For a
+    /// backend that has not served yet; it replaces whatever the bucket
+    /// held.
+    pub fn seed_window(
+        &self,
+        caller: &str,
+        window: LimitWindow,
+        scope: &str,
+        bucket: WindowBucket,
+        usage: WindowUsage,
+    ) {
+        let mut state = self.lock();
+        let started = OffsetDateTime::from_unix_timestamp(bucket.start)
+            .unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let key = state
+            .keys
+            .entry(caller.to_owned())
+            .or_insert_with(|| KeyState::fresh(started));
+        key.windows.insert(
+            (window, Arc::from(scope)),
+            WindowCounters {
+                bucket,
+                requests: usage.requests,
+                tokens: WindowLoad {
+                    used: usage.tokens,
+                    reserved: 0,
+                },
+                money: WindowLoad::money(usage.spent_usd, 0),
+            },
+        );
     }
 }
 
@@ -358,6 +799,7 @@ impl AdmissionBackend for MemoryAdmissionBackend {
     )]
     async fn admit(&self, demand: &ReservationDemand<'_>) -> Result<LeaseId, EngineError> {
         let now = demand.now;
+        let now_unix = now.unix_timestamp();
         let mut state = self.lock();
         let State {
             keys,
@@ -365,6 +807,10 @@ impl AdmissionBackend for MemoryAdmissionBackend {
             inflight_members,
             inflight_models,
         } = &mut *state;
+        let mut window_buckets = Vec::with_capacity(demand.windows.len());
+        for window in demand.windows {
+            window_buckets.push((window.clone(), window.bucket_at(now_unix)?));
+        }
 
         if demand.tracks_caller() {
             let key = keys
@@ -418,6 +864,15 @@ impl AdmissionBackend for MemoryAdmissionBackend {
                     });
                 }
             }
+            // Budget windows, in configured order: the first that would be
+            // exceeded names the refusal.
+            for (window, bucket) in &window_buckets {
+                let counters = key.window_at(window.window, &window.scope, *bucket);
+                let load = counters.load(window.metric);
+                if window.is_exhausted_by(load) {
+                    return Err(window.exhausted(*bucket, now_unix, load));
+                }
+            }
         }
 
         // Concurrency caps on the member and its model.
@@ -446,6 +901,7 @@ impl AdmissionBackend for MemoryAdmissionBackend {
             reserved_usd: 0,
             holds_member_slot: demand.member_cap.is_some(),
             holds_model_slot: demand.model_cap.is_some(),
+            window_holds: Vec::new(),
         };
         if demand.tracks_caller()
             && let Some(key) = keys.get_mut(demand.caller)
@@ -457,9 +913,32 @@ impl AdmissionBackend for MemoryAdmissionBackend {
                 .reserved_tokens
                 .saturating_add(demand.reserved_tokens);
             lease.reserved_tokens = demand.reserved_tokens;
-            if let Some(estimate) = demand.estimate_usd {
+            if let (Some(_), Some(estimate)) = (demand.budget_usd_per_day, demand.estimate_usd) {
                 key.day.reserved = key.day.reserved.saturating_add(estimate);
                 lease.reserved_usd = estimate;
+            }
+            for (window, bucket) in window_buckets {
+                let counters = key.window_at(window.window, &window.scope, bucket);
+                match window.metric {
+                    WindowMetric::Requests => counters.requests += 1,
+                    WindowMetric::Tokens => {
+                        counters.tokens.reserved =
+                            counters.tokens.reserved.saturating_add(window.reserved);
+                    }
+                    WindowMetric::Cost => {
+                        counters.money.reserved =
+                            counters.money.reserved.saturating_add(window.reserved);
+                    }
+                }
+                if window.metric != WindowMetric::Requests {
+                    lease.window_holds.push(WindowHold {
+                        window: window.window,
+                        scope: Arc::clone(&window.scope),
+                        bucket,
+                        metric: window.metric,
+                        reserved: window.reserved,
+                    });
+                }
             }
         }
         if lease.holds_member_slot {
@@ -528,6 +1007,22 @@ impl AdmissionBackend for MemoryAdmissionBackend {
         }
         if let Some(charged) = settlement.charged_usd {
             key.day.spent = key.day.spent.saturating_add(charged);
+        }
+        for hold in &lease_record.window_holds {
+            match hold.window.bucket_containing(now.unix_timestamp()) {
+                Some(bucket) => key.settle_window(
+                    hold,
+                    bucket,
+                    settlement.usage_tokens,
+                    settlement.charged_usd,
+                ),
+                None => tracing::warn!(
+                    window = %hold.window,
+                    caller = %lease_record.caller,
+                    "admission settle: the bucket current now cannot be placed on the calendar; \
+                     the hold is released and the usage is not charged to its window"
+                ),
+            }
         }
     }
 

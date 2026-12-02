@@ -38,16 +38,20 @@ use chat::{handle_bare_chat_completions, handle_chat_completions};
 #[cfg(feature = "endpoint-families")]
 use families::{
     FAMILY_AUDIO_SPEECH, FAMILY_AUDIO_TRANSCRIPTIONS, FAMILY_BATCHES, FAMILY_EMBEDDINGS,
-    FAMILY_FILES, FAMILY_IMAGES_GENERATIONS, FAMILY_RERANK, FamilySpec, handle_family,
-    handle_family_resource,
+    FAMILY_FILES, FAMILY_IMAGES_GENERATIONS, FAMILY_NATIVE, FAMILY_RERANK, FamilySpec,
+    handle_family, handle_family_resource,
 };
 use gemini_generate::handle_generate_content;
 use health::{health, ready, version};
 use llm_proxy_core::{family_max_body_bytes, family_request_timeout};
 use messages::{handle_bare_messages, handle_messages};
-use models::handle_models;
-use ollama::{handle_ollama_chat, handle_ollama_generate, handle_ollama_tags};
-use responses::handle_responses;
+use models::{handle_bare_models, handle_models};
+use ollama::{
+    handle_ollama_chat, handle_ollama_generate, handle_ollama_show, handle_ollama_tags,
+    handle_ollama_version, handle_root_ollama_chat, handle_root_ollama_generate,
+    handle_root_ollama_tags,
+};
+use responses::{handle_bare_responses, handle_responses};
 use token_count::count_tokens;
 
 /// Endpoint families (audit conflict 16): admission, routing and accounting
@@ -69,8 +73,10 @@ fn family(spec: FamilySpec) -> axum::Extension<FamilySpec> {
 const NOT_FOUND_BODY_DRAIN_LIMIT: usize = 1024;
 
 /// Build the full HTTP router: `/health`, `/ready`, `/version`, provider API
-/// routes under `/providers/{provider}/v1/*`, and the 404/405 fallbacks. The
-/// admin `/usage` surface merges in only under the `admin_on_main_listener` opt-in.
+/// routes under `/providers/{provider}/v1/*`, the opt-in root Ollama API
+/// (`[server.ollama]`), and the 404/405 fallbacks. The admin `/usage`
+/// queries merge in only under the `admin_on_main_listener` opt-in, without
+/// the route that writes.
 pub fn router(state: AppState) -> Router {
     let id_gen = Arc::clone(&state.request_id_gen);
     let trace = TraceLayer::new_for_http().make_span_with(make_request_span);
@@ -96,7 +102,7 @@ pub fn router(state: AppState) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed);
     let usage_on_main = match (
-        crate::admin_router(&state),
+        crate::read_only_admin_router(&state),
         state.app_config.server.admin_on_main_listener,
     ) {
         (Some(usage), true) => Some(usage),
@@ -128,7 +134,7 @@ pub fn router(state: AppState) -> Router {
 
 /// The provider-scoped API surface: every client dialect's route, each under
 /// its endpoint family's admission chain, plus the opt-in bare `/v1/*` routes
-/// (plan 04 step 11).
+/// (plan 04 step 11) and the opt-in root Ollama API (`[server.ollama]`).
 #[expect(
     clippy::too_many_lines,
     reason = "a route table with one block per endpoint family; the family loops below replaced a longer unrolled list"
@@ -224,36 +230,37 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
     #[cfg(feature = "endpoint-families")]
     {
         use axum::routing::{MethodFilter, on};
+        use families::FamilyBody;
         use llm_proxy_core::ProviderRouteKind as Kind;
         let create = MethodFilter::POST;
         let list_or_create = MethodFilter::GET.or(MethodFilter::POST);
-        // (path, route kind, JSON request body, family name, methods)
-        for (path, kind, json, family_name, methods) in [
+        // (path, route kind, request body treatment, family name, methods)
+        for (path, kind, body, family_name, methods) in [
             (
                 "/providers/{provider}/v1/embeddings",
                 Kind::Embeddings,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_EMBEDDINGS,
                 create,
             ),
             (
                 "/providers/{provider}/v1/rerank",
                 Kind::Rerank,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_RERANK,
                 create,
             ),
             (
                 "/providers/{provider}/v1/images/generations",
                 Kind::ImagesGenerations,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_IMAGES_GENERATIONS,
                 create,
             ),
             (
                 "/providers/{provider}/v1/audio/transcriptions",
                 Kind::AudioTranscriptions,
-                false,
+                FamilyBody::Verbatim,
                 FAMILY_AUDIO_TRANSCRIPTIONS,
                 create,
             ),
@@ -261,7 +268,7 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
             (
                 "/providers/{provider}/v1/audio/speech",
                 Kind::AudioSpeech,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_AUDIO_SPEECH,
                 create,
             ),
@@ -269,14 +276,14 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
             (
                 "/providers/{provider}/v1/files",
                 Kind::Files,
-                false,
+                FamilyBody::Verbatim,
                 FAMILY_FILES,
                 list_or_create,
             ),
             (
                 "/providers/{provider}/v1/files/{*resource}",
                 Kind::Files,
-                false,
+                FamilyBody::Verbatim,
                 FAMILY_FILES,
                 MethodFilter::GET.or(MethodFilter::DELETE),
             ),
@@ -284,14 +291,14 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
             (
                 "/providers/{provider}/v1/batches",
                 Kind::Batches,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_BATCHES,
                 list_or_create,
             ),
             (
                 "/providers/{provider}/v1/batches/{*resource}",
                 Kind::Batches,
-                true,
+                FamilyBody::Aliased,
                 FAMILY_BATCHES,
                 list_or_create,
             ),
@@ -304,10 +311,33 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
             api = api.merge(
                 Router::new()
                     .route(path, route)
-                    .route_layer(family(FamilySpec { kind, json }))
+                    .route_layer(family(FamilySpec { kind, body }))
                     .layer(admission(family_name)),
             );
         }
+
+        // The native route (plan 14): a provider's own API, below the base
+        // URL of the adapter its `native` route maps. Mounted once like the
+        // families; a provider that does not map it answers 404.
+        api = api.merge(
+            Router::new()
+                .route(
+                    "/providers/{provider}/native/{*resource}",
+                    on(
+                        MethodFilter::GET
+                            .or(MethodFilter::POST)
+                            .or(MethodFilter::PUT)
+                            .or(MethodFilter::PATCH)
+                            .or(MethodFilter::DELETE),
+                        handle_family_resource,
+                    ),
+                )
+                .route_layer(family(FamilySpec {
+                    kind: Kind::Native,
+                    body: FamilyBody::VerbatimWithModel,
+                }))
+                .layer(admission(FAMILY_NATIVE)),
+        );
     }
 
     // Bare `/v1/*` is off by default (plan 04 step 11): with it off, those
@@ -320,7 +350,33 @@ fn provider_api_router(state: &AppState) -> Router<AppState> {
         let bare_chat = Router::new()
             .route("/v1/chat/completions", post(handle_bare_chat_completions))
             .layer(admission(FAMILY_CHAT_COMPLETIONS));
-        api = api.merge(bare_messages).merge(bare_chat);
+        let bare_models = Router::new()
+            .route("/v1/models", get(handle_bare_models))
+            .layer(admission(FAMILY_MODELS));
+        let bare_responses = Router::new()
+            .route("/v1/responses", post(handle_bare_responses))
+            .layer(admission(FAMILY_RESPONSES));
+        api = api
+            .merge(bare_messages)
+            .merge(bare_chat)
+            .merge(bare_models)
+            .merge(bare_responses);
+    }
+
+    // The Ollama server API at the root, for clients that accept nothing
+    // else: off by default, so those paths fall through to the 404 fallback;
+    // on, one configured provider or pool answers them.
+    if config.ollama.enabled {
+        let ollama_models = Router::new()
+            .route("/api/version", get(handle_ollama_version))
+            .route("/api/tags", get(handle_root_ollama_tags))
+            .layer(admission(FAMILY_MODELS));
+        let ollama_api = Router::new()
+            .route("/api/show", post(handle_ollama_show))
+            .route("/api/chat", post(handle_root_ollama_chat))
+            .route("/api/generate", post(handle_root_ollama_generate))
+            .layer(admission(FAMILY_OLLAMA));
+        api = api.merge(ollama_models).merge(ollama_api);
     }
     api
 }
@@ -495,7 +551,8 @@ async fn normalize_error_responses(
     rewritten
 }
 /// Path prefixes of the non-chat OpenAI-dialect endpoint families
-/// (plan 09 step 7, plus the completions/moderations text families).
+/// (plan 09 step 7, plus the completions/moderations text families), and
+/// of the native route, whose handler renders its errors in that shape.
 const OPENAI_FAMILY_PATHS: &[&str] = &[
     "/v1/completions",
     "/v1/moderations",
@@ -505,9 +562,23 @@ const OPENAI_FAMILY_PATHS: &[&str] = &[
     "/v1/images/",
     "/v1/files",
     "/v1/batches",
+    "/native/",
 ];
 
+/// The route path after an optional `/providers/{provider}` prefix, so a
+/// provider named `native` or `api` cannot hijack dialect classification.
+fn dialect_path(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix("/providers/")
+        && let Some(slash) = rest.find('/')
+        && let Some(tail) = rest.get(slash..)
+    {
+        return tail;
+    }
+    path
+}
+
 fn protocol_for_path(path: &str) -> error_response::ClientProtocol {
+    let route = dialect_path(path);
     // The dialect of the path decides the error body shape for layer-level
     // failures (auth, limits, 404/405) that never reach a route handler.
     // Everything under a `chat` segment is OpenAI-shaped, including unknown
@@ -515,19 +586,19 @@ fn protocol_for_path(path: &str) -> error_response::ClientProtocol {
     // has no single inbound client protocol — its listing body is an
     // OpenAI+Anthropic superset and the handler already answers OpenAI-shaped
     // errors — so its layer failures are OpenAI-shaped too (remodel plan).
-    if path.contains("/v1/chat/")
-        || path.ends_with("/v1/chat")
-        || path.ends_with("/v1/models")
+    if route.starts_with("/v1/chat/")
+        || route.ends_with("/v1/chat")
+        || route.ends_with("/v1/models")
         || OPENAI_FAMILY_PATHS
             .iter()
-            .any(|prefix| path.contains(prefix))
+            .any(|prefix| route.starts_with(prefix))
     {
         error_response::ClientProtocol::OpenAiChat
-    } else if path.contains("/v1/responses") {
+    } else if route.starts_with("/v1/responses") {
         error_response::ClientProtocol::OpenAiResponses
-    } else if path.contains("/v1beta/") {
+    } else if route.starts_with("/v1beta/") {
         error_response::ClientProtocol::Gemini
-    } else if path.contains("/api/") {
+    } else if route.starts_with("/api/") {
         error_response::ClientProtocol::Ollama
     } else {
         error_response::ClientProtocol::Anthropic
@@ -583,7 +654,41 @@ async fn method_not_allowed(State(state): State<AppState>, req: Request) -> impl
 
 #[cfg(test)]
 mod tests {
+    use super::error_response::ClientProtocol;
     use super::{cors_layer_for, error_response, protocol_for_path};
+
+    #[test]
+    fn a_provider_named_native_keeps_each_dialects_error_shape() {
+        assert_eq!(
+            protocol_for_path("/providers/native/v1/messages"),
+            ClientProtocol::Anthropic
+        );
+        assert_eq!(
+            protocol_for_path("/providers/native/v1/responses"),
+            ClientProtocol::OpenAiResponses
+        );
+        assert_eq!(
+            protocol_for_path("/providers/native/v1beta/models/gemini:generateContent"),
+            ClientProtocol::Gemini
+        );
+        assert_eq!(
+            protocol_for_path("/providers/native/api/chat"),
+            ClientProtocol::Ollama
+        );
+        assert_eq!(
+            protocol_for_path("/providers/native/native/v1/completions"),
+            ClientProtocol::OpenAiChat
+        );
+        assert_eq!(
+            protocol_for_path("/providers/fake/native/v1/responses"),
+            ClientProtocol::OpenAiChat
+        );
+        assert_eq!(
+            protocol_for_path("/v1/responses"),
+            ClientProtocol::OpenAiResponses
+        );
+        assert_eq!(protocol_for_path("/api/chat"), ClientProtocol::Ollama);
+    }
 
     #[test]
     fn protocol_for_path_classifies_chat_prefixes_as_openai() {
@@ -761,8 +866,11 @@ mod auth_gate_tests {
                 endpoint_families: Default::default(),
                 upstream_timeouts: Default::default(),
                 bare_v1: Default::default(),
+                ollama: Default::default(),
+                tls: None,
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
+                guardrails: Default::default(),
             },
             auth: llm_proxy_core::AuthConfig {
                 mode: llm_proxy_core::AuthMode::ClientKeys,

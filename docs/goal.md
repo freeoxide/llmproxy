@@ -35,6 +35,10 @@ be combined without breaking each other.
   Clients use the same URL shape as a single provider.
 - Bare `/v1/...` is off by default. When enabled, it resolves a model name to a
   provider or pool.
+- The Ollama server API at the root (`/api/version`, `/api/tags`, `/api/show`,
+  `/api/chat`, `/api/generate`) is off by default. When enabled, one
+  configured provider or pool answers it, for clients that accept nothing but
+  an Ollama server.
 - Provider selection stays out of request headers.
 
 This amends locked decisions 1 and 2 in `docs/completed/remodel-proxy.md`. The
@@ -46,12 +50,14 @@ source-guard tests stay in place until pools are built.
 - Storage, limits and cache sit behind traits, so one instance and many use the
   same pipeline.
 - Replicas are enabled by optional Postgres and Redis crates.
+- Listener TLS is the daemon's `tls` feature, off by default: `[server.tls]`
+  serves every socket the daemon binds over TLS.
 - Multi-tenant hosting comes after replicas work.
 
 ### Features
 
-- MCP gateway, admin web UI, semantic cache and non-chat endpoints are optional
-  crates behind cargo features.
+- MCP gateway, admin web UI, semantic cache, pattern guardrails and
+  non-chat endpoints are optional crates behind cargo features.
 - Reseller billing is out of scope. The usage ledger exposes what an external
   billing system needs.
 

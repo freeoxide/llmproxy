@@ -1,16 +1,21 @@
 //! The admin REST routes and their JSON handlers (shared verbatim with
 //! the MCP tools): key management, the sanitized config view, and the
-//! read-only usage views over the ledger.
+//! usage views over the ledger, which take one write: `POST
+//! /usage/requests`, for usage an app reports. `/usage/cooldowns` reads the
+//! cooldown store.
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use llm_proxy_engine::CooldownReason;
+use llm_proxy_storage::{MAX_REPORTED_BODY_BYTES, SourceFilter, UsageIngest};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
@@ -37,7 +42,12 @@ pub(crate) fn router(surface: AdminSurface) -> Router {
         .route("/keys/{key_id}/revoke", post(revoke_key))
         .route("/config", get(get_config))
         .route("/usage/summary", get(usage_summary))
-        .route("/usage/requests", get(usage_requests))
+        .route(
+            "/usage/requests",
+            get(usage_requests)
+                .post(usage_ingest)
+                .layer(DefaultBodyLimit::max(MAX_REPORTED_BODY_BYTES)),
+        )
         .route("/usage/keys", get(usage_keys))
         .route("/mcp", post(mcp::endpoint));
     // Like `UsageApi`, the route does not exist unless the metrics
@@ -45,6 +55,9 @@ pub(crate) fn router(surface: AdminSurface) -> Router {
     // embedders that never call `AdminSurface::metrics`.
     if state.surface.metrics.is_some() {
         routes = routes.route("/metrics", get(prometheus_metrics));
+    }
+    if state.surface.cooldowns_ref().is_some() {
+        routes = routes.route("/usage/cooldowns", get(usage_cooldowns));
     }
     routes
         .layer(from_fn_with_state(auth, crate::auth::require_admin))
@@ -228,11 +241,13 @@ async fn get_config(State(state): State<AdminState>) -> Response {
 }
 
 /// The usage summary over a humantime window, grouped by provider, model
-/// or caller — the shape the REST route and the MCP tool share.
+/// or caller, over the rows `source` covers: the shape the REST route and
+/// the MCP tool share.
 pub(crate) async fn usage_summary_json(
     surface: &AdminSurface,
     window: &str,
     group_by: &str,
+    source: SourceFilter,
 ) -> Result<Value, AdminActionError> {
     use llm_proxy_storage::{GroupBy, now_unix_millis};
     let reader = surface.usage_ref().ok_or_else(|| {
@@ -255,9 +270,12 @@ pub(crate) async fn usage_summary_json(
     })?;
     let until_ms = now_unix_millis();
     let since_ms = until_ms.saturating_sub(i64::try_from(parsed.as_millis()).unwrap_or(i64::MAX));
-    let groups = reader.summary(since_ms, group).await.map_err(|error| {
-        AdminActionError::internal(format!("the usage ledger query failed: {error}"))
-    })?;
+    let groups = reader
+        .summary(since_ms, group, source)
+        .await
+        .map_err(|error| {
+            AdminActionError::internal(format!("the usage ledger query failed: {error}"))
+        })?;
     serde_json::to_value(json!({
         "since_ms": since_ms,
         "until_ms": until_ms,
@@ -271,16 +289,35 @@ pub(crate) async fn usage_summary_json(
 struct SummaryParams {
     window: Option<String>,
     group_by: Option<String>,
+    source: Option<String>,
+}
+
+/// The `source` query parameter of the usage views: the proxy's rows only
+/// unless it names another source.
+fn source_param(raw: Option<&str>) -> Result<SourceFilter, AdminActionError> {
+    match raw {
+        None => Ok(SourceFilter::Observed),
+        Some(raw) => SourceFilter::parse(raw).ok_or_else(|| {
+            AdminActionError::invalid(format!(
+                "source must be one of observed, reported, all; got {raw:?}"
+            ))
+        }),
+    }
 }
 
 async fn usage_summary(
     State(state): State<AdminState>,
     Query(params): Query<SummaryParams>,
 ) -> Response {
+    let source = match source_param(params.source.as_deref()) {
+        Ok(source) => source,
+        Err(error) => return action_error(error),
+    };
     match usage_summary_json(
         &state.surface,
         params.window.as_deref().unwrap_or("24h"),
         params.group_by.as_deref().unwrap_or("provider"),
+        source,
     )
     .await
     {
@@ -307,6 +344,12 @@ async fn usage_requests(
             "limit must be between 1 and {MAX_PAGE_LIMIT}, got {limit}"
         )));
     }
+    // Observed rows only unless asked otherwise: a reported caller is a
+    // label an app chose, not a key.
+    let source = match source_param(params.get("source").map(String::as_str)) {
+        Ok(source) => source,
+        Err(error) => return action_error(error),
+    };
     let page = reader
         .requests(RequestFilter {
             since_ms: None,
@@ -314,6 +357,7 @@ async fn usage_requests(
             provider: params.get("provider").cloned(),
             limit,
             cursor: None,
+            source,
         })
         .await;
     match page {
@@ -326,6 +370,17 @@ async fn usage_requests(
     }
 }
 
+/// `POST /usage/requests` answers what the `/usage` API's route answers:
+/// for each reported record, whether it was stored, or the row that already
+/// held its id.
+async fn usage_ingest(State(state): State<AdminState>, req: axum::extract::Request) -> Response {
+    let Some(reader) = state.surface.usage_ref() else {
+        return admin_error("no usage views were attached to this surface".to_owned());
+    };
+    let ingest = UsageIngest::new(reader.path());
+    llm_proxy_api::ingest_usage_request(&ingest, req).await
+}
+
 async fn usage_keys(State(state): State<AdminState>) -> Response {
     let reader = match state.surface.usage_ref() {
         Some(reader) => reader,
@@ -335,6 +390,42 @@ async fn usage_keys(State(state): State<AdminState>) -> Response {
         Ok(callers) => (StatusCode::OK, axum::Json(json!({ "callers": callers }))).into_response(),
         Err(error) => admin_error(format!("the usage ledger query failed: {error}")),
     }
+}
+
+fn unix_millis(at: OffsetDateTime) -> i64 {
+    at.unix_timestamp()
+        .saturating_mul(1000)
+        .saturating_add(i64::from(at.millisecond()))
+}
+
+/// The same JSON as the `/usage` API's `/usage/cooldowns`: what the store
+/// is resting, the reason and the moment it recovers, in unix milliseconds.
+async fn usage_cooldowns(State(state): State<AdminState>) -> Response {
+    let Some(cooldowns) = state.surface.cooldowns_ref() else {
+        return admin_error("no cooldown store was attached to this surface".to_owned());
+    };
+    let now = OffsetDateTime::now_utc();
+    let now_ms = unix_millis(now);
+    let resting = cooldowns
+        .resting(now)
+        .await
+        .into_iter()
+        .map(|entry| {
+            let until_ms = unix_millis(entry.until);
+            json!({
+                "provider": entry.provider,
+                "credential_id": entry.credential_id,
+                "until_ms": until_ms,
+                "remaining_ms": until_ms - now_ms,
+                "reason": entry.reason.map(CooldownReason::as_str),
+            })
+        })
+        .collect::<Vec<Value>>();
+    (
+        StatusCode::OK,
+        axum::Json(json!({ "now_ms": now_ms, "resting": resting })),
+    )
+        .into_response()
 }
 
 fn admin_error(message: impl Into<String>) -> Response {

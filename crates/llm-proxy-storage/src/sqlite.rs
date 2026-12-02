@@ -16,6 +16,7 @@ const DEFAULT_CHANNEL_CAPACITY: usize = 1024;
 const WRITE_BATCH_MAX: usize = 256;
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const WAL_SWITCH_RETRY: Duration = Duration::from_millis(20);
 
 /// Errors from the SQLite usage ledger.
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +40,9 @@ pub enum StorageError {
     /// A write or retention operation on an open ledger failed.
     #[error("usage ledger operation failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// The blocking task that writes reported usage failed to join.
+    #[error("usage ledger write task failed: {0}")]
+    Task(String),
 }
 
 /// Retention bounds applied to the ledger on a timer.
@@ -46,8 +50,8 @@ pub enum StorageError {
 pub struct RetentionPolicy {
     /// Delete rows older than this age. `None` keeps rows forever.
     pub max_age: Option<Duration>,
-    /// Keep at most this many rows; the oldest rows are deleted when the cap
-    /// is exceeded. `None` is unlimited.
+    /// Keep at most this many rows; when the cap is exceeded, reported rows
+    /// go first and the oldest of the rest after them. `None` is unlimited.
     pub max_rows: Option<u64>,
     /// How often the pruning pass runs; must be at least 1 second (a zero
     /// period is rejected by the pruning timer).
@@ -62,9 +66,11 @@ impl RetentionPolicy {
 
 /// Run one retention pass, deleting rows past `policy`'s bounds; returns the
 /// number of rows deleted. Age pruning covers failure-only rows (no
-/// `received_at`) via `COALESCE(received_at, completed_at)`. Attempt rows are
-/// pruned with their requests: by the same age cutoff, and by request id when
-/// the row cap evicts requests.
+/// `received_at`) via `COALESCE(received_at, completed_at)`. Under the row
+/// cap, reported rows go first, so usage an app posted never pushes out a
+/// row a budget window is rebuilt from. Attempt rows are pruned with their
+/// requests: by the same age cutoff, and by request id when the row cap
+/// evicts requests.
 pub fn run_retention_pass(
     conn: &mut Connection,
     policy: &RetentionPolicy,
@@ -72,49 +78,72 @@ pub fn run_retention_pass(
     if !policy.is_bounded() {
         return Ok(0);
     }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut deleted: u64 = 0;
     if let Some(max_age) = policy.max_age {
         let cutoff = unix_millis(OffsetDateTime::now_utc())
             .saturating_sub(i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX));
-        let n = conn.execute(
+        let n = tx.execute(
             "DELETE FROM requests WHERE COALESCE(received_at, completed_at) < ?1",
             rusqlite::params![cutoff],
         )?;
         deleted += u64::try_from(n).unwrap_or(u64::MAX);
-        let n = conn.execute(
+        let n = tx.execute(
             "DELETE FROM attempts WHERE created_at < ?1",
             rusqlite::params![cutoff],
         )?;
         deleted += u64::try_from(n).unwrap_or(u64::MAX);
     }
     if let Some(max_rows) = policy.max_rows {
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))?;
-        let excess = u64::try_from(count)
-            .unwrap_or(u64::MAX)
-            .saturating_sub(max_rows);
+        let mut excess = rows_over(&tx, max_rows)?;
         if excess > 0 {
-            let limit = i64::try_from(excess).unwrap_or(i64::MAX);
-            let n = conn.execute(
-                "DELETE FROM attempts WHERE request_id IN (
-                     SELECT request_id FROM requests
-                     ORDER BY COALESCE(received_at, completed_at) ASC
-                     LIMIT ?1
-                 )",
-                rusqlite::params![limit],
-            )?;
-            deleted += u64::try_from(n).unwrap_or(u64::MAX);
-            let n = conn.execute(
-                "DELETE FROM requests WHERE request_id IN (
-                     SELECT request_id FROM requests
-                     ORDER BY COALESCE(received_at, completed_at) ASC
-                     LIMIT ?1
-                 )",
-                rusqlite::params![limit],
-            )?;
-            deleted += u64::try_from(n).unwrap_or(u64::MAX);
+            let (requests, attempts) = prune_oldest(&tx, "WHERE source = 'reported'", excess)?;
+            deleted += requests + attempts;
+            excess = excess.saturating_sub(requests);
+            if excess > 0 {
+                let (requests, attempts) = prune_oldest(&tx, "", excess)?;
+                deleted += requests + attempts;
+            }
         }
     }
+    tx.commit()?;
     Ok(deleted)
+}
+
+/// How many rows the ledger holds past `max_rows`.
+fn rows_over(conn: &Connection, max_rows: u64) -> Result<u64, StorageError> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM requests", [], |row| row.get(0))?;
+    Ok(u64::try_from(count)
+        .unwrap_or(u64::MAX)
+        .saturating_sub(max_rows))
+}
+
+/// Deletes up to `count` of the oldest request rows that `which` keeps,
+/// with their attempt rows, and returns how many of each went. `which` is
+/// constant text: a WHERE clause, or empty for every row.
+fn prune_oldest(
+    conn: &Connection,
+    which: &'static str,
+    count: u64,
+) -> Result<(u64, u64), StorageError> {
+    let oldest = format!(
+        "(SELECT request_id FROM requests {which}
+          ORDER BY COALESCE(received_at, completed_at) ASC
+          LIMIT ?1)"
+    );
+    let limit = i64::try_from(count).unwrap_or(i64::MAX);
+    let attempts = conn.execute(
+        &format!("DELETE FROM attempts WHERE request_id IN {oldest}"),
+        rusqlite::params![limit],
+    )?;
+    let requests = conn.execute(
+        &format!("DELETE FROM requests WHERE request_id IN {oldest}"),
+        rusqlite::params![limit],
+    )?;
+    Ok((
+        u64::try_from(requests).unwrap_or(u64::MAX),
+        u64::try_from(attempts).unwrap_or(u64::MAX),
+    ))
 }
 
 const SCHEMA_SQL: &str = "\
@@ -148,7 +177,10 @@ CREATE TABLE IF NOT EXISTS requests (
     body_hash             TEXT,
     session_id            TEXT,
     credential_id         TEXT,
-    cache_hit             INTEGER
+    cache_hit             INTEGER,
+    ttft_ms               INTEGER,
+    cache_creation_1h_tokens INTEGER,
+    source                TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_requests_timestamp
     ON requests (received_at);
@@ -184,22 +216,65 @@ const REQUESTS_COLUMNS_ADDED: &[(&str, &str)] = &[
     ("session_id", "TEXT"),
     ("credential_id", "TEXT"),
     ("cache_hit", "INTEGER"),
+    ("ttft_ms", "INTEGER"),
+    ("cache_creation_1h_tokens", "INTEGER"),
+    ("source", "TEXT"),
 ];
 
-fn open_connection(path: &Path) -> Result<Connection, StorageError> {
+/// Creates the ledger's parent directory, as every writer does before it
+/// opens the file.
+pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), StorageError> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            std::fs::create_dir_all(parent).map_err(|source| StorageError::CreateDir {
+                path: parent.display().to_string(),
+                source,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Opens the ledger read-write, creating it and bringing an older file up to
+/// the current schema. [`migrate_schema`] takes an immediate transaction, so
+/// writers that share one file add a column once between them.
+pub(crate) fn open_connection(path: &Path) -> Result<Connection, StorageError> {
     let open_err = |source: rusqlite::Error| StorageError::Open {
         path: path.display().to_string(),
         source,
     };
     let mut conn = Connection::open(path).map_err(open_err)?;
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(open_err)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT).map_err(open_err)?;
+    enter_wal_mode(&conn).map_err(open_err)?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(open_err)?;
-    conn.busy_timeout(SQLITE_BUSY_TIMEOUT).map_err(open_err)?;
     conn.execute_batch(SCHEMA_SQL).map_err(open_err)?;
     migrate_schema(&mut conn).map_err(open_err)?;
     Ok(conn)
+}
+
+/// Puts the ledger in WAL mode. A writer that finds the file already in WAL
+/// mode changes nothing. Otherwise the switch starts by taking a RESERVED
+/// lock, and SQLite takes that one without the busy timeout, so writers
+/// that open one new file together retry until one of them has switched it.
+fn enter_wal_mode(conn: &Connection) -> rusqlite::Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let give_up = Instant::now() + SQLITE_BUSY_TIMEOUT;
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && Instant::now() < give_up =>
+            {
+                std::thread::sleep(WAL_SWITCH_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Brings a ledger created by an earlier build up to the current schema by
@@ -222,7 +297,7 @@ fn migrate_schema(conn: &mut Connection) -> Result<(), rusqlite::Error> {
     tx.commit()
 }
 
-fn unix_millis(ts: OffsetDateTime) -> i64 {
+pub(crate) fn unix_millis(ts: OffsetDateTime) -> i64 {
     ts.unix_timestamp()
         .saturating_mul(1000)
         .saturating_add(i64::from(ts.millisecond()))
@@ -250,12 +325,15 @@ fn provenance_label(provenance: &UsageProvenance) -> &'static str {
     }
 }
 
-fn write_event(conn: &Connection, event: &ProxyEvent) -> Result<(), StorageError> {
+fn write_event<'e>(
+    conn: &Connection,
+    event: &'e ProxyEvent,
+) -> Result<Option<&'e str>, StorageError> {
     match event {
         ProxyEvent::RequestReceived(e) => insert_request_received(conn, e),
         ProxyEvent::ResponseCompleted(e) => upsert_response_completed(conn, e),
         ProxyEvent::ResponseFailed(e) => upsert_response_failed(conn, e),
-        ProxyEvent::AttemptCompleted(e) => insert_attempt(conn, e),
+        ProxyEvent::AttemptCompleted(e) => insert_attempt(conn, e).map(|()| None),
     }
 }
 
@@ -288,10 +366,27 @@ fn insert_attempt(conn: &Connection, e: &crate::AttemptCompleted) -> Result<(), 
     Ok(())
 }
 
-fn insert_request_received(
+/// The proxy's own row wins on its own request id, whole: a reported row
+/// holding it goes before the proxy's event is written over it, so none of
+/// the report (its caller label, its time of receipt, its usage) survives
+/// under a row the default views count. Answers with the id when a report
+/// gave way, so that the loss is logged once the write has committed.
+fn claim_request_id<'a>(
     conn: &Connection,
-    e: &crate::RequestReceived,
-) -> Result<(), StorageError> {
+    request_id: &'a str,
+) -> Result<Option<&'a str>, StorageError> {
+    let displaced = conn.execute(
+        "DELETE FROM requests WHERE request_id = ?1 AND source = 'reported'",
+        [request_id],
+    )?;
+    Ok((displaced > 0).then_some(request_id))
+}
+
+fn insert_request_received<'e>(
+    conn: &Connection,
+    e: &'e crate::RequestReceived,
+) -> Result<Option<&'e str>, StorageError> {
+    let displaced = claim_request_id(conn, &e.request_id)?;
     conn.execute(
         "INSERT OR IGNORE INTO requests (
                      request_id, received_at, caller, provider, route_kind,
@@ -312,13 +407,16 @@ fn insert_request_received(
             e.session_id,
         ],
     )?;
-    Ok(())
+    Ok(displaced)
 }
 
-fn upsert_response_completed(
+fn upsert_response_completed<'e>(
     conn: &Connection,
-    e: &crate::ResponseCompleted,
-) -> Result<(), StorageError> {
+    e: &'e crate::ResponseCompleted,
+) -> Result<Option<&'e str>, StorageError> {
+    let displaced = claim_request_id(conn, &e.request_id)?;
+    // A completion makes its row observed whatever wrote the row before,
+    // a build before `source` included.
     conn.execute(
         "INSERT INTO requests (
                      request_id, completed_at, provider, model_requested,
@@ -326,9 +424,9 @@ fn upsert_response_completed(
                      cache_read_tokens, cache_creation_tokens, usage_provenance,
                      cost_input, cost_output, cost_cache_creation, cost_cache_read,
                      cost_reasoning, cost_total, stop_reason, latency_ms,
-                     credential_id, cache_hit
+                     credential_id, cache_hit, ttft_ms, cache_creation_1h_tokens, source
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
                  ON CONFLICT(request_id) DO UPDATE SET
                      completed_at = excluded.completed_at,
                      provider = excluded.provider,
@@ -349,7 +447,10 @@ fn upsert_response_completed(
                      stop_reason = excluded.stop_reason,
                      latency_ms = excluded.latency_ms,
                      credential_id = excluded.credential_id,
-                     cache_hit = excluded.cache_hit",
+                     cache_hit = excluded.cache_hit,
+                     ttft_ms = excluded.ttft_ms,
+                     cache_creation_1h_tokens = excluded.cache_creation_1h_tokens,
+                     source = excluded.source",
         rusqlite::params![
             e.request_id,
             unix_millis(e.timestamp),
@@ -372,15 +473,19 @@ fn upsert_response_completed(
             i64::try_from(e.latency_ms).unwrap_or(i64::MAX),
             e.credential_id,
             i64::from(e.cache_hit),
+            e.ttft_ms.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+            e.usage.cache_creation_1h_input_tokens.map(i64::from),
+            crate::RowSource::Observed.as_str(),
         ],
     )?;
-    Ok(())
+    Ok(displaced)
 }
 
-fn upsert_response_failed(
+fn upsert_response_failed<'e>(
     conn: &Connection,
-    e: &crate::ResponseFailed,
-) -> Result<(), StorageError> {
+    e: &'e crate::ResponseFailed,
+) -> Result<Option<&'e str>, StorageError> {
+    let displaced = claim_request_id(conn, &e.request_id)?;
     conn.execute(
         "INSERT INTO requests (
                      request_id, completed_at, provider, model_requested,
@@ -407,7 +512,7 @@ fn upsert_response_failed(
             i64::try_from(e.latency_ms).unwrap_or(i64::MAX),
         ],
     )?;
-    Ok(())
+    Ok(displaced)
 }
 
 enum WriterOp {
@@ -419,10 +524,21 @@ fn run_op(conn: &mut Connection, op: WriterOp) -> Result<u64, StorageError> {
     match op {
         WriterOp::Write { events } => {
             let tx = conn.transaction()?;
+            let mut displaced = Vec::new();
             for event in &events {
-                write_event(&tx, event)?;
+                if let Some(request_id) = write_event(&tx, event)? {
+                    displaced.push(request_id.to_owned());
+                }
             }
             tx.commit()?;
+            // Logged once the row is really gone: the report for that id is
+            // lost, and nothing else says so.
+            for request_id in &displaced {
+                tracing::warn!(
+                    request_id,
+                    "a reported usage row gave way to the proxy's own request"
+                );
+            }
             Ok(u64::try_from(events.len()).unwrap_or(u64::MAX))
         }
         WriterOp::Prune { policy } => run_retention_pass(conn, &policy),
@@ -626,14 +742,7 @@ impl SqliteEventBus {
         capacity: usize,
     ) -> Result<Self, StorageError> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|source| StorageError::CreateDir {
-                    path: parent.display().to_string(),
-                    source,
-                })?;
-            }
-        }
+        ensure_parent_dir(path)?;
         let conn = open_connection(path)?;
         let (tx, rx) = mpsc::channel(capacity.max(1));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -787,6 +896,7 @@ mod tests {
                 output_tokens: 50,
                 reasoning_tokens: Some(7),
                 cache_creation_input_tokens: Some(30),
+                cache_creation_1h_input_tokens: Some(12),
                 cache_read_input_tokens: Some(200),
                 provenance: UsageProvenance::ProviderReported,
             },
@@ -802,6 +912,7 @@ mod tests {
             }),
             stop_reason: StopReason::Unknown("weird-finish".to_owned()),
             latency_ms: 4321,
+            ttft_ms: Some(240),
             credential_id: None,
             cache_hit: false,
         })
@@ -1064,6 +1175,293 @@ CREATE INDEX IF NOT EXISTS idx_requests_caller_timestamp
         );
     }
 
+    /// The `requests` table as the build before `ttft_ms` and the 1-hour
+    /// cache share created it. That build's indexes and `attempts` table are
+    /// today's, and `SCHEMA_SQL` creates them on open.
+    const PRE_L4_SCHEMA_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS requests (
+    request_id            TEXT PRIMARY KEY,
+    received_at           INTEGER,
+    completed_at          INTEGER,
+    caller                TEXT,
+    provider              TEXT,
+    route_kind            TEXT,
+    client_protocol       TEXT,
+    streaming             INTEGER,
+    model_requested       TEXT,
+    model_upstream        TEXT,
+    input_tokens          INTEGER,
+    output_tokens         INTEGER,
+    reasoning_tokens      INTEGER,
+    cache_read_tokens     INTEGER,
+    cache_creation_tokens INTEGER,
+    usage_provenance      TEXT,
+    cost_input            TEXT,
+    cost_output           TEXT,
+    cost_cache_creation   TEXT,
+    cost_cache_read       TEXT,
+    cost_reasoning        TEXT,
+    cost_total            TEXT,
+    stop_reason           TEXT,
+    error_kind            TEXT,
+    http_status           INTEGER,
+    latency_ms            INTEGER,
+    body_hash             TEXT,
+    session_id            TEXT,
+    credential_id         TEXT,
+    cache_hit             INTEGER
+);
+";
+
+    fn readdress(event: ProxyEvent, provider: &str) -> ProxyEvent {
+        match event {
+            ProxyEvent::RequestReceived(mut received) => {
+                received.provider = provider.to_owned();
+                ProxyEvent::RequestReceived(received)
+            }
+            ProxyEvent::ResponseCompleted(mut done) => {
+                done.provider = provider.to_owned();
+                ProxyEvent::ResponseCompleted(done)
+            }
+            other => other,
+        }
+    }
+
+    /// `completed_event` with no 1-hour share in its usage.
+    fn completed_without_a_share(id: &str) -> ProxyEvent {
+        let ProxyEvent::ResponseCompleted(mut done) = completed_event(id) else {
+            panic!("completed_event builds a ResponseCompleted");
+        };
+        done.usage.cache_creation_1h_input_tokens = None;
+        ProxyEvent::ResponseCompleted(done)
+    }
+
+    /// A served copy whose stored usage claims a 1-hour share.
+    fn served_copy_claiming_a_share(id: &str) -> ProxyEvent {
+        let ProxyEvent::ResponseCompleted(mut done) = completed_event(id) else {
+            panic!("completed_event builds a ResponseCompleted");
+        };
+        done.cache_hit = true;
+        done.usage.cache_creation_1h_input_tokens = Some(99);
+        ProxyEvent::ResponseCompleted(done)
+    }
+
+    /// Three rows through a writer on `db`: for `prov-a`, one that reports a
+    /// ttft and a 1-hour share and one that reports no share; for `prov-b`, a
+    /// served copy that claims a share. Closes the writer and returns it, for
+    /// its drop count.
+    async fn record_rows_around_the_split(db: &Path) -> Arc<SqliteEventBus> {
+        let bus = Arc::new(SqliteEventBus::open(db, unbounded()).expect("open ledger"));
+        bus.emit(&received_event("req-new", "laptop"));
+        bus.emit(&completed_event("req-new"));
+        bus.emit(&received_event("req-plain", "laptop"));
+        bus.emit(&completed_without_a_share("req-plain"));
+        bus.emit(&readdress(received_event("req-copy", "laptop"), "prov-b"));
+        bus.emit(&readdress(
+            served_copy_claiming_a_share("req-copy"),
+            "prov-b",
+        ));
+        let closer = Arc::clone(&bus);
+        tokio::task::spawn_blocking(move || closer.close())
+            .await
+            .expect("close");
+        bus
+    }
+
+    /// One row's ttft and its cache writes (total, 1-hour share).
+    fn ttft_and_cache_writes(
+        rows: &[crate::RequestRow],
+        id: &str,
+    ) -> (Option<i64>, Option<(i64, Option<i64>)>) {
+        rows.iter()
+            .find(|row| row.request_id == id)
+            .map(|row| {
+                (
+                    row.ttft_ms,
+                    row.tokens
+                        .as_ref()
+                        .map(|tokens| (tokens.cache_creation, tokens.cache_creation_1h)),
+                )
+            })
+            .unwrap_or_else(|| panic!("{id} missing: {rows:?}"))
+    }
+
+    #[tokio::test]
+    async fn opening_a_ledger_from_before_ttft_and_the_cache_split_keeps_its_rows_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        {
+            let legacy = Connection::open(&db).expect("create legacy ledger");
+            legacy
+                .execute_batch(PRE_L4_SCHEMA_SQL)
+                .expect("legacy schema");
+            legacy
+                .execute(
+                    "INSERT INTO requests (request_id, received_at, completed_at, provider,
+                                            input_tokens, cache_creation_tokens)
+                     VALUES ('req-legacy', ?1, ?2, 'prov-a', 100, 30)",
+                    rusqlite::params![RECEIVED_MS, COMPLETED_MS],
+                )
+                .expect("legacy completed row");
+        }
+
+        let bus = record_rows_around_the_split(&db).await;
+        assert_eq!(
+            bus.dropped_events(),
+            0,
+            "no batch may be lost to the legacy schema"
+        );
+        assert_eq!(
+            scalar(
+                &reader(&db),
+                "SELECT COUNT(*) FROM requests WHERE request_id = 'req-legacy'
+                  AND ttft_ms IS NULL AND cache_creation_1h_tokens IS NULL"
+            ),
+            1,
+            "the old row is kept as it was, with nothing backfilled"
+        );
+
+        let rows = crate::UsageReader::new(&db)
+            .requests(crate::RequestFilter {
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("rows read")
+            .rows;
+        assert_eq!(rows.len(), 4, "one row per request: {rows:?}");
+        assert_eq!(
+            ttft_and_cache_writes(&rows, "req-legacy"),
+            (None, Some((30, None))),
+            "a row written before either existed reads with neither"
+        );
+        assert_eq!(
+            ttft_and_cache_writes(&rows, "req-new"),
+            (Some(240), Some((30, Some(12)))),
+            "the total keeps the whole split, and the share sits beside it"
+        );
+        assert_eq!(
+            ttft_and_cache_writes(&rows, "req-plain"),
+            (Some(240), Some((30, None)))
+        );
+        assert_eq!(
+            ttft_and_cache_writes(&rows, "req-copy"),
+            (Some(240), Some((30, Some(99)))),
+            "a row shows what it carries; the summary is what leaves a copy out"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_reported_post_upgrades_a_ledger_from_before_the_source_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        {
+            let legacy = Connection::open(&db).expect("create legacy ledger");
+            legacy
+                .execute_batch(PRE_L4_SCHEMA_SQL)
+                .expect("legacy schema");
+            legacy
+                .execute(
+                    "INSERT INTO requests (request_id, received_at, completed_at, provider,
+                                            input_tokens)
+                     VALUES ('req-legacy', ?1, ?2, 'prov-a', 100)",
+                    rusqlite::params![RECEIVED_MS, COMPLETED_MS],
+                )
+                .expect("legacy completed row");
+        }
+
+        let body = br#"{"records":[{"request_id":"r-1","provider":"anthropic","model":"claude-3",
+            "received_at":"2026-11-01T10:00:00Z","completed_at":"2026-11-01T10:00:01Z",
+            "tokens":{"input_tokens":10,"output_tokens":2}}]}"#;
+        let records = crate::ReportedUsage::parse_batch(body, OffsetDateTime::now_utc())
+            .expect("a valid batch");
+        let outcomes = crate::UsageIngest::new(&db)
+            .ingest(&records)
+            .await
+            .expect("the first post opens and upgrades the ledger");
+        assert!(
+            matches!(outcomes.as_slice(), [crate::IngestOutcome::Stored { .. }]),
+            "{outcomes:?}"
+        );
+
+        let conn = reader(&db);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM pragma_table_info('requests')
+                 WHERE name IN ('ttft_ms', 'cache_creation_1h_tokens', 'source')"
+            ),
+            3,
+            "every column this build adds is there, once"
+        );
+        assert_eq!(
+            text_column(
+                &conn,
+                "SELECT source FROM requests WHERE request_id = 'req-legacy'"
+            ),
+            None,
+            "nothing is backfilled"
+        );
+
+        let rows = crate::UsageReader::new(&db)
+            .requests(crate::RequestFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect("rows read")
+            .rows;
+        assert_eq!(
+            rows.len(),
+            1,
+            "the default view lists the row the proxy wrote, and only it"
+        );
+        assert_eq!(
+            (rows[0].request_id.as_str(), rows[0].source),
+            ("req-legacy", crate::RowSource::Observed),
+            "a row from before the column reads as observed"
+        );
+        assert_eq!(
+            rows[0].tokens.as_ref().map(|tokens| tokens.input),
+            Some(100)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_summary_sums_the_1h_share_over_the_rows_that_reported_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        record_rows_around_the_split(&db).await;
+
+        let groups = crate::UsageReader::new(&db)
+            .summary(0, crate::GroupBy::Provider, crate::SourceFilter::All)
+            .await
+            .expect("summary read");
+        let totals = |key: &str| {
+            groups
+                .iter()
+                .find(|group| group.key.as_deref() == Some(key))
+                .map(|group| {
+                    (
+                        group.requests,
+                        group.tokens.cache_creation,
+                        group.tokens.cache_creation_1h,
+                    )
+                })
+                .unwrap_or_else(|| panic!("group {key} missing: {groups:?}"))
+        };
+        assert_eq!(
+            totals("prov-a"),
+            (2, 60, Some(12)),
+            "both totals count, and only the row that reported a share adds to it"
+        );
+        assert_eq!(
+            totals("prov-b"),
+            (1, 0, None),
+            "a served copy's tokens are not its own, so its share counts for nothing"
+        );
+    }
+
     #[tokio::test]
     async fn reopening_a_current_ledger_leaves_its_schema_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1080,11 +1478,94 @@ CREATE INDEX IF NOT EXISTS idx_requests_caller_timestamp
             scalar(
                 &conn,
                 "SELECT COUNT(*) FROM pragma_table_info('requests')
-                 WHERE name IN ('session_id', 'credential_id')"
+                 WHERE name IN ('session_id', 'credential_id', 'ttft_ms',
+                                'cache_creation_1h_tokens', 'source')"
             ),
-            2,
+            5,
             "each added column exists exactly once after a second open"
         );
+    }
+
+    /// A writer that holds a ledger still in rollback mode, with a write
+    /// transaction open, keeps another from switching it to WAL: the switch
+    /// starts with a RESERVED lock, and that one is taken without waiting
+    /// on the busy timeout. The opener retries until the writer lets go.
+    /// `claim_request_id` names the id when a reported row gives way, and
+    /// at no other time: that is what the writer logs, once per id.
+    #[test]
+    fn claiming_an_id_names_it_only_when_a_report_gave_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let conn = open_connection(&db).expect("the ledger opens");
+        conn.execute(
+            "INSERT INTO requests (request_id, source) VALUES ('rep', 'reported'), ('obs', 'observed')",
+            [],
+        )
+        .expect("one reported row and one of the proxy's");
+
+        assert_eq!(
+            claim_request_id(&conn, "rep").expect("claim"),
+            Some("rep"),
+            "the report gives way"
+        );
+        assert_eq!(
+            claim_request_id(&conn, "rep").expect("claim again"),
+            None,
+            "and is gone"
+        );
+        assert_eq!(
+            claim_request_id(&conn, "obs").expect("claim"),
+            None,
+            "the proxy's own row is not a report"
+        );
+        assert_eq!(
+            claim_request_id(&conn, "absent").expect("claim"),
+            None,
+            "nor is a row that was never there"
+        );
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id = 'obs'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn a_writer_waits_for_the_reserved_lock_a_new_ledger_is_held_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let holder = Connection::open(&db).expect("create the ledger");
+        holder
+            .busy_timeout(SQLITE_BUSY_TIMEOUT)
+            .expect("busy timeout");
+        // BEGIN IMMEDIATE holds the RESERVED lock until the commit, which
+        // lets the opener read the file and blocks only its switch.
+        holder
+            .execute_batch("BEGIN IMMEDIATE; CREATE TABLE hold (a);")
+            .expect("hold the new ledger in a write transaction");
+        assert!(
+            !holder.is_autocommit(),
+            "the holder keeps its write transaction open"
+        );
+
+        let path = db.clone();
+        let opener = std::thread::spawn(move || {
+            open_connection(&path).map(|conn| conn.path().map(PathBuf::from))
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !opener.is_finished(),
+            "the opener waits for the holder instead of failing"
+        );
+        holder.execute_batch("COMMIT").expect("release the ledger");
+
+        let opened = opener
+            .join()
+            .expect("the opener thread ends")
+            .expect("the opener gets the ledger once the holder lets go");
+        assert_eq!(opened, Some(db));
     }
 
     #[tokio::test]
@@ -1292,6 +1773,24 @@ CREATE INDEX IF NOT EXISTS idx_requests_caller_timestamp
                 "SELECT cache_creation_tokens FROM requests WHERE request_id = 'req-2'"
             ),
             30
+        );
+        let (ttft_ms, one_hour): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT ttft_ms, cache_creation_1h_tokens FROM requests
+                 WHERE request_id = 'req-2'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("ttft and the 1-hour share");
+        assert_eq!(
+            ttft_ms,
+            Some(240),
+            "the time to first token lands on the row"
+        );
+        assert_eq!(
+            one_hour,
+            Some(12),
+            "the 1-hour share lands beside its total"
         );
         assert_eq!(
             text_column(
@@ -1582,6 +2081,125 @@ CREATE INDEX IF NOT EXISTS idx_requests_caller_timestamp
 
         let deleted = run_retention_pass(&mut conn, &unbounded()).expect("no-op pass");
         assert_eq!(deleted, 0);
+    }
+
+    /// A post of `count` reported records a second apart, dated long after
+    /// the fixtures' own rows.
+    fn reported_post(count: usize) -> Vec<u8> {
+        let records = (0..count)
+            .map(|index| {
+                format!(
+                    r#"{{"request_id":"rep-{index}","provider":"anthropic","model":"m","received_at":"2026-11-01T10:00:{index:02}Z","completed_at":"2026-11-01T10:00:{index:02}Z","tokens":{{"input_tokens":1,"output_tokens":1}}}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"records":[{records}]}}"#).into_bytes()
+    }
+
+    /// A ledger with `observed` rows the proxy wrote, each a `laptop`
+    /// request to `prov-a`, and `reported` ones an app posted after them.
+    async fn ledger_with(observed: usize, reported: usize) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(&db, unbounded()).expect("open ledger");
+        for index in 0..observed {
+            let id = format!("obs-{index}");
+            bus.emit(&received_event(&id, "laptop"));
+            bus.emit(&completed_event(&id));
+        }
+        let closer = Arc::new(bus);
+        tokio::task::spawn_blocking(move || closer.close())
+            .await
+            .expect("close");
+        if reported > 0 {
+            let records = crate::ReportedUsage::parse_batch(
+                &reported_post(reported),
+                OffsetDateTime::now_utc(),
+            )
+            .expect("a valid batch");
+            crate::UsageIngest::new(&db)
+                .ingest(&records)
+                .await
+                .expect("the reported rows are stored");
+        }
+        (dir, db)
+    }
+
+    fn capped_at(rows: u64) -> RetentionPolicy {
+        RetentionPolicy {
+            max_age: None,
+            max_rows: Some(rows),
+            prune_every: Duration::from_secs(3600),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_row_cap_takes_reported_rows_before_the_proxys_own() {
+        let (_dir, db) = ledger_with(5, 20).await;
+        let mut conn = reader(&db);
+        run_retention_pass(&mut conn, &capped_at(5)).expect("row-cap pass");
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM requests"), 5);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE source = 'reported'"
+            ),
+            0,
+            "the twenty newer reported rows go, not the five older ones"
+        );
+        let spend = crate::UsageReader::new(&db)
+            .spend_since(0)
+            .await
+            .expect("spend is read");
+        assert_eq!(
+            spend
+                .iter()
+                .map(|usage| (usage.caller.as_str(), usage.requests, usage.tokens))
+                .collect::<Vec<_>>(),
+            // Five of the fixture's rows: 100 + 50 + 7 + 30 + 200 tokens each.
+            [("laptop", 5, 1_935)],
+            "every row a window is rebuilt from is still there"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_row_cap_still_holds_when_reported_rows_alone_exceed_it() {
+        let (_dir, db) = ledger_with(0, 7).await;
+        let mut conn = reader(&db);
+        run_retention_pass(&mut conn, &capped_at(5)).expect("row-cap pass");
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM requests"), 5);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id IN ('rep-0', 'rep-1')"
+            ),
+            0,
+            "the oldest reported rows are the ones that go"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_row_cap_falls_back_to_the_proxys_oldest_only_after_the_reported_rows() {
+        let (_dir, db) = ledger_with(5, 2).await;
+        let mut conn = reader(&db);
+        run_retention_pass(&mut conn, &capped_at(3)).expect("row-cap pass");
+        assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM requests"), 3);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE source = 'reported'"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id IN ('obs-0', 'obs-1')"
+            ),
+            0,
+            "then, the cap still unmet, the oldest of the proxy's own"
+        );
     }
 
     #[tokio::test]

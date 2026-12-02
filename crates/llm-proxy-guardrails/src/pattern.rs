@@ -5,17 +5,31 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use regex::Regex;
 
-use crate::{GuardRule, GuardVerdict, RuleError};
+use crate::{DigestKey, GuardRule, GuardVerdict, RuleError};
+
+/// What a match becomes under [`RuleAction::Mask`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Placeholder {
+    /// The same text for every match, for example `[REDACTED]`.
+    Fixed(String),
+    /// A placeholder derived from the matched bytes under a key
+    /// ([`DigestKey::placeholder`]): the same value always becomes the same
+    /// text, and different values become different ones.
+    Digest(Arc<DigestKey>),
+}
 
 /// What the rule does on a match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleAction {
     /// Refuse the request or response.
     Deny,
+    /// Log that the rule matched, with the rule's label and the number of
+    /// matches but never the matched text, and change nothing.
+    Warn,
     /// Replace the match with a placeholder (masking guards).
     Mask {
-        /// The placeholder a match becomes, for example `[REDACTED]`.
-        placeholder: String,
+        /// The placeholder a match becomes.
+        placeholder: Placeholder,
     },
 }
 
@@ -31,7 +45,8 @@ pub enum RuleScope {
 }
 
 /// A regex rule: matches on request texts, response texts or both, and
-/// denies or masks.
+/// denies, warns or masks. The last argument of every constructor is the
+/// rejection a deny rule answers with and the label a warn rule logs under.
 #[derive(Debug, Clone)]
 pub struct PatternRule {
     pattern: Arc<Regex>,
@@ -51,7 +66,9 @@ impl PatternRule {
         Self::new(pattern, RuleAction::Deny, RuleScope::Both, reason)
     }
 
-    /// A mask rule replacing matches on both sides with `placeholder`.
+    /// A mask rule replacing matches on both sides with the fixed
+    /// `placeholder`, taken literally: a `$` in it is a dollar sign, not a
+    /// capture group.
     ///
     /// # Errors
     ///
@@ -60,7 +77,7 @@ impl PatternRule {
         Self::new(
             pattern,
             RuleAction::Mask {
-                placeholder: placeholder.to_owned(),
+                placeholder: Placeholder::Fixed(placeholder.to_owned()),
             },
             RuleScope::Both,
             "masked by pattern rule",
@@ -98,16 +115,35 @@ impl PatternRule {
                     GuardVerdict::Allow
                 }
             }
-            RuleAction::Mask { placeholder } => {
-                if self.pattern.is_match(text) {
-                    GuardVerdict::Mask(
-                        self.pattern
-                            .replace_all(text, placeholder.as_str())
-                            .into_owned(),
-                    )
-                } else {
-                    GuardVerdict::Allow
+            RuleAction::Warn => {
+                let hits = self.pattern.find_iter(text).count();
+                if hits > 0 {
+                    tracing::warn!(
+                        rule = %self.reason,
+                        hits,
+                        "guardrail rule matched; the text passes unchanged"
+                    );
                 }
+                GuardVerdict::Allow
+            }
+            RuleAction::Mask { placeholder } => {
+                if !self.pattern.is_match(text) {
+                    return GuardVerdict::Allow;
+                }
+                let masked = match placeholder {
+                    Placeholder::Fixed(fixed) => self
+                        .pattern
+                        .replace_all(text, regex::NoExpand(fixed))
+                        .into_owned(),
+                    Placeholder::Digest(key) => self
+                        .pattern
+                        .replace_all(text, |captures: &regex::Captures<'_>| {
+                            let matched = captures.get(0).map_or("", |m| m.as_str());
+                            key.placeholder(matched.as_bytes())
+                        })
+                        .into_owned(),
+                };
+                GuardVerdict::Mask(masked)
             }
         }
     }

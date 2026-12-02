@@ -35,6 +35,10 @@
 //!   that resource's absence — the client's fixable `404`, not an upstream
 //!   fault. A collection endpoint that `404`s is still a misconfigured
 //!   upstream (`502`).
+//! - The `native` route (plan 14) is the opt-in catch-all: for a provider
+//!   that maps it, everything under `/native/` is appended to the mapped
+//!   adapter's base URL with the provider's credential, the body unaliased.
+//!   A provider that does not map it answers `404`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,7 +50,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use llm_proxy_adapters::ProviderError;
 use llm_proxy_adapters::request::{AuthHeaders, ProxyRequest};
-use llm_proxy_core::ProviderRouteKind;
+use llm_proxy_core::{ProviderRouteKind, ProviderRouteResolutionError};
 use llm_proxy_engine::EngineError;
 use llm_proxy_protocol::core::{ModelRef, Usage};
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived, ResponseCompleted};
@@ -68,9 +72,20 @@ use crate::state::AppState;
 pub(crate) struct FamilySpec {
     /// Which route kind this family resolves.
     pub(crate) kind: ProviderRouteKind,
-    /// Whether request bodies are JSON (model-aliasable) or opaque bytes
-    /// (multipart uploads). Speech is JSON: only its answer is audio.
-    pub(crate) json: bool,
+    /// What happens to the request body before egress.
+    pub(crate) body: FamilyBody,
+}
+
+/// What happens to a family's request body before egress.
+#[derive(Clone, Copy)]
+pub(crate) enum FamilyBody {
+    /// A JSON body whose `model` is aliased.
+    Aliased,
+    /// Opaque bytes (multipart uploads), sent as they arrived.
+    Verbatim,
+    /// Sent as they arrived, like [`Self::Verbatim`]; a JSON body's `model`
+    /// still names the request for admission and the ledger.
+    VerbatimWithModel,
 }
 
 /// Family names, also the `[server.endpoint_families]` keys.
@@ -81,6 +96,7 @@ pub(crate) const FAMILY_AUDIO_SPEECH: &str = "audio_speech";
 pub(crate) const FAMILY_IMAGES_GENERATIONS: &str = "images_generations";
 pub(crate) const FAMILY_FILES: &str = "files";
 pub(crate) const FAMILY_BATCHES: &str = "batches";
+pub(crate) const FAMILY_NATIVE: &str = "native";
 
 /// A family's collection route (`/v1/embeddings`, `/v1/files`, ...).
 #[expect(
@@ -171,6 +187,40 @@ struct FamilyContext<'a> {
     start: Instant,
 }
 
+impl FamilyContext<'_> {
+    /// The model the provider is asked for and bills. The native route
+    /// sends the body unaliased, so there it is the name the client wrote.
+    fn billed_model<'a>(
+        &'a self,
+        target: &'a llm_proxy_core::ProviderAdapterTargetConfig,
+    ) -> &'a str {
+        if self.kind == ProviderRouteKind::Native {
+            self.requested_model.as_str()
+        } else {
+            target.upstream_model.as_str()
+        }
+    }
+
+    /// What one family call reserves with, at the input `estimate`. A
+    /// family body has no output cap, so the reservation sets none.
+    fn claim<'a>(
+        &'a self,
+        target: &'a llm_proxy_core::ProviderAdapterTargetConfig,
+        estimated_input_tokens: u64,
+    ) -> llm_proxy_engine::AdmissionClaim<'a> {
+        llm_proxy_engine::AdmissionClaim {
+            caller: &self.caller,
+            provider: self.provider,
+            member: &target.provider_name,
+            model: self.billed_model(target),
+            requested_model: &self.requested_model,
+            body_hash: &self.body_hash,
+            estimated_input_tokens,
+            max_output_tokens: None,
+        }
+    }
+}
+
 /// The prepared egress side of one family call.
 struct Outbound<'a> {
     method: Method,
@@ -209,7 +259,13 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
     // an unattributable failure row alone.
     let registry = state.providers();
     let (requested_model, outbound_body, outbound_content_type) =
-        prepare_body(spec, &body, headers, &registry, provider);
+        match prepare_body(spec, &body, headers, &registry, provider) {
+            Ok(prepared) => prepared,
+            Err(refusal) => {
+                emit_family_request(state.event_bus(), &ctx);
+                return family_error(state.event_bus(), &ctx, &refusal);
+            }
+        };
     ctx.requested_model = requested_model;
     emit_family_request(state.event_bus(), &ctx);
 
@@ -225,12 +281,9 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
     }
 
     // Resolve the route through the same registry the chat pipeline uses.
-    let target = match registry.resolve_provider_route(provider, spec.kind, &ctx.requested_model) {
+    let target = match resolve_target(&registry, spec, provider, &ctx.requested_model) {
         Ok(target) => target,
-        Err(error) => {
-            let refusal = RouteError::from(EngineError::from_route_error(error));
-            return family_error(state.event_bus(), &ctx, &refusal);
-        }
+        Err(refusal) => return family_error(state.event_bus(), &ctx, &refusal),
     };
 
     // The credential, as the chat routes pick it: the provider's key, or
@@ -254,7 +307,8 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
     // body's coarse input estimate ([`input_estimate`]); the settlement
     // in `account` charges the provider-reported usage, so per-key TPM
     // windows and priced budgets count family traffic.
-    let estimated_input_tokens = input_estimate(spec, &outbound_body);
+    let estimated_input_tokens =
+        input_estimate(spec, &outbound_body, outbound_content_type.as_deref());
     let engine = match state.engine() {
         Ok(engine) => engine,
         Err(error) => {
@@ -263,16 +317,7 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
         }
     };
     let admission = engine.shared_admission();
-    let claim = llm_proxy_engine::AdmissionClaim {
-        caller: &ctx.caller,
-        provider,
-        member: &target.provider_name,
-        model: &target.upstream_model,
-        requested_model: &ctx.requested_model,
-        body_hash: &ctx.body_hash,
-        estimated_input_tokens,
-        max_output_tokens: None,
-    };
+    let claim = ctx.claim(&target, estimated_input_tokens);
     let ticket = match admission.reserve(&claim).await {
         Ok(ticket) => ticket,
         Err(error) => return family_error(state.event_bus(), &ctx, &RouteError::from(error)),
@@ -305,6 +350,27 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
         upstream.map_err(|error| upstream_refusal(&error, !resource.is_empty(), passthrough)),
     )
     .await
+}
+
+/// The adapter a family call resolves to, or the refusal. A provider that
+/// did not map `native` has no such route: a 404, where an unmapped family
+/// is a 400 about the missing setting.
+fn resolve_target(
+    registry: &llm_proxy_core::ProviderRegistry,
+    spec: &FamilySpec,
+    provider: &str,
+    requested_model: &str,
+) -> Result<llm_proxy_core::ProviderAdapterTargetConfig, RouteError> {
+    registry
+        .resolve_provider_route(provider, spec.kind, requested_model)
+        .map_err(|error| match error {
+            ProviderRouteResolutionError::UnsupportedRoute { .. }
+                if spec.kind == ProviderRouteKind::Native =>
+            {
+                RouteError::NotFound
+            }
+            error => RouteError::from(EngineError::from_route_error(error)),
+        })
 }
 
 /// Whether `path` is one or more identifier segments: unreserved URL
@@ -365,12 +431,20 @@ async fn forward(
     if let Some(content_type) = outbound.content_type {
         extra_headers.insert(header::CONTENT_TYPE.to_string(), content_type);
     }
-    let inbound = inbound_headers_for_engine(outbound.headers);
-    for (name, value) in
-        llm_proxy_engine::select_forwarded_headers(&inbound, &target.forward_inbound_headers)
-    {
-        extra_headers.insert(name, value);
-    }
+    // The engine's own selection drops never-forwarded names even on a registry
+    // built in code; static config headers always win case-insensitively over
+    // forwarded inbound headers, matching `adapters::build_proxy_request`.
+    let forwarded_headers = llm_proxy_engine::select_forwarded_headers(
+        &inbound_headers_for_engine(outbound.headers),
+        &target.forward_inbound_headers,
+    )
+    .into_iter()
+    .filter(|(name, _)| {
+        !extra_headers
+            .keys()
+            .any(|configured| configured.eq_ignore_ascii_case(name))
+    })
+    .collect();
     let request = ProxyRequest {
         url: outbound.url,
         auth: AuthHeaders {
@@ -380,7 +454,7 @@ async fn forward(
         body: outbound.body,
         stream: false,
         extra_headers,
-        forwarded_headers: HashMap::new(),
+        forwarded_headers,
     };
     client.send_raw(outbound.method, request).await
 }
@@ -424,7 +498,7 @@ async fn account(
                     usage,
                     state
                         .providers()
-                        .pricing_for(&target.provider_name, &target.upstream_model),
+                        .pricing_for(&target.provider_name, ctx.billed_model(target)),
                 )
             });
             admission.settle(
@@ -450,6 +524,7 @@ async fn account(
                     cost,
                     stop_reason: llm_proxy_protocol::core::StopReason::EndTurn,
                     latency_ms: elapsed_ms(ctx.start),
+                    ttft_ms: None,
                     credential_id: None,
                     cache_hit: false,
                 }));
@@ -478,7 +553,9 @@ async fn account(
 /// no top-level `usage` and reports under `meta.tokens`, falling back to
 /// `meta.billed_units`. Files and batch answers carry aggregate
 /// lifecycle usage, not this call's, and audio answers are not JSON —
-/// both stay [`UsageProvenance::SyntheticZero`]. The answer is
+/// both stay [`UsageProvenance::SyntheticZero`]. The native route reads
+/// a top-level `usage` object and nothing else, since what a provider
+/// serves under its own API is not known here. The answer is
 /// deserialized into a struct naming only the usage fields, so a large
 /// vector payload is skipped, never materialized.
 fn family_usage(kind: ProviderRouteKind, body: &[u8]) -> Option<Usage> {
@@ -487,6 +564,7 @@ fn family_usage(kind: ProviderRouteKind, body: &[u8]) -> Option<Usage> {
         ProviderRouteKind::Embeddings
             | ProviderRouteKind::Rerank
             | ProviderRouteKind::ImagesGenerations
+            | ProviderRouteKind::Native
     ) {
         return None;
     }
@@ -582,9 +660,15 @@ struct TokenCounts {
 /// bodies stand in for tokens at the coarse chars/4 rate (families have
 /// no chat-style estimator, so the outbound body length is what a TPM
 /// window or priced budget sees before settlement); opaque byte bodies —
-/// a multipart upload, a file — reserve zero: bytes are not tokens.
-fn input_estimate(spec: &FamilySpec, outbound_body: &[u8]) -> u64 {
-    if !spec.json {
+/// a multipart upload, a file — reserve zero: bytes are not tokens. The
+/// native route sends the body as it came, so its content type decides.
+fn input_estimate(spec: &FamilySpec, outbound_body: &[u8], content_type: Option<&str>) -> u64 {
+    let json = match spec.body {
+        FamilyBody::Aliased => true,
+        FamilyBody::Verbatim => false,
+        FamilyBody::VerbatimWithModel => is_json_content_type(content_type),
+    };
+    if !json {
         return 0;
     }
     u64::try_from(outbound_body.len())
@@ -595,7 +679,8 @@ fn input_estimate(spec: &FamilySpec, outbound_body: &[u8]) -> u64 {
 /// Rewrites the family body for egress: JSON families get their `model`
 /// field aliased (the one surgical edit); byte families pass through
 /// verbatim with their original content type, and a bodiless call
-/// (a `GET`, a `DELETE`, a cancel) stays bodiless. Returns the requested
+/// (a `GET`, a `DELETE`, a cancel) stays bodiless. The native route passes
+/// its body verbatim too and only reads the model. Returns the requested
 /// model name (for routing, admission and usage rows).
 fn prepare_body(
     spec: &FamilySpec,
@@ -603,16 +688,24 @@ fn prepare_body(
     headers: &HeaderMap,
     registry: &llm_proxy_core::ProviderRegistry,
     provider: &str,
-) -> (String, Vec<u8>, Option<String>) {
+) -> Result<(String, Vec<u8>, Option<String>), RouteError> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    if !spec.json || body.is_empty() {
-        return (String::new(), body.to_vec(), content_type);
+    match spec.body {
+        FamilyBody::Verbatim => return Ok((String::new(), body.to_vec(), content_type)),
+        FamilyBody::VerbatimWithModel => {
+            let model = body_model(body, content_type.as_deref())?;
+            return Ok((model, body.to_vec(), content_type));
+        }
+        FamilyBody::Aliased => {}
+    }
+    if body.is_empty() {
+        return Ok((String::new(), body.to_vec(), content_type));
     }
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return (String::new(), body.to_vec(), content_type);
+        return Ok((String::new(), body.to_vec(), content_type));
     };
     let requested = value
         .get("model")
@@ -632,7 +725,200 @@ fn prepare_body(
         }
     }
     let encoded = serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec());
-    (requested, encoded, Some("application/json".to_owned()))
+    Ok((requested, encoded, Some("application/json".to_owned())))
+}
+
+/// The `model` a JSON object body names, or empty when the body names none.
+/// Refuses duplicate top-level `model` keys (whose precedence differs across
+/// JSON parsers) and unparseable bodies sent as JSON so a verbatim request
+/// cannot bypass model-scoped admission, pricing or ledger attribution.
+fn body_model(body: &[u8], content_type: Option<&str>) -> Result<String, RouteError> {
+    if body.is_empty() {
+        return Ok(String::new());
+    }
+    match serde_json::from_slice::<BodyModel>(body) {
+        Ok(BodyModel::Named(model)) => Ok(model),
+        Ok(BodyModel::None) => Ok(String::new()),
+        Ok(BodyModel::Duplicate) => Err(RouteError::InvalidRequest(
+            "request body contains duplicate \"model\" fields".to_owned(),
+        )),
+        Err(error) if is_json_content_type(content_type) => Err(RouteError::InvalidRequest(
+            format!("invalid JSON body: {error}"),
+        )),
+        Err(_) => Ok(String::new()),
+    }
+}
+
+/// Absent content types count as JSON because `ProxyClient::send_raw` sends
+/// non-empty bodies without a caller type as `application/json`.
+fn is_json_content_type(content_type: Option<&str>) -> bool {
+    let Some(content_type) = content_type else {
+        return true;
+    };
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    essence == "application/json" || essence.ends_with("+json")
+}
+
+enum BodyModel {
+    None,
+    Named(String),
+    Duplicate,
+}
+
+impl<'de> serde::Deserialize<'de> for BodyModel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(BodyModelVisitor)
+    }
+}
+
+struct BodyModelVisitor;
+
+impl<'de> serde::de::Visitor<'de> for BodyModelVisitor {
+    type Value = BodyModel;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(BodyModel::None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = false;
+        let mut duplicate = false;
+        let mut model: Option<String> = None;
+        while let Some(key) = map.next_key::<ModelKey>()? {
+            if !matches!(key, ModelKey::Model) {
+                map.next_value::<serde::de::IgnoredAny>()?;
+                continue;
+            }
+            if seen {
+                duplicate = true;
+                map.next_value::<serde::de::IgnoredAny>()?;
+                continue;
+            }
+            seen = true;
+            if let ModelValue::String(name) = map.next_value::<ModelValue>()? {
+                model = Some(name);
+            }
+        }
+        if duplicate {
+            Ok(BodyModel::Duplicate)
+        } else if let Some(name) = model {
+            Ok(BodyModel::Named(name))
+        } else {
+            Ok(BodyModel::None)
+        }
+    }
+}
+
+enum ModelKey {
+    Model,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for ModelKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl serde::de::Visitor<'_> for KeyVisitor {
+            type Value = ModelKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(if value == "model" {
+                    ModelKey::Model
+                } else {
+                    ModelKey::Other
+                })
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+enum ModelValue {
+    String(String),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for ModelValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = ModelValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ModelValue::Other)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ModelValue::Other)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ModelValue::Other)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ModelValue::Other)
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ModelValue::String(value.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ModelValue::String(value))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ModelValue::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ModelValue::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ModelValue::Other)
+            }
+        }
+        deserializer.deserialize_any(ValueVisitor)
+    }
 }
 
 /// The provider's answer as the client receives it: its status, the
@@ -641,7 +927,13 @@ fn prepare_body(
 /// family decoders and relabels nothing.
 fn pass_through(answer: UpstreamResponse) -> Response {
     let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::OK);
+    // Nothing to describe: the type axum gives an empty body is not the
+    // upstream's.
+    let undescribed = answer.body.is_empty() && answer.content_type.is_none();
     let mut response = (status, answer.body).into_response();
+    if undescribed {
+        response.headers_mut().remove(header::CONTENT_TYPE);
+    }
     for (name, value) in [
         (header::CONTENT_TYPE, answer.content_type),
         (header::CONTENT_DISPOSITION, answer.content_disposition),
@@ -702,6 +994,7 @@ fn family_name(kind: ProviderRouteKind) -> &'static str {
         ProviderRouteKind::ImagesGenerations => FAMILY_IMAGES_GENERATIONS,
         ProviderRouteKind::Files => FAMILY_FILES,
         ProviderRouteKind::Batches => FAMILY_BATCHES,
+        ProviderRouteKind::Native => FAMILY_NATIVE,
         _ => "chat",
     }
 }
@@ -833,5 +1126,85 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_native_answer_reports_only_a_top_level_usage_object() {
+        let native = family_usage(
+            ProviderRouteKind::Native,
+            br#"{"id":"msg_1","usage":{"input_tokens":7,"output_tokens":3}}"#,
+        )
+        .expect("usage parsed");
+        assert_eq!((native.input_tokens, native.output_tokens), (7, 3));
+        assert_eq!(native.provenance, UsageProvenance::ProviderReported);
+        // Nothing else is read: not rerank's meta envelope, not a nested
+        // usage, and not a body that is not JSON.
+        for unanswered in [
+            &br#"{"meta":{"tokens":{"input_tokens":7}}}"#[..],
+            br#"{"data":[{"usage":{"prompt_tokens":9}}]}"#,
+            b"\x89PNG\r\n\x1a\n",
+            br#"{"usage":{"input_tokens":"7"}}"#,
+        ] {
+            assert!(
+                family_usage(ProviderRouteKind::Native, unanswered).is_none(),
+                "{unanswered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_native_body_model_is_the_top_level_one() {
+        assert_eq!(
+            body_model(
+                br#"{"model":"cheap-x","prompt":"hi"}"#,
+                Some("application/json")
+            )
+            .expect("valid JSON"),
+            "cheap-x"
+        );
+        // A model named deeper in the body does not name the request.
+        assert_eq!(
+            body_model(
+                br#"{"metadata":{"model":"cheap-x"}}"#,
+                Some("application/json")
+            )
+            .expect("valid JSON"),
+            ""
+        );
+        for naming_none in [&br#"{"prompt":"hi"}"#[..], br#"[]"#, b"", br#"{"model":7}"#] {
+            assert_eq!(
+                body_model(naming_none, Some("application/json")).expect("valid JSON"),
+                "",
+                "{naming_none:?}"
+            );
+        }
+        assert_eq!(
+            body_model(b"not json", Some("application/octet-stream"))
+                .expect("non-JSON content type passes through"),
+            ""
+        );
+        assert!(
+            matches!(
+                body_model(b"not json", Some("application/json")),
+                Err(RouteError::InvalidRequest(_))
+            ),
+            "unparseable JSON body is refused when sent as JSON"
+        );
+        for duplicate in [
+            &br#"{"model":"cheap-x","model":"pricey"}"#[..],
+            br#"{"model":"cheap-x","model":"cheap-x"}"#,
+            br#"{"model":7,"model":"pricey"}"#,
+            br#"{"model":"cheap-x","\u006dodel":"pricey"}"#,
+        ] {
+            for ct in [Some("application/json"), Some("text/plain"), None] {
+                assert!(
+                    matches!(
+                        body_model(duplicate, ct),
+                        Err(RouteError::InvalidRequest(_))
+                    ),
+                    "duplicate model key must be refused ({ct:?}): {duplicate:?}"
+                );
+            }
+        }
     }
 }

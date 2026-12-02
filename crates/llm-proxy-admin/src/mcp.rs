@@ -348,6 +348,7 @@ async fn call_tool(
                 ToolFailure::Server("no config was attached to this surface".to_owned())
             })?)
         }
+        // Observed rows only: no tool reads what an app reported.
         "usage_summary" => crate::routes::usage_summary_json(
             surface,
             arguments
@@ -358,6 +359,7 @@ async fn call_tool(
                 .get("group_by")
                 .and_then(Value::as_str)
                 .unwrap_or("provider"),
+            llm_proxy_storage::SourceFilter::Observed,
         )
         .await
         .map_err(from_action_error)?,

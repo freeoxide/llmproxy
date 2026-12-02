@@ -337,6 +337,7 @@ impl KeyPolicyInput {
                     rpd: self.rpd,
                 }),
                 budget,
+                windows: Vec::new(),
             })
         } else {
             Ok(ClientKeySpec::Verifier(verifier))
@@ -494,6 +495,19 @@ mod tests {
         assert!(
             store.list().expect("listed").is_empty(),
             "nothing was stored for the refused policy"
+        );
+    }
+
+    #[test]
+    fn a_windows_field_on_a_managed_key_is_refused_as_unknown() {
+        // Budget windows are a config-file key's feature: the managed-key
+        // policy does not carry them, and saying so beats dropping them.
+        let refused =
+            serde_json::from_str::<KeyPolicyInput>(r#"{"windows": [{"period": "week"}]}"#);
+        let error = refused.expect_err("windows is not a managed-key field");
+        assert!(
+            error.to_string().contains("unknown field `windows`"),
+            "got {error}"
         );
     }
 

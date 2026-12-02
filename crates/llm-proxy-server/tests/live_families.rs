@@ -151,6 +151,7 @@ fn provider(base: &str, aliases: &[(&str, &str)]) -> ProviderConfig {
             images_generations: route(ProviderRouteKind::ImagesGenerations),
             files: route(ProviderRouteKind::Files),
             batches: route(ProviderRouteKind::Batches),
+            native: None,
         },
         model_aliases: aliases
             .iter()
@@ -183,8 +184,11 @@ fn config() -> AppConfig {
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
             cache: Default::default(),
             idempotency: Default::default(),
             metrics: Default::default(),

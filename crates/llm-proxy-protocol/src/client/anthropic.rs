@@ -538,7 +538,17 @@ fn encode_usage(usage: &Usage) -> anthropic::Usage {
         output_tokens: usage.output_tokens,
         cache_creation_input_tokens: usage.cache_creation_input_tokens,
         cache_read_input_tokens: usage.cache_read_input_tokens,
-        cache_creation: None,
+        cache_creation: usage.cache_creation_1h_input_tokens.map(|one_hour| {
+            anthropic::CacheCreation {
+                ephemeral_5m_input_tokens: Some(
+                    usage
+                        .cache_creation_input_tokens
+                        .unwrap_or(0)
+                        .saturating_sub(one_hour),
+                ),
+                ephemeral_1h_input_tokens: Some(one_hour),
+            }
+        }),
     }
 }
 
@@ -1566,21 +1576,65 @@ mod tests {
         }
     }
 
-    #[test]
-    fn usage_mapping() {
-        let usage = Usage {
+    fn usage_with_cache_writes(total: Option<i32>, one_hour: Option<i32>) -> Usage {
+        Usage {
             input_tokens: 100,
             output_tokens: 200,
             reasoning_tokens: None,
-            cache_creation_input_tokens: Some(10),
+            cache_creation_input_tokens: total,
+            cache_creation_1h_input_tokens: one_hour,
             cache_read_input_tokens: Some(5),
             provenance: UsageProvenance::ProviderReported,
-        };
-        let out = encode_usage(&usage);
+        }
+    }
+
+    #[test]
+    fn usage_mapping() {
+        let out = encode_usage(&usage_with_cache_writes(Some(10), None));
         assert_eq!(out.input_tokens, 100);
         assert_eq!(out.output_tokens, 200);
         assert_eq!(out.cache_creation_input_tokens, Some(10));
         assert_eq!(out.cache_read_input_tokens, Some(5));
+        assert!(
+            out.cache_creation.is_none(),
+            "a usage that reports no split carries no breakdown object: {:?}",
+            out.cache_creation
+        );
+    }
+
+    #[test]
+    fn a_reported_cache_split_reaches_the_client_breakdown() {
+        let usage = usage_with_cache_writes(Some(10), Some(6));
+        let out = encode_usage(&usage);
+        assert_eq!(out.cache_creation_input_tokens, Some(10), "the total stays");
+        let json = serde_json::to_value(&out).expect("serializes");
+        assert_eq!(json["cache_creation"]["ephemeral_1h_input_tokens"], 6);
+        assert_eq!(json["cache_creation"]["ephemeral_5m_input_tokens"], 4);
+
+        // The split also reaches a whole response: the total and the breakdown.
+        let resp = CoreResponse {
+            id: Some("msg_split".into()),
+            model: ModelRef {
+                requested: "m".into(),
+                upstream: None,
+            },
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+            stop_reason: StopReason::EndTurn,
+            stop_sequence: None,
+            usage,
+            provider_meta: serde_json::Map::new(),
+            cost: None,
+        };
+        let json =
+            serde_json::to_value(encode_response(resp).expect("encodes")).expect("serializes");
+        assert_eq!(json["usage"]["cache_creation_input_tokens"], 10);
+        assert_eq!(
+            json["usage"]["cache_creation"]["ephemeral_1h_input_tokens"],
+            6
+        );
     }
 
     #[test]

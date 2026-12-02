@@ -24,10 +24,10 @@ use llm_proxy_engine::{
     InboundRequest,
 };
 use llm_proxy_guardrails::{
-    FailPolicy, GuardMode, GuardRule, GuardVerdict, Guardrail, PatternRule, RuleError,
-    request_texts, response_texts,
+    DigestKey, FailPolicy, GuardMode, GuardRule, GuardVerdict, Guardrail, PatternRule, Placeholder,
+    RuleAction, RuleError, RuleScope, request_texts, response_texts,
 };
-use llm_proxy_protocol::core::{CoreContent, CoreRequest, CoreResponse};
+use llm_proxy_protocol::core::{CoreContent, CoreMessage, CoreRequest, CoreResponse, CoreRole};
 use llm_proxy_storage::{EventBus, NoopBus};
 use tokio::sync::Mutex;
 
@@ -41,8 +41,8 @@ fn core_request(stream: bool, text: &str) -> CoreRequest {
             text: "You are a coding agent.".to_owned(),
             cache: None,
         }],
-        messages: vec![llm_proxy_protocol::core::CoreMessage {
-            role: llm_proxy_protocol::core::CoreRole::User,
+        messages: vec![CoreMessage {
+            role: CoreRole::User,
             content: vec![CoreContent::Text {
                 text: text.to_owned(),
                 cache: None,
@@ -55,6 +55,25 @@ fn core_request(stream: bool, text: &str) -> CoreRequest {
         metadata: Default::default(),
         provider_hints: Default::default(),
     }
+}
+
+/// The request with one more user turn: a tool result whose text is
+/// `output`, the shape an agent's command output takes on an
+/// Anthropic-dialect client.
+fn with_tool_result(mut request: CoreRequest, output: &str) -> CoreRequest {
+    request.messages.push(CoreMessage {
+        role: CoreRole::User,
+        content: vec![CoreContent::ToolResult {
+            tool_use_id: "toolu_1".to_owned(),
+            content: vec![CoreContent::Text {
+                text: output.to_owned(),
+                cache: None,
+            }],
+            is_error: false,
+            cache: None,
+        }],
+    });
+    request
 }
 
 fn core_response(text: &str) -> CoreResponse {
@@ -86,7 +105,7 @@ async fn a_non_matching_rule_leaves_request_and_response_texts_intact() {
     let rule = PatternRule::new(
         r"sk-[a-z0-9]{8,}",
         llm_proxy_guardrails::RuleAction::Mask {
-            placeholder: "[REDACTED]".to_owned(),
+            placeholder: Placeholder::Fixed("[REDACTED]".to_owned()),
         },
         llm_proxy_guardrails::RuleScope::Responses,
         "response-only masking",
@@ -628,6 +647,407 @@ async fn a_post_hoc_masking_guard_masks_the_response() {
 }
 
 // ---------------------------------------------------------------------------
+// Placeholders and what a rule sees.
+
+fn digest_rule(pattern: &str, key: &Arc<DigestKey>) -> PatternRule {
+    PatternRule::new(
+        pattern,
+        RuleAction::Mask {
+            placeholder: Placeholder::Digest(Arc::clone(key)),
+        },
+        RuleScope::Requests,
+        "digest rule",
+    )
+    .expect("rule")
+}
+
+async fn masked_text(rule: &PatternRule, text: &str) -> String {
+    match rule.check_request_text(text).await.expect("the rule runs") {
+        GuardVerdict::Mask(masked) => masked,
+        other => panic!("expected a mask, got {other:?}"),
+    }
+}
+
+fn key_at(path: &std::path::Path) -> Arc<DigestKey> {
+    Arc::new(DigestKey::load_or_create(path).expect("the key loads"))
+}
+
+#[tokio::test]
+async fn a_value_keeps_one_digest_placeholder_across_rules_and_takes_another_under_another_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = key_at(&dir.path().join("guardrails.key"));
+    let first = digest_rule(r"sk-[a-z0-9]+", &key);
+    let second = digest_rule(r"\bsk-[a-z0-9]+\b", &key);
+
+    let masked = masked_text(&first, "rotate sk-clientsecret77 now").await;
+    let digest = masked
+        .strip_prefix("rotate [REDACTED:")
+        .and_then(|rest| rest.strip_suffix("] now"))
+        .unwrap_or_else(|| panic!("the text around the match must stand, got {masked}"));
+    assert_eq!(digest.len(), 16, "got {masked}");
+    assert!(
+        digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase()),
+        "16 lowercase hex digits, got {masked}"
+    );
+
+    assert_eq!(
+        masked_text(&first, "rotate sk-clientsecret77 now").await,
+        masked
+    );
+    assert_eq!(
+        masked_text(&second, "rotate sk-clientsecret77 now").await,
+        masked
+    );
+    let other_value = masked_text(&first, "rotate sk-othersecret12 now").await;
+    assert_ne!(other_value, masked, "another value, another placeholder");
+
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_key = key_at(&other_dir.path().join("guardrails.key"));
+    let under_other_key = masked_text(
+        &digest_rule(r"sk-[a-z0-9]+", &other_key),
+        "rotate sk-clientsecret77 now",
+    )
+    .await;
+    assert_ne!(under_other_key, masked, "another key, another placeholder");
+    assert_ne!(key, other_key, "two created key files hold two keys");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_key_file_is_created_private_and_reads_back_as_the_same_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys").join("guardrails.key");
+    let key = DigestKey::load_or_create(&path).expect("the key is created");
+    let mode_of = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode_of(&path), 0o600, "the key file is owner-only");
+    assert_eq!(
+        mode_of(path.parent().expect("parent")),
+        0o700,
+        "a parent created for it is owner-only"
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("the file reads back").len(),
+        32,
+        "the file holds the key and nothing else"
+    );
+    assert_eq!(
+        DigestKey::load_or_create(&path).expect("the created file loads"),
+        key,
+        "a second call reads the same key"
+    );
+}
+
+#[test]
+fn a_key_file_of_the_wrong_length_is_an_error_and_is_left_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty: &[u8] = &[];
+    let long = [7u8; 33];
+    for bytes in [empty, b"short".as_slice(), long.as_slice()] {
+        let path = dir.path().join(format!("{}.key", bytes.len()));
+        std::fs::write(&path, bytes).unwrap();
+        let error = DigestKey::load_or_create(&path)
+            .expect_err("a key file of another length is never replaced");
+        let shown = error.to_string();
+        assert!(
+            shown.contains(&format!("holds {} bytes, not 32", bytes.len()))
+                && shown.contains(&path.display().to_string()),
+            "the error names the length and the file: {shown}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "the file is left as it was"
+        );
+    }
+}
+
+/// Several processes starting at once on one missing key file: every one
+/// ends with the same key, the file is whole, and nothing else is left.
+#[test]
+fn starts_that_race_on_a_missing_key_file_all_end_with_one_whole_key() {
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..200u32 {
+        let path = dir.path().join(format!("keys-{round}/guardrails.key"));
+        let barrier = Barrier::new(4);
+        let made = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        DigestKey::load_or_create(&path)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            made.iter()
+                .all(|result| matches!(result, Ok(key) if key == made[0].as_ref().unwrap())),
+            "round {round}: every starter got the same key, got {made:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap().len(),
+            32,
+            "round {round}: the key file is whole"
+        );
+        let left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            left,
+            [std::ffi::OsString::from("guardrails.key")],
+            "round {round}: no staged file is left behind"
+        );
+    }
+}
+
+/// An existing key file that group or others can read is still used, and
+/// the operator is warned by path; a file that is owner-only draws no
+/// warning.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_key_file_open_to_others_is_used_with_a_warning_naming_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guardrails.key");
+    let key = DigestKey::load_or_create(&path).unwrap();
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let logged = warnings_during(async || {
+        assert_eq!(DigestKey::load_or_create(&path).unwrap(), key);
+    })
+    .await;
+    assert!(
+        logged.contains(&path.display().to_string()) && logged.contains("mode 600"),
+        "the warning names the file and the fix: {logged}"
+    );
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let quiet = warnings_during(async || {
+        assert_eq!(DigestKey::load_or_create(&path).unwrap(), key);
+    })
+    .await;
+    assert!(
+        quiet.is_empty(),
+        "an owner-only key file draws no warning: {quiet}"
+    );
+}
+
+#[tokio::test]
+async fn a_fixed_placeholder_is_taken_literally() {
+    let rule = PatternRule::mask(r"(sk-)([a-z]+)", "$1").expect("rule");
+    assert_eq!(
+        masked_text(&rule, "key sk-clientsecret here").await,
+        "key $1 here"
+    );
+}
+
+/// A rule reads the text inside a tool result, where an agent's command
+/// output lands, like any other text.
+#[tokio::test]
+async fn a_rule_reads_the_text_inside_a_tool_result() {
+    let rule =
+        PatternRule::deny(r"sk-[a-z0-9]{8,}", "a client key is in the request").expect("rule");
+    let guard = Guardrail::deny_only(Arc::new(rule), FailPolicy::Closed);
+
+    let clean = with_tool_result(core_request(false, "run it"), "export KEY=REDACTED_VALUE");
+    let texts: Vec<String> = request_texts(&clean).collect();
+    assert_eq!(texts.len(), 3, "system, prompt and tool result: {texts:?}");
+    assert!(matches!(
+        guard.inspect_request(&clean).await,
+        Ok(GuardDecision::Allow)
+    ));
+
+    let dirty = with_tool_result(
+        core_request(false, "run it"),
+        "export KEY=sk-clientsecret77",
+    );
+    match guard.inspect_request(&dirty).await {
+        Ok(GuardDecision::Reject(message)) => assert!(message.contains("client key")),
+        other => panic!("a match inside a tool result is a match, got {other:?}"),
+    }
+}
+
+/// Masking rewrites text blocks and nothing else: a thinking block is
+/// bound to its signature, tool-call input is an argument object, and
+/// images and documents are opaque sources.
+#[tokio::test]
+async fn masking_changes_text_blocks_and_leaves_every_other_block_alone() {
+    let rule = PatternRule::mask(r"sk-[a-z0-9]{8,}", "[REDACTED]").expect("rule");
+    let guard = Guardrail::masking(Arc::new(rule), FailPolicy::Closed);
+
+    let untouched = [
+        CoreContent::Thinking {
+            text: "sk-thinkingsecret1".to_owned(),
+            signature: Some("sig-sk-signature11".to_owned()),
+        },
+        CoreContent::ToolUse {
+            id: "toolu_9".to_owned(),
+            name: "shell".to_owned(),
+            input: serde_json::json!({"command": "echo sk-toolinsecret99"}),
+            signature: None,
+        },
+        CoreContent::Image {
+            source: serde_json::json!({"url": "data:;sk-imagesecret55"}),
+        },
+        CoreContent::Document {
+            source: serde_json::json!({"text": "sk-docsecret1234"}),
+        },
+        CoreContent::Opaque {
+            block: serde_json::json!({"type": "future_block", "data": "sk-opaquesecret77"}),
+        },
+    ];
+    let mut request = core_request(false, "rotate sk-clientsecret77 now");
+    request.messages[0]
+        .content
+        .splice(1..1, untouched.iter().cloned());
+    request = with_tool_result(request, "export KEY=sk-clientsecret77");
+
+    guard
+        .transform_request(&mut request)
+        .await
+        .expect("the mask pass runs");
+
+    let after_first_turn = &request.messages[0].content;
+    assert_eq!(
+        after_first_turn.first(),
+        Some(&CoreContent::Text {
+            text: "rotate [REDACTED] now".to_owned(),
+            cache: None,
+        })
+    );
+    assert_eq!(&after_first_turn[1..], &untouched[..]);
+    match request.messages[1].content.first() {
+        Some(CoreContent::ToolResult { content, .. }) => assert_eq!(
+            content,
+            &vec![CoreContent::Text {
+                text: "export KEY=[REDACTED]".to_owned(),
+                cache: None,
+            }]
+        ),
+        other => panic!("the tool result is still a tool result, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The warn action.
+
+/// The warning lines the current thread writes while `probe` runs.
+async fn warnings_during<F, Fut>(probe: F) -> String
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let buffer = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(WarningBuffer(Arc::clone(&buffer)))
+        .with_filter(tracing_subscriber::filter::LevelFilter::WARN);
+    let subscriber = tracing_subscriber::registry().with(layer);
+    {
+        let _default = tracing::subscriber::set_default(subscriber);
+        probe().await;
+    }
+    let bytes = buffer.lock().expect("buffer lock").clone();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[derive(Clone)]
+struct WarningBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for WarningBuffer {
+    type Writer = WarningBufferGuard<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        WarningBufferGuard(self.0.lock().expect("buffer lock"))
+    }
+}
+
+struct WarningBufferGuard<'a>(std::sync::MutexGuard<'a, Vec<u8>>);
+
+impl std::io::Write for WarningBufferGuard<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_warn_rule_passes_the_text_and_the_stream_and_logs_the_rule_not_the_match() {
+    let rule = PatternRule::new(
+        r"sk-[a-z0-9]{8,}",
+        RuleAction::Warn,
+        RuleScope::Requests,
+        "client key in the prompt",
+    )
+    .expect("rule");
+    let guard = Guardrail::deny_only(Arc::new(rule), FailPolicy::Closed);
+
+    let mut request = core_request(false, "rotate sk-clientsecret77 and sk-othersecret12 now");
+    let before = request.clone();
+    let logged = warnings_during(async || {
+        assert!(matches!(
+            guard.inspect_request(&request).await,
+            Ok(GuardDecision::Allow)
+        ));
+        guard
+            .transform_request(&mut request)
+            .await
+            .expect("a warn rule never fails a text");
+        assert!(matches!(
+            guard
+                .inspect_request(&core_request(true, "stream sk-clientsecret77"))
+                .await,
+            Ok(GuardDecision::Allow)
+        ));
+    })
+    .await;
+    assert_eq!(request, before, "a warn rule changes nothing");
+    assert!(
+        logged.contains("client key in the prompt") && logged.contains("hits=2"),
+        "the warning names the rule and counts the matches: {logged}"
+    );
+    assert!(
+        !logged.contains("clientsecret77") && !logged.contains("othersecret12"),
+        "the warning never carries the matched text: {logged}"
+    );
+
+    let quiet = warnings_during(async || {
+        assert!(matches!(
+            guard
+                .inspect_request(&core_request(false, "nothing to see"))
+                .await,
+            Ok(GuardDecision::Allow)
+        ));
+    })
+    .await;
+    assert!(quiet.is_empty(), "no match, no warning: {quiet}");
+}
+
+// ---------------------------------------------------------------------------
 // Through a real engine against a loopback upstream.
 
 fn test_config() -> AppConfig {
@@ -648,8 +1068,11 @@ fn test_config() -> AppConfig {
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
             cache: Default::default(),
             idempotency: Default::default(),
             metrics: Default::default(),
@@ -697,6 +1120,12 @@ async fn spawn_upstream() -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
 async fn engine_with(
     guard: Arc<dyn Guard>,
 ) -> (Engine, String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    engine_with_guards(vec![guard]).await
+}
+
+async fn engine_with_guards(
+    guards: Vec<Arc<dyn Guard>>,
+) -> (Engine, String, Arc<Mutex<Vec<serde_json::Value>>>) {
     let (endpoint, captured) = spawn_upstream().await;
     let mut adapters = std::collections::HashMap::new();
     adapters.insert(
@@ -731,17 +1160,26 @@ async fn engine_with(
         prompt_cache: None,
     };
     let registry = ProviderRegistry::from_providers(vec![provider]).expect("registry");
-    let engine = EngineBuilder::new(test_config())
+    let mut builder = EngineBuilder::new(test_config())
         .providers(Arc::new(registry))
-        .guard(guard)
-        .event_bus(Arc::new(NoopBus) as Arc<dyn EventBus>)
-        .build()
-        .expect("engine builds");
+        .event_bus(Arc::new(NoopBus) as Arc<dyn EventBus>);
+    for guard in guards {
+        builder = builder.guard(guard);
+    }
+    let engine = builder.build().expect("engine builds");
     (engine, endpoint, captured)
 }
 
 fn engine_request(core: CoreRequest) -> EngineRequest {
-    let body = serde_json::json!({"model": "claude-sonnet-4-6", "max_tokens": 64});
+    engine_request_on(
+        core,
+        serde_json::json!({"model": "claude-sonnet-4-6", "max_tokens": 64}),
+    )
+}
+
+/// An Anthropic-dialect request whose raw client body is `wire`: with a
+/// same-format upstream, those bytes are what the passthrough would send.
+fn engine_request_on(core: CoreRequest, wire: serde_json::Value) -> EngineRequest {
     EngineRequest::new(
         "fake",
         ProviderRouteKind::Messages,
@@ -752,13 +1190,58 @@ fn engine_request(core: CoreRequest) -> EngineRequest {
             headers: Default::default(),
             wire: llm_proxy_adapters::client_wire::ClientWireRequest::new(
                 llm_proxy_adapters::client_wire::ClientWireFormat::AnthropicMessages,
-                body,
+                wire,
             ),
         },
     )
     .with_request_id("req-g")
     .with_caller("caller-g")
     .with_body_hash("hash-g")
+}
+
+/// A secret that appears only inside a tool result, where an agent's
+/// command output lands, reaches a same-format upstream masked. The
+/// rewrite sits outside the top-level text blocks, so the re-encode signal
+/// has to see it, or the raw passthrough carries the secret.
+#[tokio::test]
+async fn a_match_inside_a_tool_result_reaches_a_same_format_upstream_masked() {
+    let rule = PatternRule::mask(r"sk-[a-z0-9]{8,}", "[REDACTED]").expect("rule");
+    let guard = Arc::new(Guardrail::masking(Arc::new(rule), FailPolicy::Closed));
+    let (engine, _endpoint, captured) = engine_with(guard).await;
+
+    let output = "export KEY=sk-clientsecret77";
+    let wire = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "run it"},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": output},
+            ]},
+        ],
+    });
+    engine
+        .execute(engine_request_on(
+            with_tool_result(core_request(false, "run it"), output),
+            wire,
+        ))
+        .await
+        .expect("request served");
+
+    let upstream_text = captured
+        .lock()
+        .await
+        .pop()
+        .expect("upstream saw a request")
+        .to_string();
+    assert!(
+        !upstream_text.contains("sk-clientsecret77"),
+        "the tool result's secret reached the upstream: {upstream_text}"
+    );
+    assert!(
+        upstream_text.contains("[REDACTED]"),
+        "the masked core reached the upstream: {upstream_text}"
+    );
 }
 
 /// The done-when of the masking path: the secret never reaches the
@@ -828,6 +1311,57 @@ async fn a_response_only_masking_reaches_the_same_format_client_masked() {
         }
         other => panic!("text block expected, got {other:?}"),
     }
+}
+
+/// Guards run in the order they were added, and each judges what the ones
+/// before it left: a deny guard ahead of a masking guard sees the text the
+/// mask would have replaced and refuses it; behind it, the mask has already
+/// replaced the text and the request goes on masked.
+#[tokio::test]
+async fn guards_run_in_order_over_what_the_earlier_ones_left() {
+    let deny = || {
+        Arc::new(Guardrail::deny_only(
+            Arc::new(PatternRule::deny(r"sk-[a-z0-9]{8,}", "no client keys").expect("rule")),
+            FailPolicy::Closed,
+        )) as Arc<dyn Guard>
+    };
+    let mask = || {
+        Arc::new(Guardrail::masking(
+            Arc::new(PatternRule::mask(r"sk-[a-z0-9]{8,}", "[REDACTED]").expect("rule")),
+            FailPolicy::Closed,
+        )) as Arc<dyn Guard>
+    };
+    let prompt = "rotate sk-clientsecret77 now";
+
+    let (engine, _endpoint, captured) = engine_with_guards(vec![deny(), mask()]).await;
+    let error = engine
+        .execute(engine_request(core_request(false, prompt)))
+        .await
+        .expect_err("the deny guard comes first and sees the text");
+    assert!(
+        matches!(&error, EngineError::InvalidRequest(message) if message.contains("no client keys")),
+        "got {error:?}"
+    );
+    assert!(
+        captured.lock().await.is_empty(),
+        "nothing reached the upstream"
+    );
+
+    let (engine, _endpoint, captured) = engine_with_guards(vec![mask(), deny()]).await;
+    engine
+        .execute(engine_request(core_request(false, prompt)))
+        .await
+        .expect("the mask comes first, and the deny guard then sees a placeholder");
+    let upstream = captured
+        .lock()
+        .await
+        .pop()
+        .expect("upstream saw a request")
+        .to_string();
+    assert!(
+        !upstream.contains("sk-clientsecret77") && upstream.contains("[REDACTED]"),
+        "the masked text went on: {upstream}"
+    );
 }
 
 /// A denied request never reaches the upstream at all.

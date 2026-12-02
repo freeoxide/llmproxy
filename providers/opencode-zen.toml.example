@@ -46,6 +46,8 @@ generate_content = "gemini"
 # Per-model USD-per-token pricing, keyed by the upstream model id (after alias
 # resolution). Used for cost estimation only; not enforced for routing.
 # Optional fields (cache_creation, cache_read, reasoning) default to 0.
+# cache_creation_1h prices the cache writes a provider reports as 1-hour
+# entries; left out, they are priced at cache_creation.
 #
 # IMPORTANT: always quote decimal values, e.g. input = "0.0000014".
 # An unquoted 0.0000014 is parsed by TOML as f64 (losing precision), and
@@ -55,6 +57,7 @@ generate_content = "gemini"
 # input = "0.0000025"
 # output = "0.000010"
 # cache_creation = "0.000003"
+# cache_creation_1h = "0.000006"
 # cache_read = "0.00000125"
 # reasoning = "0.000010"
 

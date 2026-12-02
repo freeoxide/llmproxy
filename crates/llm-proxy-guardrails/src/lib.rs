@@ -12,7 +12,12 @@
 //!   [`Guard::transform_request`](llm_proxy_engine::Guard::transform_request)
 //!   and
 //!   [`Guard::transform_response`](llm_proxy_engine::Guard::transform_response).
-//!   A match can straddle two stream chunks, and this crate does not yet
+//!   A placeholder is a fixed string or a digest of the matched bytes under
+//!   a [`DigestKey`], so the same value always becomes the same text.
+//! - A rule sees text blocks only: system prompts, message content, the
+//!   content of tool results and response text. Thinking blocks, tool-call
+//!   input, images, documents and opaque blocks are never read or changed.
+//! - A match can straddle two stream chunks, and this crate does not yet
 //!   carry per-request masking state, so **a masking guard rejects
 //!   streaming requests instead of masking them unsafely** — the plan 09
 //!   rule. Deny-only guards let streams through. A rule that answers
@@ -21,16 +26,20 @@
 //!   policy rather than a silent pass-through; a post-hoc guard applies
 //!   mask verdicts to the completed response.
 //!
-//! The crate is opt-in: it never becomes a dependency of the engine, the
-//! server or the daemon. Embedders add guards through
+//! The crate is opt-in. The engine never depends on it; the server takes it
+//! behind its `guardrails` feature, which builds the guards that
+//! `[server.guardrails]` configures, and the daemon and the SDK forward that
+//! feature. An embedder can also add its own guards through
 //! [`EngineBuilder::guard`](llm_proxy_engine::EngineBuilder::guard).
 
 #![deny(missing_docs)]
 
+mod digest;
 mod pattern;
 mod text;
 
-pub use pattern::{PatternRule, RuleAction, RuleScope};
+pub use digest::{DigestError, DigestKey};
+pub use pattern::{PatternRule, Placeholder, RuleAction, RuleScope};
 pub use text::{mask_request_texts, mask_response_texts, request_texts, response_texts};
 
 use std::sync::Arc;
@@ -239,6 +248,10 @@ impl Guard for Guardrail {
             }
         }
         Ok(GuardDecision::Allow)
+    }
+
+    fn may_transform_request(&self) -> bool {
+        self.mode == GuardMode::Buffered
     }
 
     async fn transform_request(&self, request: &mut CoreRequest) -> Result<(), EngineError> {

@@ -419,6 +419,7 @@ mod tests {
                 images_generations: None,
                 files: None,
                 batches: None,
+                native: None,
             },
             model_aliases: HashMap::new(),
             discovery: None,
@@ -455,8 +456,11 @@ mod tests {
                     endpoint_families: Default::default(),
                     upstream_timeouts: Default::default(),
                     bare_v1: Default::default(),
+                    ollama: Default::default(),
+                    tls: None,
                     preflight: Default::default(),
                     semantic_cache: Default::default(),
+                    guardrails: Default::default(),
                 },
                 auth: Default::default(),
                 storage: None,
@@ -1946,8 +1950,21 @@ mod tests {
             .expect("served");
         assert_eq!(response.status(), StatusCode::OK);
         let value: Value = serde_json::from_str(&body_text(response).await).expect("json response");
+        // An entry carries more than its id (what an Ollama client requires of
+        // a listing); which models are listed is what this pins.
+        let listed = Value::Array(
+            value["models"]
+                .as_array()
+                .map(|models| {
+                    models
+                        .iter()
+                        .map(|model| json!({"name": model["name"], "model": model["model"]}))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        );
         assert_eq!(
-            value["models"],
+            listed,
             json!([
                 {"name": "alpha-model", "model": "alpha-model"},
                 {"name": "beta-model", "model": "beta-model"},

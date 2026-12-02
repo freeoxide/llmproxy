@@ -801,6 +801,7 @@ mod tests {
                 output_tokens: 5,
                 reasoning_tokens: Some(3),
                 cache_creation_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: None,
                 provenance: UsageProvenance::ProviderReported,
             },

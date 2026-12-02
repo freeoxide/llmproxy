@@ -26,8 +26,11 @@
 //! #         endpoint_families: Default::default(),
 //! #         upstream_timeouts: Default::default(),
 //! #         bare_v1: Default::default(),
+//! #         ollama: Default::default(),
+//! #         tls: None,
 //! #         preflight: Default::default(),
 //! #         semantic_cache: Default::default(),
+//! #         guardrails: Default::default(),
 //! #         cache: Default::default(),
 //! #         idempotency: Default::default(),
 //! #         metrics: Default::default(),
@@ -46,10 +49,11 @@
 //! ```
 //!
 //! Cargo features: `server` (the axum binding, default), `sqlite` (the
-//! persistent ledger, default), `admin` (the read-only usage API),
-//! `semantic-cache` (the optional semantic cache, plan 09 step 5),
-//! `endpoint-families` (the non-chat routes, plan 09 step 7). With all
-//! defaults off you get the engine, adapters and transport only.
+//! persistent ledger, default), `admin` (the usage API), `guardrails`
+//! (request and response pattern guardrails), `semantic-cache` (the optional
+//! semantic cache, plan 09 step 5), `endpoint-families` (the non-chat routes,
+//! plan 09 step 7). With all defaults off you get the engine, adapters and
+//! transport only.
 
 #![deny(missing_docs)]
 

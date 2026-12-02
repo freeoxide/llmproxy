@@ -13,12 +13,24 @@ What the proxy stores, where, and for how long. Prompts and responses are
 | Response bytes | No | — | — |
 | Body digests | SHA-256 of the raw request body, on ledger rows | with the row | with the row |
 | Caller identity | Key id or `"anonymous"`, on ledger rows | with the row | with the row |
+| Session id | The `x-claude-code-session-id` header or the request's `metadata.user_id`, on the ledger row of each request that carries either | with the row | with the row |
+| Session pins | Session id, pool member, the time of the member's last answer and the cache token count it reported; only for a pool with `affinity.sticky = true` | In process memory, at most 4096, oldest dropped first; nothing on disk | Until dropped; kept across a hot reload, gone at a restart |
+| Reported usage rows (calls an app made straight to a vendor) | When an app posts them to `POST /usage/requests` on the admin listener, under the admin token: request id, provider and model names, an optional caller label, timestamps, token counts and costs. Never prompt or response content, and no body digest | SQLite (`usage.db`), marked reported. Under `[replica]` they stay in that local file: the shared usage stream does not carry them | with the row; under `max_rows` they go before the proxy's own rows |
 | Startup seed of day budgets and rpd | No — reads today's ledger rows back into memory, nothing new stored | read-only from the ledger | none |
 
 The ledger never carries prompt or response content: rows hold digests,
-token counts, costs, model names and error kinds. A test
+token counts, costs, model names, error kinds and the session id the client
+sent, when it sent one. A test
 (`cache_and_dedup::with_every_opt_in_off_nothing_is_stored_and_every_request_runs`)
 asserts that no recorded row contains prompt or response text.
+
+A key's budget windows (`[[auth.clients.<id>.windows]]`) are rebuilt from
+these rows when the daemon starts, so a week or month window outlives a
+restart. Without `[storage]` they start empty. Reported rows are left out
+of that rebuild and of the default `/usage` views; `/usage/requests` and
+`/usage/summary` list them with `?source=reported` or `?source=all`. The
+proxy owns its request ids: a report holding one gives way when the proxy
+writes for that id, and a warning naming the id is logged.
 
 ## Opt-in stores
 
@@ -111,6 +123,9 @@ feature off, nothing it would store exists anywhere.
   `auth.mode = "none"` every request is the `anonymous` caller, so these
   stores are shared by all clients of that (loopback-only) listener; use
   client keys to separate callers.
+- **With guardrails:** the rules judge every request before the cache is
+  consulted, so a hit never answers what a rule refuses, and a masked
+  request is what gets stored.
 - **Note:** the default embedder is offline and deterministic (hashed
   character trigrams); it stores only the derived vector, never the
   prompt text.
@@ -132,16 +147,34 @@ features)
 - **Stores:** the same data the in-process admission state holds —
   per-caller request counts, token reservations, micro-USD spend and
   reservations, in-flight slot counts, lease records (caller, member,
-  model, reserved amounts), cooldown reset times, and usage events as
-  JSON (the same ledger rows, no prompt or response bytes). No prompt or
-  response content crosses this seam; the body digest is the only body
-  derivative.
+  model, reserved amounts, and the budget windows a lease holds),
+  cooldown reset times and reasons (rate-limited, upstream error or
+  rejected credential), session pins (session id, member name, the time
+  the member last served the session and the cache token count that answer
+  reported), and usage events as JSON (the same ledger rows, no prompt or
+  response bytes). A budget window adds its own counters,
+  keyed by caller, window, bucket and, for a model-scoped window, the
+  model globs from the key's configuration. In Redis the counters that hold
+  reservations also list the leases holding in them, with their reserved
+  amounts. No prompt or response content crosses this seam; the body digest
+  is the only body derivative.
 - **Where:** the configured Redis (keyed under the shared prefix; keys
-  expire on their window TTLs, leases after 1h) or Postgres (the
-  replica schema; window rows are purged on a timer).
-- **Retention:** window rows live only as long as their window (plus a
-  bounded grace); usage events live until the operator drains or drops
-  them.
+  expire on their window TTLs, leases after 1h, pins 24h after their last
+  record) or Postgres (the replica schema; window rows and pins are purged
+  on a timer). In Redis a cooldown is two keys, its reset and its reason,
+  written and deleted together; their names share no hash tag, so a Redis
+  Cluster deployment needs one.
+- **Retention:** budget-window rows live as long as their window plus 48 h
+  for late settlements (a week's for 7 days and 48 h, a month's for its
+  length and 48 h; in Redis the list of leases holding in one, an hour
+  longer); minute rows live two minutes past their minute, day rows
+  48 h and session pins 24 h past the member's last answer; usage events
+  live until the operator drains or drops them.
+- **Leases never settled** (a crashed replica): Postgres releases what a
+  lease held when the purge drops it, an hour after it was made. In Redis
+  the lease record expires after 1h; a budget window then takes the
+  lease's reservation back at its next check, and the other counters keep
+  theirs until they lapse.
 
 ### MCP gateway — `[mcp]` (the `mcp-gateway` feature)
 
@@ -152,11 +185,22 @@ features)
   arguments to the configured upstream MCP servers — the same egress the
   proxy performs for chat — and retains none of them.
 
-### Guardrails — the `llm-proxy-guardrails` crate
+### Guardrails — `[server.guardrails]` (the `guardrails` feature)
 
-- **Stores:** nothing. Guards are configuration (patterns, actions);
-  masking rewrites text in flight. Fail-policy choices are logged as
-  events, without the text that triggered them.
+- **Stores:** nothing from a request or a response. Guards are
+  configuration (patterns, actions); masking rewrites text in flight and
+  keeps no value a placeholder replaced. A warn rule logs its label and
+  the number of matches, never the matched text. A fail-policy choice is
+  logged as an event, without the text that triggered it.
+- **Where:** a mask rule without a `placeholder` derives its placeholders
+  under a 32-byte key in `key_file`, a path taken from the config file's
+  directory when it is relative. A missing key is written beside the file
+  and linked into place with mode 0600, so it is only ever seen whole and
+  a key already there is never replaced. A file of another length is
+  refused and left alone. One that group or others can read is used, with
+  a warning naming it.
+- **Retention:** the key file stays until the operator deletes it.
+  Replacing the key changes every placeholder.
 
 ## Not built
 

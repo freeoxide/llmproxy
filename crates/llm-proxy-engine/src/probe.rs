@@ -204,7 +204,7 @@ fn probe_request(model: &str, upstream_model: &str) -> CoreRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::health::{CooldownStore, Cooldowns};
+    use crate::health::{CooldownReason, CooldownStore, Cooldowns};
     use std::time::Duration;
 
     #[test]
@@ -220,7 +220,11 @@ mod tests {
         let store = CooldownStore::new();
         let now = time::OffsetDateTime::now_utc();
         store
-            .cooldown_provider("member", now + Duration::from_secs(600))
+            .cooldown_provider(
+                "member",
+                now + Duration::from_secs(600),
+                CooldownReason::UpstreamError,
+            )
             .await;
         assert!(!store.provider_available("member", now).await);
         // What a successful probe does:
