@@ -702,10 +702,10 @@ pub fn load_registry_with_checks(
     }
 
     // The root Ollama API's target, for the same reason.
-    let ollama_problems =
-        llm_proxy_core::ollama_target_problems(&app_config.server.ollama, |name| {
-            registry.contains_route(name)
-        });
+    let ollama_problems = llm_proxy_core::provider_config::ollama_target_problems(
+        &app_config.server.ollama,
+        |name| registry.contains_route(name),
+    );
     if !ollama_problems.is_empty() {
         anyhow::bail!(
             "validating [server.ollama] against the loaded providers and pools: {}",
@@ -762,21 +762,40 @@ fn providers_with_family_routes(registry: &ProviderRegistry) -> Vec<String> {
         .collect()
 }
 
+/// Base URL (without its query string) of a provider's mapped `native` adapter,
+/// or `None` when the provider does not map `native`.
+pub(crate) fn native_route_base(provider: &ProviderConfig) -> Option<&str> {
+    let native = provider.routes.native.as_deref()?;
+    Some(
+        provider
+            .adapters
+            .get(native)
+            .map_or("<no such adapter>", |adapter| {
+                llm_proxy_core::provider_config::endpoint_without_query(&adapter.endpoint)
+            }),
+    )
+}
+
+/// Warning text for one provider that maps `native`, naming the provider and
+/// the mapped base URL without its query string.
+pub fn native_route_warning(provider: &ProviderConfig) -> Option<String> {
+    let base = native_route_base(provider)?;
+    Some(format!(
+        "NATIVE ROUTE: provider '{}' maps native to {base} — every path under this base is \
+         forwarded with this provider's own credential; a vendor that serves account management \
+         under the same base exposes it to every caller that passes client auth",
+        provider.name
+    ))
+}
+
 /// Emit one warning per provider that maps `native`: the route hands that
 /// provider's credential to every path under the mapped adapter's base
 /// URL. The base is named without its query, which can carry a key.
 pub fn warn_native_routes(registry: &ProviderRegistry) {
-    use llm_proxy_core::provider_config::endpoint_without_query;
     for provider in registry.iter() {
-        let Some(native) = provider.routes.native.as_deref() else {
+        let Some(base) = native_route_base(provider) else {
             continue;
         };
-        let base = provider
-            .adapters
-            .get(native)
-            .map_or("<no such adapter>", |adapter| {
-                endpoint_without_query(&adapter.endpoint)
-            });
         tracing::warn!(
             provider = %provider.name,
             base,

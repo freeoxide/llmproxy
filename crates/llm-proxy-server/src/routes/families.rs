@@ -240,7 +240,13 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
     // an unattributable failure row alone.
     let registry = state.providers();
     let (requested_model, outbound_body, outbound_content_type) =
-        prepare_body(spec, &body, headers, &registry, provider);
+        match prepare_body(spec, &body, headers, &registry, provider) {
+            Ok(prepared) => prepared,
+            Err(refusal) => {
+                emit_family_request(state.event_bus(), &ctx);
+                return family_error(state.event_bus(), &ctx, &refusal);
+            }
+        };
     ctx.requested_model = requested_model;
     emit_family_request(state.event_bus(), &ctx);
 
@@ -413,15 +419,20 @@ async fn forward(
     if let Some(content_type) = outbound.content_type {
         extra_headers.insert(header::CONTENT_TYPE.to_string(), content_type);
     }
-    // The engine's own selection, so a never-forwarded name is dropped here
-    // too when a registry built in code allowlists one: a client credential
-    // reaches the upstream only as the picked `api_key`.
-    for (name, value) in llm_proxy_engine::select_forwarded_headers(
+    // The engine's own selection drops never-forwarded names even on a registry
+    // built in code; static config headers always win case-insensitively over
+    // forwarded inbound headers, matching `adapters::build_proxy_request`.
+    let forwarded_headers = llm_proxy_engine::select_forwarded_headers(
         &inbound_headers_for_engine(outbound.headers),
         &target.forward_inbound_headers,
-    ) {
-        extra_headers.insert(name, value);
-    }
+    )
+    .into_iter()
+    .filter(|(name, _)| {
+        !extra_headers
+            .keys()
+            .any(|configured| configured.eq_ignore_ascii_case(name))
+    })
+    .collect();
     let request = ProxyRequest {
         url: outbound.url,
         auth: AuthHeaders {
@@ -431,7 +442,7 @@ async fn forward(
         body: outbound.body,
         stream: false,
         extra_headers,
-        forwarded_headers: HashMap::new(),
+        forwarded_headers,
     };
     client.send_raw(outbound.method, request).await
 }
@@ -645,21 +656,24 @@ fn prepare_body(
     headers: &HeaderMap,
     registry: &llm_proxy_core::ProviderRegistry,
     provider: &str,
-) -> (String, Vec<u8>, Option<String>) {
+) -> Result<(String, Vec<u8>, Option<String>), RouteError> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     match spec.body {
-        FamilyBody::Verbatim => return (String::new(), body.to_vec(), content_type),
-        FamilyBody::VerbatimWithModel => return (body_model(body), body.to_vec(), content_type),
+        FamilyBody::Verbatim => return Ok((String::new(), body.to_vec(), content_type)),
+        FamilyBody::VerbatimWithModel => {
+            let model = body_model(body, content_type.as_deref())?;
+            return Ok((model, body.to_vec(), content_type));
+        }
         FamilyBody::Aliased => {}
     }
     if body.is_empty() {
-        return (String::new(), body.to_vec(), content_type);
+        return Ok((String::new(), body.to_vec(), content_type));
     }
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return (String::new(), body.to_vec(), content_type);
+        return Ok((String::new(), body.to_vec(), content_type));
     };
     let requested = value
         .get("model")
@@ -679,22 +693,200 @@ fn prepare_body(
         }
     }
     let encoded = serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec());
-    (requested, encoded, Some("application/json".to_owned()))
+    Ok((requested, encoded, Some("application/json".to_owned())))
 }
 
-/// The `model` a JSON object body names, or empty when the body is not one
-/// or names none. Deserializing into a struct that names only that field
-/// skips every other field without allocating it.
-fn body_model(body: &[u8]) -> String {
-    serde_json::from_slice::<NamedModel>(body)
-        .map(|named| named.model)
-        .unwrap_or_default()
+/// The `model` a JSON object body names, or empty when the body names none.
+/// Refuses duplicate top-level `model` keys (whose precedence differs across
+/// JSON parsers) and unparseable bodies sent as JSON so a verbatim request
+/// cannot bypass model-scoped admission, pricing or ledger attribution.
+fn body_model(body: &[u8], content_type: Option<&str>) -> Result<String, RouteError> {
+    if body.is_empty() {
+        return Ok(String::new());
+    }
+    match serde_json::from_slice::<BodyModel>(body) {
+        Ok(BodyModel::Named(model)) => Ok(model),
+        Ok(BodyModel::None) => Ok(String::new()),
+        Ok(BodyModel::Duplicate) => Err(RouteError::InvalidRequest(
+            "request body contains duplicate \"model\" fields".to_owned(),
+        )),
+        Err(error) if is_json_content_type(content_type) => Err(RouteError::InvalidRequest(
+            format!("invalid JSON body: {error}"),
+        )),
+        Err(_) => Ok(String::new()),
+    }
 }
 
-#[derive(serde::Deserialize)]
-struct NamedModel {
-    #[serde(default)]
-    model: String,
+/// Absent content types count as JSON because `ProxyClient::send_raw` sends
+/// non-empty bodies without a caller type as `application/json`.
+fn is_json_content_type(content_type: Option<&str>) -> bool {
+    let Some(content_type) = content_type else {
+        return true;
+    };
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    essence == "application/json" || essence.ends_with("+json")
+}
+
+enum BodyModel {
+    None,
+    Named(String),
+    Duplicate,
+}
+
+impl<'de> serde::Deserialize<'de> for BodyModel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(BodyModelVisitor)
+    }
+}
+
+struct BodyModelVisitor;
+
+impl<'de> serde::de::Visitor<'de> for BodyModelVisitor {
+    type Value = BodyModel;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(BodyModel::None)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(BodyModel::None)
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = false;
+        let mut duplicate = false;
+        let mut model: Option<String> = None;
+        while let Some(key) = map.next_key::<ModelKey>()? {
+            if !matches!(key, ModelKey::Model) {
+                map.next_value::<serde::de::IgnoredAny>()?;
+                continue;
+            }
+            if seen {
+                duplicate = true;
+                map.next_value::<serde::de::IgnoredAny>()?;
+                continue;
+            }
+            seen = true;
+            if let ModelValue::String(name) = map.next_value::<ModelValue>()? {
+                model = Some(name);
+            }
+        }
+        if duplicate {
+            Ok(BodyModel::Duplicate)
+        } else if let Some(name) = model {
+            Ok(BodyModel::Named(name))
+        } else {
+            Ok(BodyModel::None)
+        }
+    }
+}
+
+enum ModelKey {
+    Model,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for ModelKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl serde::de::Visitor<'_> for KeyVisitor {
+            type Value = ModelKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(if value == "model" {
+                    ModelKey::Model
+                } else {
+                    ModelKey::Other
+                })
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+enum ModelValue {
+    String(String),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for ModelValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = ModelValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ModelValue::Other)
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ModelValue::Other)
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ModelValue::Other)
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ModelValue::Other)
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ModelValue::String(value.to_owned()))
+            }
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ModelValue::String(value))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ModelValue::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ModelValue::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ModelValue::Other)
+            }
+        }
+        deserializer.deserialize_any(ValueVisitor)
+    }
 }
 
 /// The provider's answer as the client receives it: its status, the
@@ -931,19 +1123,56 @@ mod tests {
     #[test]
     fn the_native_body_model_is_the_top_level_one() {
         assert_eq!(
-            body_model(br#"{"model":"cheap-x","prompt":"hi"}"#),
+            body_model(
+                br#"{"model":"cheap-x","prompt":"hi"}"#,
+                Some("application/json")
+            )
+            .expect("valid JSON"),
             "cheap-x"
         );
         // A model named deeper in the body does not name the request.
-        assert_eq!(body_model(br#"{"metadata":{"model":"cheap-x"}}"#), "");
-        for naming_none in [
-            &br#"{"prompt":"hi"}"#[..],
-            br#"[]"#,
-            b"",
-            br#"{"model":7}"#,
-            b"not json",
+        assert_eq!(
+            body_model(
+                br#"{"metadata":{"model":"cheap-x"}}"#,
+                Some("application/json")
+            )
+            .expect("valid JSON"),
+            ""
+        );
+        for naming_none in [&br#"{"prompt":"hi"}"#[..], br#"[]"#, b"", br#"{"model":7}"#] {
+            assert_eq!(
+                body_model(naming_none, Some("application/json")).expect("valid JSON"),
+                "",
+                "{naming_none:?}"
+            );
+        }
+        assert_eq!(
+            body_model(b"not json", Some("application/octet-stream"))
+                .expect("non-JSON content type passes through"),
+            ""
+        );
+        assert!(
+            matches!(
+                body_model(b"not json", Some("application/json")),
+                Err(RouteError::InvalidRequest(_))
+            ),
+            "unparseable JSON body is refused when sent as JSON"
+        );
+        for duplicate in [
+            &br#"{"model":"cheap-x","model":"pricey"}"#[..],
+            br#"{"model":"cheap-x","model":"cheap-x"}"#,
+            br#"{"model":7,"model":"pricey"}"#,
+            br#"{"model":"cheap-x","\u006dodel":"pricey"}"#,
         ] {
-            assert_eq!(body_model(naming_none), "", "{naming_none:?}");
+            for ct in [Some("application/json"), Some("text/plain"), None] {
+                assert!(
+                    matches!(
+                        body_model(duplicate, ct),
+                        Err(RouteError::InvalidRequest(_))
+                    ),
+                    "duplicate model key must be refused ({ct:?}): {duplicate:?}"
+                );
+            }
         }
     }
 }

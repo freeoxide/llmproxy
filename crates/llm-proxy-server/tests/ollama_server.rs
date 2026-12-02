@@ -17,10 +17,11 @@ mod tests {
         routing::post,
     };
     use llm_proxy_adapters::ProviderAdapterRegistry;
+    use llm_proxy_core::provider_config::OllamaServerConfig;
     use llm_proxy_core::{
-        AppConfig, AuthStyle, OllamaServerConfig, PoolConfig, ProviderAdapterConfig,
-        ProviderCatalogConfig, ProviderCatalogMode, ProviderConfig, ProviderRegistry,
-        ProviderRoutesConfig, ServerConfig, StaticModelCatalogEntry,
+        AppConfig, AuthStyle, PoolConfig, ProviderAdapterConfig, ProviderCatalogConfig,
+        ProviderCatalogMode, ProviderConfig, ProviderRegistry, ProviderRoutesConfig, ServerConfig,
+        StaticModelCatalogEntry,
     };
     use llm_proxy_server::{AppState, BuildInfo, ClientAuth, build_router};
     use llm_proxy_transport::ProxyClient;
@@ -1283,6 +1284,7 @@ mod tests {
                 _ => None,
             })
             .expect("the refused show is recorded as failed");
+        assert_eq!(failed.provider.as_deref(), Some(PROVIDER));
         assert_eq!(failed.error_kind, "UnknownModel");
         assert_eq!(failed.http_status, 404);
     }
@@ -1382,5 +1384,222 @@ mod tests {
             .expect("served");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(body_json(response).await["done"], true);
+    }
+
+    #[tokio::test]
+    async fn ollama_tags_emits_one_failure_row_and_parses_refresh_query() {
+        use llm_proxy_storage::{ProxyEvent, RecordingBus};
+
+        let upstream = spawn_fake_upstream(false).await;
+        let bus = Arc::new(RecordingBus::new());
+        let catalog_dir = tempfile::tempdir().expect("catalog dir");
+        std::fs::write(
+            catalog_dir.path().join(format!("{PROVIDER}.toml")),
+            "not a catalog {{{{",
+        )
+        .expect("cache file");
+        let state = ollama_state_with_catalog_dir(
+            single_provider(&upstream, false, catalog()),
+            Some(PROVIDER),
+            Some(catalog_dir.path().to_path_buf()),
+        )
+        .with_event_bus(Arc::<RecordingBus>::clone(&bus));
+        let app = build_router(state);
+
+        // Root /api/tags failure is attributed to the configured target.
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/tags", None))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Malformed refresh query string is rejected with 400 and attributed.
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                "/api/tags?refresh=live&refresh=live",
+                None,
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid provider name emits exactly one ResponseFailed row.
+        let response = app
+            .oneshot(request(Method::GET, "/providers/bad$name/api/tags", None))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let events = bus.snapshot();
+        let failed: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ProxyEvent::ResponseFailed(row) => Some(row),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            failed.len(),
+            3,
+            "one ResponseFailed row per failed request, no double emission: {failed:?}"
+        );
+        assert_eq!(failed[0].provider.as_deref(), Some(PROVIDER));
+        assert_eq!(failed[1].provider.as_deref(), Some(PROVIDER));
+        assert_eq!(failed[1].http_status, 400);
+        assert_eq!(failed[2].provider.as_deref(), Some("bad$name"));
+        assert_eq!(failed[2].http_status, 400);
+    }
+
+    #[tokio::test]
+    async fn ollama_root_tags_only_refreshes_on_exact_refresh_live_param() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let discovery_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&discovery_hits);
+        let discovery_app = Router::new().route(
+            "/v1/models",
+            axum::routing::get(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"data":[{"id":"discovered-model"}]}"#,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind discovery");
+        let addr = listener.local_addr().expect("discovery addr");
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, discovery_app).await {
+                eprintln!("discovery server stopped: {error}");
+            }
+        });
+
+        let upstream = spawn_fake_upstream(false).await;
+        let mut p = provider(
+            PROVIDER,
+            format!("{}/v1/chat/completions", upstream.base_url),
+            false,
+            catalog(),
+        );
+        p.catalog.as_mut().expect("catalog").mode = llm_proxy_core::ProviderCatalogMode::Hybrid;
+        p.discovery = Some(llm_proxy_core::ProviderDiscoveryConfig {
+            kind: llm_proxy_core::ProviderDiscoveryKind::OpenAiModels,
+            endpoint: format!("http://{addr}/v1/models"),
+            headers: HashMap::new(),
+            max_pages: 10,
+            max_models: 1000,
+            max_response_bytes: 1024 * 1024,
+        });
+        let registry = ProviderRegistry::from_providers(vec![p]).expect("registry");
+        let app = build_router(ollama_state(registry, Some(PROVIDER)));
+
+        // Prime cache with the first request (1 hit), then check non-matching query
+        // strings that contain the substring "refresh=live" do not force a live refresh.
+        let _ = app
+            .clone()
+            .oneshot(request(Method::GET, "/api/tags", None))
+            .await
+            .expect("served");
+        let after_prime = discovery_hits.load(Ordering::SeqCst);
+
+        for uri in ["/api/tags?q=refresh=live", "/api/tags?refresh=live2"] {
+            let response = app
+                .clone()
+                .oneshot(request(Method::GET, uri, None))
+                .await
+                .expect("served");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            assert_eq!(
+                discovery_hits.load(Ordering::SeqCst),
+                after_prime,
+                "{uri} must not trigger live discovery"
+            );
+        }
+
+        let response = app
+            .oneshot(request(Method::GET, "/api/tags?refresh=live", None))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            discovery_hits.load(Ordering::SeqCst),
+            after_prime + 1,
+            "exact ?refresh=live triggers live discovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_root_chat_skips_catalog_when_latest_appears_only_in_prompt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let discovery_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&discovery_hits);
+        let discovery_app = Router::new().route(
+            "/v1/models",
+            axum::routing::get(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"data":[{"id":"qwen:7b"}]}"#,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind discovery");
+        let addr = listener.local_addr().expect("discovery addr");
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, discovery_app).await {
+                eprintln!("discovery server stopped: {error}");
+            }
+        });
+
+        let upstream = spawn_fake_upstream(false).await;
+        let mut p = provider(
+            PROVIDER,
+            format!("{}/v1/chat/completions", upstream.base_url),
+            false,
+            catalog(),
+        );
+        p.catalog.as_mut().expect("catalog").mode = llm_proxy_core::ProviderCatalogMode::Discovered;
+        p.discovery = Some(llm_proxy_core::ProviderDiscoveryConfig {
+            kind: llm_proxy_core::ProviderDiscoveryKind::OpenAiModels,
+            endpoint: format!("http://{addr}/v1/models"),
+            headers: HashMap::new(),
+            max_pages: 10,
+            max_models: 1000,
+            max_response_bytes: 1024 * 1024,
+        });
+        let registry = ProviderRegistry::from_providers(vec![p]).expect("registry");
+        let app = build_router(ollama_state(registry, Some(PROVIDER)));
+
+        let body = serde_json::json!({
+            "model": "qwen:7b",
+            "messages": [{"role": "user", "content": "docker pull alpine:latest"}],
+            "stream": false
+        });
+        let response = app
+            .oneshot(request(Method::POST, "/api/chat", Some(&body)))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            discovery_hits.load(Ordering::SeqCst),
+            0,
+            "prompt containing :latest must not read the catalog when model does not end with :latest"
+        );
     }
 }

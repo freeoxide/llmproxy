@@ -6,7 +6,7 @@ use llm_proxy_core::{AppConfig, load_app_config};
 
 use crate::config_validation::validate_toml_extension;
 use crate::paths::{providers_dir_for, resolve_config};
-use crate::state::catalog_enforcement_warning;
+use crate::state::{catalog_enforcement_warning, native_route_warning};
 
 /// Run the `validate` command.
 ///
@@ -96,10 +96,7 @@ pub fn cmd_validate(config_path: Option<&Path>) -> Result<()> {
     }
 
     let cache_dir = providers_dir.join(".catalog");
-    let warnings: Vec<_> = registry
-        .iter()
-        .filter_map(|provider| catalog_enforcement_warning(provider, &cache_dir))
-        .collect();
+    let warnings = collect_warnings(&registry, &cache_dir);
     if !warnings.is_empty() {
         println!();
         println!("=== Warnings ===");
@@ -111,6 +108,21 @@ pub fn cmd_validate(config_path: Option<&Path>) -> Result<()> {
     println!();
     println!("Config is valid!");
     Ok(())
+}
+
+/// Every operator warning `validate` prints: empty enforced catalogs and
+/// providers mapping the `native` passthrough route.
+fn collect_warnings(registry: &llm_proxy_core::ProviderRegistry, cache_dir: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for provider in registry.iter() {
+        if let Some(warning) = catalog_enforcement_warning(provider, cache_dir) {
+            warnings.push(warning);
+        }
+        if let Some(warning) = native_route_warning(provider) {
+            warnings.push(warning);
+        }
+    }
+    warnings
 }
 
 /// Every route `provider` configures, as (`[provider.routes]` key, adapter

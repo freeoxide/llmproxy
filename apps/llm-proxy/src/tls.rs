@@ -3,6 +3,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -10,14 +11,15 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::serve::Listener;
-use llm_proxy_core::TlsConfig;
+use llm_proxy_core::provider_config::TlsConfig;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::ring::default_provider;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::server::TlsStream;
 use tracing::{debug, trace};
 
@@ -44,8 +46,8 @@ pub(crate) fn tls_acceptor(tls: &TlsConfig) -> anyhow::Result<TlsAcceptor> {
         "the TLS certificate chain {} holds no certificate",
         tls.cert.display()
     );
-    let key = PrivateKeyDer::from_pem_file(&tls.key)
-        .with_context(|| format!("reading the TLS private key {}", tls.key.display()))?;
+    let key =
+        PrivateKeyDer::from_pem_file(&tls.key).map_err(|error| key_pem_error(&tls.key, error))?;
     let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()
         .context("choosing the TLS protocol versions")?
@@ -59,6 +61,39 @@ pub(crate) fn tls_acceptor(tls: &TlsConfig) -> anyhow::Result<TlsAcceptor> {
             )
         })?;
     Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Translates a private-key PEM failure without chaining `pem::Error`, whose
+/// syntax variants carry raw bytes from the key file.
+fn key_pem_error(path: &Path, error: pem::Error) -> anyhow::Error {
+    match error {
+        pem::Error::Io(io_err) => anyhow::Error::new(io_err)
+            .context(format!("reading the TLS private key {}", path.display())),
+        pem::Error::NoItemsFound => anyhow::anyhow!(
+            "parsing the TLS private key {}: holds no private key",
+            path.display()
+        ),
+        pem::Error::IllegalSectionStart { .. } => anyhow::anyhow!(
+            "parsing the TLS private key {}: malformed PEM BEGIN header",
+            path.display()
+        ),
+        pem::Error::MissingSectionEnd { .. } => anyhow::anyhow!(
+            "parsing the TLS private key {}: missing PEM END marker",
+            path.display()
+        ),
+        pem::Error::Base64Decode(_) => anyhow::anyhow!(
+            "parsing the TLS private key {}: invalid base64 in PEM section",
+            path.display()
+        ),
+        pem::Error::SectionTooLarge => anyhow::anyhow!(
+            "parsing the TLS private key {}: PEM section exceeds size limit",
+            path.display()
+        ),
+        _ => anyhow::anyhow!(
+            "parsing the TLS private key {}: invalid PEM",
+            path.display()
+        ),
+    }
 }
 
 /// One connection a daemon socket accepted: TLS, or plain TCP when
@@ -435,6 +470,37 @@ mod tests {
                 !message.contains(line),
                 "key bytes reached the error: {message}"
             );
+        }
+    }
+
+    #[test]
+    fn a_key_file_with_a_malformed_header_is_refused_without_its_bytes() {
+        let cert = loopback_cert();
+        let key = cert.config.key.clone();
+        let pem = std::fs::read_to_string(&key).expect("key file");
+        // The header and the key's first line on one line: the PEM decoder
+        // refuses that whole line, which then holds key material.
+        let fused = pem.replacen(
+            "-----BEGIN PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----",
+            1,
+        );
+        std::fs::write(&key, &fused).expect("key file");
+
+        let error = tls_acceptor(&cert.config).err().expect("a malformed key");
+        for message in [format!("{error:#}"), format!("{error:?}")] {
+            assert!(
+                message.contains(&key.display().to_string()) && message.contains("BEGIN"),
+                "the refusal names the file and what is wrong with it: {message}"
+            );
+            for line in pem.lines().skip(1) {
+                let quoted = format!("{:?}", line.as_bytes());
+                let quoted = quoted.trim_matches(['[', ']']);
+                assert!(
+                    !message.contains(line) && !message.contains(quoted),
+                    "key bytes reached the error: {message}"
+                );
+            }
         }
     }
 

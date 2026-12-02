@@ -39,13 +39,31 @@ pub(crate) async fn handle_bare_responses(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response<Body> {
+    let start = std::time::Instant::now();
     if !state.app_config().server.bare_v1.enabled {
-        return route_error_response(ClientProtocol::OpenAiResponses, &RouteError::NotFound);
+        let error = RouteError::NotFound;
+        core_pipeline::emit_response_failed(
+            &state.event_bus,
+            &meta.request_id.0,
+            None,
+            None,
+            &error,
+            start,
+        );
+        return route_error_response(ClientProtocol::OpenAiResponses, &error);
     }
     let model = match core_pipeline::bare_model_of(&body) {
         Ok(model) => model,
         Err(error) => {
             warn!(error = %error, "bare /v1/responses request failed");
+            core_pipeline::emit_response_failed(
+                &state.event_bus,
+                &meta.request_id.0,
+                None,
+                None,
+                &error,
+                start,
+            );
             return route_error_response(ClientProtocol::OpenAiResponses, &error);
         }
     };
@@ -59,12 +77,24 @@ pub(crate) async fn handle_bare_responses(
         },
         Err(error) => {
             warn!(error = %error, "bare /v1/responses target resolution failed");
+            let model_ref = llm_proxy_protocol::core::ModelRef {
+                requested: model,
+                upstream: None,
+            };
+            core_pipeline::emit_response_failed(
+                &state.event_bus,
+                &meta.request_id.0,
+                None,
+                Some(&model_ref),
+                &error,
+                start,
+            );
             route_error_response(ClientProtocol::OpenAiResponses, &error)
         }
     }
 }
 
-pub(super) async fn handle_responses_inner(
+async fn handle_responses_inner(
     state: AppState,
     meta: RequestMeta,
     provider: String,

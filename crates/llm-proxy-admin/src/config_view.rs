@@ -82,7 +82,7 @@ mod tests {
                 upstream_timeouts: Default::default(),
                 bare_v1: Default::default(),
                 ollama: Default::default(),
-                tls: Some(llm_proxy_core::TlsConfig {
+                tls: Some(llm_proxy_core::provider_config::TlsConfig {
                     cert: "certs/localhost.crt".into(),
                     key: "key-path-sentinel.pem".into(),
                 }),

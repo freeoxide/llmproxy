@@ -1054,11 +1054,12 @@ async fn bare_v1_models_handler_errors_are_openai_shaped() {
 #[tokio::test]
 async fn bare_v1_responses_runs_a_mapped_model_through_its_target() {
     let (upstream, received) = spawn_capturing_upstream(ANTHROPIC_OK_BODY).await;
+    let bus = Arc::new(RecordingBus::new());
     let state = state_with(
         vec![serving_responses(member("a", upstream))],
         vec![],
         bare(&[("gpt-4o", "a")], None),
-        Arc::new(RecordingBus::new()),
+        Arc::clone(&bus),
     );
     let app = build_router(state);
 
@@ -1079,7 +1080,8 @@ async fn bare_v1_responses_runs_a_mapped_model_through_its_target() {
     assert!(sent[0]["max_tokens"].is_number());
     assert!(sent[0].get("input").is_none());
 
-    // No default target: an unmapped model is a 404 in the Responses shape.
+    // No default target: an unmapped model is a 404 in the Responses shape
+    // and writes a ResponseFailed row to the ledger.
     let (status, error) = answered(&app, responses_request("/v1/responses", "other")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
     assert_eq!(error["error"]["type"], "invalid_request_error");
@@ -1087,6 +1089,31 @@ async fn bare_v1_responses_runs_a_mapped_model_through_its_target() {
     assert!(
         error.get("type").is_none(),
         "no Anthropic 'type' field: {error}"
+    );
+    // Invalid JSON is a 400 and also writes a ResponseFailed row.
+    let bad_json = Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("content-type", "application/json")
+        .body(Body::from("{not json"))
+        .expect("request");
+    let (status, _) = answered(&app, bad_json).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let failed: Vec<_> = bus
+        .snapshot()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::ResponseFailed(row) => {
+                Some((row.http_status, row.model.map(|model| model.requested)))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        failed,
+        vec![(404, Some("other".to_owned())), (400, None)],
+        "bare /v1/responses refusals emit ResponseFailed ledger rows"
     );
     assert_eq!(
         received_json(&received).await.len(),

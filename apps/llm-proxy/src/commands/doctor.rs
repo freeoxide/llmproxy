@@ -115,6 +115,23 @@ pub(crate) async fn run_doctor(config_path: Option<&Path>, probe: bool) -> Resul
 
     let mut rows = Vec::new();
     for provider in registry.iter() {
+        if let Some(base) = crate::state::native_route_base(provider) {
+            rows.push(CheckOutcome {
+                provider: provider.name.clone(),
+                check: "native route".to_owned(),
+                outcome: Outcome::Warn,
+                detail: format!(
+                    "NATIVE ROUTE ({base}): every path under this base is forwarded with this \
+                     provider's own credential; a vendor that serves account management under \
+                     the same base exposes it to every caller that passes client auth"
+                ),
+                fix: Some(
+                    "remove [provider.routes] native unless callers need unmodelled paths under \
+                     this base"
+                        .to_owned(),
+                ),
+            });
+        }
         rows.extend(reachability_checks(provider).await);
         if probe {
             rows.push(probe_check(provider, &app_config).await);
@@ -626,6 +643,70 @@ chat_completions = "chat"
             probe_model(&provider, "openai_chat_completions"),
             "aa-model",
             "without aliases the probe names the first priced model by name"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "endpoint-families")]
+    async fn doctor_warns_for_a_provider_mapping_native_without_failing() {
+        let endpoint = spawn_upstream(200).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("providers")).expect("providers dir");
+        std::fs::write(
+            dir.path().join("providers/vendor.toml"),
+            format!(
+                r#"[provider]
+name = "vendor"
+api_key = "doctor-test-key"
+auth_style = "bearer"
+[provider.adapters.native]
+protocol = "openai_chat_completions"
+endpoint = "{endpoint}?key=query-secret-0d1f"
+[provider.routes]
+native = "native"
+"#
+            ),
+        )
+        .expect("provider file");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"[server]
+bind = "127.0.0.1:3499"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "doctor-test"
+"#,
+        )
+        .expect("config file");
+
+        let report = run_doctor(Some(&path), false).await.expect("doctor runs");
+        assert!(
+            report.all_passed(),
+            "a native route warning does not fail doctor: {}",
+            report.render()
+        );
+        let warning = report
+            .rows
+            .iter()
+            .find(|row| row.check == "native route")
+            .expect("doctor emits a native route warning row");
+        assert_eq!(warning.outcome, Outcome::Warn);
+        assert_eq!(warning.provider, "vendor");
+        assert!(
+            warning.detail.contains(&endpoint),
+            "detail names the base without query: {}",
+            warning.detail
+        );
+        assert!(
+            !warning.detail.contains("query-secret"),
+            "detail must not carry the query string: {}",
+            warning.detail
+        );
+        assert!(
+            warning.fix.as_deref().is_some_and(|fix| !fix.is_empty()),
+            "warning carries a fix"
         );
     }
 }

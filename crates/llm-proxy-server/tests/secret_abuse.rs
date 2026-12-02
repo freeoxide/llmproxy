@@ -11,7 +11,9 @@ mod tests {
 
     use axum::Router;
     use axum::body::Body;
-    use axum::http::{Request, StatusCode, Uri, header};
+    #[cfg(feature = "endpoint-families")]
+    use axum::http::Uri;
+    use axum::http::{Request, StatusCode, header};
     use axum::routing::post;
     use llm_proxy_adapters::ProviderAdapterRegistry;
     use llm_proxy_core::{
@@ -32,6 +34,7 @@ mod tests {
     const STRAY_TOKEN: &str = "prx6-stray-bearer-under-noauth-77c1";
     const PROVIDER_KEY: &str = "prx6-provider-upstream-key-6b8f2e45";
     /// How a vendor masks the key it refuses: not the key, and not for the client either.
+    #[cfg(feature = "endpoint-families")]
     const KEY_HINT: &str = "prx6-prov*****2e45";
     const BODY_MARKER: &str = "PRX6-BODY-MARKER-never-persist-me";
     const SECRETS: &[&str] = &[

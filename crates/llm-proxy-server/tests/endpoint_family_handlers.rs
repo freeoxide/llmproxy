@@ -1694,3 +1694,110 @@ async fn native_layer_refusals_use_the_openai_error_shape() {
     }
     assert!(captured.lock().await.is_empty());
 }
+
+#[tokio::test]
+async fn native_refuses_duplicate_model_fields_before_forwarding() {
+    let (base, captured) = spawn_upstream().await;
+    let budget = KeyBudgetConfig {
+        usd_per_day: Decimal::new(1000, 2),
+        unestimatable: UnestimatableCostPolicy::ReserveUsd {
+            usd: Decimal::new(1, 2),
+        },
+        assumed_max_output_tokens: 4096,
+    };
+    let (app, bus) = keyed_app(&base, "budgeted", "budget-secret", &[], Some(budget), true);
+
+    let duplicate = Request::builder()
+        .method("POST")
+        .uri("/providers/fake/native/v1/completions")
+        .header(header::AUTHORIZATION, "Bearer budgeted.budget-secret")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            br#"{"model":"embed-small","model":"embed-small","prompt":"hi"}"#.to_vec(),
+        ))
+        .expect("request");
+    let response = app.oneshot(duplicate).await.expect("served");
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "duplicate model keys are refused rather than forwarded unattributed"
+    );
+    assert!(
+        captured.lock().await.is_empty(),
+        "a refused duplicate-model body never reaches the upstream"
+    );
+    let events = bus.snapshot();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, ProxyEvent::RequestReceived(_)))
+            && events
+                .iter()
+                .any(|event| matches!(event, ProxyEvent::ResponseFailed(_))),
+        "the refusal leaves an attributed request/failure pair: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn static_adapter_headers_win_case_insensitively_over_forwarded_headers() {
+    let (base, captured) = spawn_upstream().await;
+    let mut config = provider_config(&base);
+    let native = config
+        .adapters
+        .get_mut("Native")
+        .expect("the native adapter");
+    native.headers = Arc::new(HashMap::from([
+        ("x-tenant".to_owned(), "operator-lower".to_owned()),
+        ("X-Region".to_owned(), "operator-mixed".to_owned()),
+    ]));
+    native.forward_inbound_headers = Some(
+        ["x-tenant", "x-region", "x-trace-id"]
+            .map(str::to_owned)
+            .to_vec(),
+    );
+    let (app, _bus) = app_over(config);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/providers/fake/native/v1/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-tenant", "client-override")
+                .header("x-region", "client-override")
+                .header("x-trace-id", "trace-99")
+                .body(Body::from(br#"{"model":"embed-small"}"#.to_vec()))
+                .expect("request"),
+        )
+        .await
+        .expect("served");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let requests = captured.lock().await;
+    let seen = &requests[0];
+    let values_for = |target: &str| -> Vec<&str> {
+        seen.headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(target))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    };
+    assert_eq!(
+        values_for("x-tenant"),
+        vec!["operator-lower"],
+        "exact lowercase static header wins: {:?}",
+        seen.headers
+    );
+    assert_eq!(
+        values_for("x-region"),
+        vec!["operator-mixed"],
+        "mixed-case static header wins without duplicating: {:?}",
+        seen.headers
+    );
+    assert_eq!(
+        values_for("x-trace-id"),
+        vec!["trace-99"],
+        "non-colliding allowlisted header still forwards: {:?}",
+        seen.headers
+    );
+}

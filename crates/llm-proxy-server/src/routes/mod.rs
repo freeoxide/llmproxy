@@ -544,21 +544,34 @@ const OPENAI_FAMILY_PATHS: &[&str] = &[
     "/native/",
 ];
 
+/// The route path after an optional `/providers/{provider}` prefix, so a
+/// provider named `native` or `api` cannot hijack dialect classification.
+fn dialect_path(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix("/providers/")
+        && let Some(slash) = rest.find('/')
+        && let Some(tail) = rest.get(slash..)
+    {
+        return tail;
+    }
+    path
+}
+
 fn protocol_for_path(path: &str) -> error_response::ClientProtocol {
+    let route = dialect_path(path);
     // The dialect of the path decides the error body shape for layer-level
     // failures (auth, limits, 404/405) that never reach a route handler.
-    if path.contains("/v1/chat/completions")
-        || path.contains("/v1/chat/edits")
+    if route.starts_with("/v1/chat/completions")
+        || route.starts_with("/v1/chat/edits")
         || OPENAI_FAMILY_PATHS
             .iter()
-            .any(|prefix| path.contains(prefix))
+            .any(|prefix| route.starts_with(prefix))
     {
         error_response::ClientProtocol::OpenAiChat
-    } else if path.contains("/v1/responses") {
+    } else if route.starts_with("/v1/responses") {
         error_response::ClientProtocol::OpenAiResponses
-    } else if path.contains("/v1beta/") {
+    } else if route.starts_with("/v1beta/") {
         error_response::ClientProtocol::Gemini
-    } else if path.contains("/api/") {
+    } else if route.starts_with("/api/") {
         error_response::ClientProtocol::Ollama
     } else {
         error_response::ClientProtocol::Anthropic
@@ -614,7 +627,41 @@ async fn method_not_allowed(State(state): State<AppState>, req: Request) -> impl
 
 #[cfg(test)]
 mod tests {
-    use super::cors_layer_for;
+    use super::error_response::ClientProtocol;
+    use super::{cors_layer_for, protocol_for_path};
+
+    #[test]
+    fn a_provider_named_native_keeps_each_dialects_error_shape() {
+        assert_eq!(
+            protocol_for_path("/providers/native/v1/messages"),
+            ClientProtocol::Anthropic
+        );
+        assert_eq!(
+            protocol_for_path("/providers/native/v1/responses"),
+            ClientProtocol::OpenAiResponses
+        );
+        assert_eq!(
+            protocol_for_path("/providers/native/v1beta/models/gemini:generateContent"),
+            ClientProtocol::Gemini
+        );
+        assert_eq!(
+            protocol_for_path("/providers/native/api/chat"),
+            ClientProtocol::Ollama
+        );
+        assert_eq!(
+            protocol_for_path("/providers/native/native/v1/completions"),
+            ClientProtocol::OpenAiChat
+        );
+        assert_eq!(
+            protocol_for_path("/providers/fake/native/v1/responses"),
+            ClientProtocol::OpenAiChat
+        );
+        assert_eq!(
+            protocol_for_path("/v1/responses"),
+            ClientProtocol::OpenAiResponses
+        );
+        assert_eq!(protocol_for_path("/api/chat"), ClientProtocol::Ollama);
+    }
 
     #[test]
     fn cors_layer_absent_when_origins_unset() {

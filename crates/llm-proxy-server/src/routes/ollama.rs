@@ -24,7 +24,13 @@ use crate::state::AppState;
 
 use super::core_pipeline;
 use super::error_response::{ClientProtocol, RouteError, route_error_response};
-use super::models::map_catalog_error;
+use super::models::{map_catalog_error, models_refresh_live};
+
+#[derive(Clone, Copy)]
+struct GenerationRoute {
+    generate: bool,
+    resolve_root_latest: bool,
+}
 
 pub(crate) async fn handle_ollama_chat(
     State(state): State<AppState>,
@@ -33,7 +39,11 @@ pub(crate) async fn handle_ollama_chat(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response<Body> {
-    match handle_generation_inner(state, meta, provider, headers, body, false).await {
+    let route = GenerationRoute {
+        generate: false,
+        resolve_root_latest: false,
+    };
+    match handle_generation_inner(state, meta, provider, headers, body, route).await {
         Ok(response) => response,
         Err(error) => {
             warn!(error = %error, "request failed");
@@ -49,7 +59,11 @@ pub(crate) async fn handle_ollama_generate(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response<Body> {
-    match handle_generation_inner(state, meta, provider, headers, body, true).await {
+    let route = GenerationRoute {
+        generate: true,
+        resolve_root_latest: false,
+    };
+    match handle_generation_inner(state, meta, provider, headers, body, route).await {
         Ok(response) => response,
         Err(error) => {
             warn!(error = %error, "request failed");
@@ -64,7 +78,7 @@ async fn handle_generation_inner(
     provider: String,
     headers: HeaderMap,
     body: axum::body::Bytes,
-    generate: bool,
+    route: GenerationRoute,
 ) -> Result<Response<Body>, RouteError> {
     let start = std::time::Instant::now();
     let event_bus = Arc::clone(&state.event_bus);
@@ -89,10 +103,13 @@ async fn handle_generation_inner(
 
     let ctx =
         core_pipeline::prepare_request(&state, &meta, &headers, &body).inspect_err(&emit_failed)?;
-    let raw: serde_json::Value = serde_json::from_slice(&body)
+    let mut raw: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| RouteError::InvalidRequest(format!("invalid JSON syntax: {e}")))
         .inspect_err(&emit_failed)?;
-    let core = if generate {
+    if route.resolve_root_latest {
+        rewrite_root_latest_model(&state, &provider, &mut raw).await;
+    }
+    let core = if route.generate {
         llm_proxy_protocol::client::ollama::decode_generate_request(&raw)
     } else {
         llm_proxy_protocol::client::ollama::decode_chat_request(&raw)
@@ -100,7 +117,7 @@ async fn handle_generation_inner(
     .map_err(core_pipeline::protocol_error_to_route)
     .inspect_err(&emit_failed)?;
     let wire = llm_proxy_adapters::ClientWireRequest::new(
-        if generate {
+        if route.generate {
             llm_proxy_adapters::ClientWireFormat::OllamaGenerate
         } else {
             llm_proxy_adapters::ClientWireFormat::OllamaChat
@@ -114,7 +131,7 @@ async fn handle_generation_inner(
         provider = %provider,
         model = %core.model.requested,
         streaming = is_streaming,
-        endpoint = if generate { "/api/generate" } else { "/api/chat" },
+        endpoint = if route.generate { "/api/generate" } else { "/api/chat" },
         "decoded Ollama request into CoreRequest"
     );
     let inbound_auth = core_pipeline::extract_inbound_auth(&headers);
@@ -123,7 +140,7 @@ async fn handle_generation_inner(
         provider_name: &provider,
         route_kind: ProviderRouteKind::ChatCompletions,
         client_protocol: ClientProtocol::Ollama,
-        ollama_generate: generate,
+        ollama_generate: route.generate,
     };
     let inbound = core_pipeline::InboundRequest {
         auth: inbound_auth,
@@ -153,8 +170,11 @@ pub(crate) async fn handle_ollama_tags(
     req: axum::extract::Request,
 ) -> Response<Body> {
     let start = std::time::Instant::now();
-    let refresh_live = is_refresh_live(&req);
-    match handle_tags_inner(&state, &provider, refresh_live).await {
+    let served = match models_refresh_live(&req) {
+        Ok(refresh_live) => handle_tags_inner(&state, &provider, refresh_live).await,
+        Err(error) => Err(error),
+    };
+    match served {
         Ok(response) => response,
         Err(error) => {
             warn!(error = %error, "tags request failed");
@@ -171,27 +191,12 @@ pub(crate) async fn handle_ollama_tags(
     }
 }
 
-fn is_refresh_live(req: &axum::extract::Request) -> bool {
-    req.uri()
-        .query()
-        .is_some_and(|q| q.contains("refresh=live"))
-}
-
 async fn handle_tags_inner(
     state: &AppState,
     provider_name: &str,
     refresh_live: bool,
 ) -> Result<Response<Body>, RouteError> {
-    core_pipeline::validate_provider_name(provider_name).inspect_err(|e| {
-        core_pipeline::emit_response_failed(
-            &state.event_bus,
-            "tags",
-            Some(provider_name),
-            None,
-            e,
-            std::time::Instant::now(),
-        );
-    })?;
+    core_pipeline::validate_provider_name(provider_name)?;
 
     let entries = target_catalog(state, provider_name, refresh_live).await?;
     let listed: Vec<ShowEntry<'_>> = entries
@@ -232,14 +237,31 @@ pub(crate) async fn handle_root_ollama_tags(
     req: axum::extract::Request,
 ) -> Response<Body> {
     let start = std::time::Instant::now();
-    let refresh_live = is_refresh_live(&req);
-    let served = match root_target(&state) {
-        Ok(target) => handle_tags_inner(&state, &target, refresh_live).await,
-        Err(error) => Err(error),
+    let target = match root_target(&state) {
+        Ok(target) => target,
+        Err(error) => return root_failure(&state, &meta.request_id.0, None, &error, start),
     };
-    match served {
+    let refresh_live = match models_refresh_live(&req) {
+        Ok(refresh_live) => refresh_live,
+        Err(error) => {
+            return root_failure(
+                &state,
+                &meta.request_id.0,
+                Some(target.as_str()),
+                &error,
+                start,
+            );
+        }
+    };
+    match handle_tags_inner(&state, &target, refresh_live).await {
         Ok(response) => response,
-        Err(error) => root_failure(&state, &meta.request_id.0, None, &error, start),
+        Err(error) => root_failure(
+            &state,
+            &meta.request_id.0,
+            Some(target.as_str()),
+            &error,
+            start,
+        ),
     }
 }
 
@@ -252,13 +274,19 @@ pub(crate) async fn handle_ollama_show(
     body: axum::body::Bytes,
 ) -> Response<Body> {
     let start = std::time::Instant::now();
-    let served = match root_target(&state) {
-        Ok(target) => show_inner(&state, &target, &headers, &body).await,
-        Err(error) => Err(error),
+    let target = match root_target(&state) {
+        Ok(target) => target,
+        Err(error) => return root_failure(&state, &meta.request_id.0, None, &error, start),
     };
-    match served {
+    match show_inner(&state, &target, &headers, &body).await {
         Ok(response) => response,
-        Err(error) => root_failure(&state, &meta.request_id.0, None, &error, start),
+        Err(error) => root_failure(
+            &state,
+            &meta.request_id.0,
+            Some(target.as_str()),
+            &error,
+            start,
+        ),
     }
 }
 
@@ -321,8 +349,11 @@ async fn root_generation(
         Ok(target) => target,
         Err(error) => return root_failure(&state, &meta.request_id.0, None, &error, start),
     };
-    let body = root_model_body(&state, &target, body).await;
-    match handle_generation_inner(state, meta, target, headers, body, generate).await {
+    let route = GenerationRoute {
+        generate,
+        resolve_root_latest: true,
+    };
+    match handle_generation_inner(state, meta, target, headers, body, route).await {
         Ok(response) => response,
         Err(error) => {
             warn!(error = %error, "request failed");
@@ -366,27 +397,17 @@ fn root_failure(
     route_error_response(ClientProtocol::Ollama, error)
 }
 
-/// The `ollama` CLI's tag for a model with no tag of its own.
-const LATEST: &[u8] = b":latest";
-
-/// The body of a root chat or generate request with its `model` set to the
-/// id the target serves ([`ollama_model_id`]). Unchanged when nothing is
-/// rewritten, and when it does not parse: the shared handler reports that.
-async fn root_model_body(
-    state: &AppState,
-    target: &str,
-    body: axum::body::Bytes,
-) -> axum::body::Bytes {
-    // Only a `name:latest` model is ever rewritten, and the shared handler
-    // parses the body anyway: every other body skips this parse.
-    if !body.windows(LATEST.len()).any(|window| window == LATEST) {
-        return body;
-    }
-    let Ok(mut raw) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return body;
-    };
-    let Some(requested) = raw.get("model").and_then(serde_json::Value::as_str) else {
-        return body;
+/// Rewrites `raw["model"]` in place when a root Ollama request asks for
+/// `name:latest` and the target serves only the bare `name`. Only reads the
+/// catalog when `model` actually ends with `:latest`.
+async fn rewrite_root_latest_model(state: &AppState, target: &str, raw: &mut serde_json::Value) {
+    let Some(requested) = raw
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .filter(|model| model.ends_with(":latest"))
+        .map(str::to_owned)
+    else {
+        return;
     };
     let entries = match target_catalog(state, target, false).await {
         Ok(entries) => entries,
@@ -400,26 +421,20 @@ async fn root_model_body(
             Vec::new()
         }
     };
-    let registry = state.providers();
-    let served = ollama_model_id(&registry, target, requested, &entries);
-    if served == requested {
-        return body;
-    }
-    let served = served.to_owned();
-    info!(
-        requested,
-        served, "a root Ollama request names an untagged model as :latest; serving the bare name"
-    );
-    let Some(request) = raw.as_object_mut() else {
-        return body;
+    let served = {
+        let registry = state.providers();
+        ollama_model_id(&registry, target, &requested, &entries).to_owned()
     };
-    request.insert("model".to_owned(), serde_json::Value::String(served));
-    match serde_json::to_vec(&raw) {
-        Ok(bytes) => axum::body::Bytes::from(bytes),
-        Err(error) => {
-            warn!(error = %error, "re-encoding a rewritten Ollama request failed; forwarding the original body");
-            body
-        }
+    if served == requested {
+        return;
+    }
+    info!(
+        requested = %requested,
+        served = %served,
+        "a root Ollama request names an untagged model as :latest; serving the bare name"
+    );
+    if let Some(request) = raw.as_object_mut() {
+        request.insert("model".to_owned(), serde_json::Value::String(served));
     }
 }
 

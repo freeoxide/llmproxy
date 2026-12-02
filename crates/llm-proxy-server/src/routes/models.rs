@@ -213,12 +213,12 @@ fn bare_listing(
     data
 }
 
-/// `?refresh=live` on a models listing; a query that does not parse is a 400.
-fn models_refresh_live(req: &axum::extract::Request) -> Result<bool, RouteError> {
+/// `?refresh=live` on a model listing; a query that does not parse is a 400.
+pub(super) fn models_refresh_live(req: &axum::extract::Request) -> Result<bool, RouteError> {
     Query::<ModelsQuery>::try_from_uri(req.uri())
         .map(|query| query.0.refresh.as_deref() == Some("live"))
         .map_err(|rejection| {
-            warn!(error = %rejection, "malformed query string on /v1/models");
+            warn!(error = %rejection, path = %req.uri().path(), "malformed query string on model listing");
             RouteError::InvalidRequest("malformed query string".to_owned())
         })
 }
