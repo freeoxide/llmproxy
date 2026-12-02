@@ -71,6 +71,7 @@ pub(crate) async fn candidate_order(
     plan: &RoutePlan,
     estimate: TokenEstimate,
     now: OffsetDateTime,
+    streaming: bool,
 ) -> Vec<usize> {
     let mut swept = Vec::with_capacity(plan.candidates.len());
     for (candidate, target) in plan.candidates.iter().enumerate() {
@@ -97,9 +98,20 @@ pub(crate) async fn candidate_order(
         pool,
         &swept,
         pinned.as_deref(),
-        estimate,
-        now,
+        OrderContext {
+            estimate,
+            now,
+            streaming,
+        },
     )
+}
+
+/// Request facts shared by the strategy helpers inside [`order`].
+#[derive(Clone, Copy)]
+struct OrderContext {
+    estimate: TokenEstimate,
+    now: OffsetDateTime,
+    streaming: bool,
 }
 
 /// Notes that a stream `route` served from `member` came to its first event
@@ -130,8 +142,7 @@ fn order(
     pool: Option<&PoolConfig>,
     swept: &[Member<'_>],
     pinned: Option<&str>,
-    estimate: TokenEstimate,
-    now: OffsetDateTime,
+    ctx: OrderContext,
 ) -> Vec<usize> {
     if !swept.iter().any(|member| member.available) {
         return (0..swept.len()).collect();
@@ -163,12 +174,14 @@ fn order(
             let healthy = healthy(&members);
             let pinned = pinned_member(&healthy, pinned).map(|member| member.candidate);
             with_first(
-                cheapest(&healthy, estimate).unwrap_or_else(plan_order),
+                cheapest(&healthy, ctx.estimate).unwrap_or_else(plan_order),
                 pinned,
             )
         }
         PoolStrategy::Fastest => ordering
-            .with_pool(&pool.name, |state| state.fastest(&members, pinned, now))
+            .with_pool(&pool.name, |state| {
+                state.fastest(&members, pinned, ctx.now, ctx.streaming)
+            })
             .unwrap_or_else(plan_order),
     }
 }
@@ -261,15 +274,16 @@ impl PerPool {
     }
 
     /// `fastest`: the measured members by their decayed mean time to a first
-    /// event, then the others as configured. One request in
+    /// event, then the others as configured. One streaming request in
     /// [`PROBE_EVERY`] that could explore starts on the member gone longest
-    /// without a sample, and a pinned request is never one. `None` when
-    /// nothing is measured.
+    /// without a sample; non-streaming and pinned requests never consume a
+    /// probe slot. `None` when nothing is measured.
     fn fastest(
         &mut self,
         members: &[Member<'_>],
         pinned: Option<&str>,
         now: OffsetDateTime,
+        streaming: bool,
     ) -> Option<Vec<usize>> {
         let healthy = healthy(members);
         let pinned = pinned_member(&healthy, pinned);
@@ -291,7 +305,7 @@ impl PerPool {
         measured.sort_by_key(|(mean_us, _)| *mean_us);
         let mut order: Vec<usize> = measured.iter().map(|(_, candidate)| *candidate).collect();
         order.extend(unmeasured.iter().map(|member| member.candidate));
-        if pinned.is_none() && !unmeasured.is_empty() {
+        if streaming && pinned.is_none() && !unmeasured.is_empty() {
             self.toward_probe += 1;
             if self.toward_probe >= PROBE_EVERY {
                 self.toward_probe = 0;
@@ -577,6 +591,28 @@ mod tests {
         });
     }
 
+    /// Streaming order helper for tests that exercise strategy ordering.
+    fn order(
+        ordering: &OrderingState,
+        pool: Option<&PoolConfig>,
+        swept: &[Member<'_>],
+        pinned: Option<&str>,
+        estimate: TokenEstimate,
+        now: OffsetDateTime,
+    ) -> Vec<usize> {
+        super::order(
+            ordering,
+            pool,
+            swept,
+            pinned,
+            OrderContext {
+                estimate,
+                now,
+                streaming: true,
+            },
+        )
+    }
+
     /// What `requests` requests through `pool` were ordered as at `at`, each
     /// finding the `cooling` members still inside their cooldown.
     fn requests_at(
@@ -613,7 +649,7 @@ mod tests {
         at: OffsetDateTime,
     ) -> Option<Vec<usize>> {
         state.with_pool(&pool.name, |state| {
-            state.fastest(&swept(names, &[]), None, at)
+            state.fastest(&swept(names, &[]), None, at, true)
         })
     }
 
@@ -1346,6 +1382,49 @@ mod tests {
             order(&state, Some(&pool), &members, None, estimate(), now()),
             [1, 0],
             "so the fifth request free to explore is the probe"
+        );
+    }
+
+    #[test]
+    fn non_streaming_requests_do_not_consume_fastest_probes() {
+        let state = OrderingState::default();
+        let pool = pool("swift", &["a", "b"], PoolStrategy::Fastest, &[]);
+        let members = swept(&["a", "b"], &[]);
+        samples(&state, "swift", &[("a", 100)], now());
+
+        // Ten non-streaming requests always go to the measured member and
+        // never trigger or advance the streaming probe counter.
+        let non_stream = OrderContext {
+            estimate: estimate(),
+            now: now(),
+            streaming: false,
+        };
+        let stream = OrderContext {
+            streaming: true,
+            ..non_stream
+        };
+        for _ in 0..10 {
+            assert_eq!(
+                super::order(&state, Some(&pool), &members, None, non_stream),
+                [0, 1],
+                "non-streaming requests follow measured speed without probing"
+            );
+        }
+
+        // The first four streaming requests go to a; the fifth probes b.
+        let mut streams = Vec::new();
+        for _ in 0..4 {
+            streams.push(super::order(&state, Some(&pool), &members, None, stream));
+        }
+        assert_eq!(
+            firsts(&streams),
+            [0; 4],
+            "non-streaming traffic left the probe counter at zero"
+        );
+        assert_eq!(
+            super::order(&state, Some(&pool), &members, None, stream),
+            [1, 0],
+            "the fifth streaming request probes the unmeasured member"
         );
     }
 }

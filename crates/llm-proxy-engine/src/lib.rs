@@ -35,15 +35,15 @@
 
 #![deny(missing_docs)]
 
-pub mod admission;
-pub mod admission_backend;
+mod admission;
+mod admission_backend;
 pub mod cache;
 pub mod catalog;
 pub mod classification;
 pub mod error;
 pub mod error_policy;
 pub mod headers;
-pub mod health;
+mod health;
 pub mod lifecycle;
 mod ordering;
 pub mod preflight;

@@ -589,6 +589,224 @@ async fn purging_expired_leases_releases_their_window_holds() {
         .expect("the purge released the tokens and the cost reservation");
 }
 
+/// Multiple expired leases in the same window bucket and member slot all
+/// release their holds during one purge (regression for unaggregated
+/// `UPDATE ... FROM` dropping all but one matching expired lease).
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn purging_multiple_expired_leases_releases_every_window_hold_and_slot() {
+    let store = store().await;
+    let nonce = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let caller = format!("winpurge-multi-{nonce}");
+    let member = format!("winpurge-member-{nonce}");
+    let started = OffsetDateTime::now_utc();
+    let clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync> = Arc::new(move || started);
+    let price = ModelPricing {
+        input: "0.0001".parse().expect("decimal"),
+        output: "0.0001".parse().expect("decimal"),
+        ..ModelPricing::default()
+    };
+    // Three claims of 1,000 tokens and 0.1 USD each fill all three caps.
+    let keys = with_windows(
+        &caller,
+        vec![
+            window(
+                LimitWindow::Cycle { seconds: 5 * 3_600 },
+                WindowMetric::Tokens,
+                3_000,
+            ),
+            window(LimitWindow::Week, WindowMetric::Cost, 300_000),
+        ],
+    );
+    let admission = replica_admission(
+        keys,
+        HashMap::from([((member.clone(), "m".to_owned()), price)]),
+        HashMap::from([(member.clone(), (Some(3_u32), HashMap::new()))]),
+        store.clone(),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let request = AdmissionClaim {
+        caller: &caller,
+        provider: &member,
+        member: &member,
+        model: "m",
+        requested_model: "m",
+        body_hash: "h",
+        estimated_input_tokens: 500,
+        max_output_tokens: Some(500),
+    };
+
+    for i in 1..=3 {
+        admission
+            .reserve(&request)
+            .await
+            .unwrap_or_else(|e| panic!("reservation {i}/3 must succeed: {e:?}"));
+    }
+    assert!(
+        admission.reserve(&request).await.is_err(),
+        "all three window holds and slots are occupied"
+    );
+
+    let url = test_url().expect("LLM_PROXY_TEST_POSTGRES must be set");
+    let client = raw_client(&url).await;
+    let aged = client
+        .execute(
+            "UPDATE admission_leases SET created_at = now() - interval '2 hours' \
+             WHERE caller = $1",
+            &[&caller],
+        )
+        .await
+        .expect("age all three leases");
+    assert_eq!(aged, 3);
+    drop(client);
+
+    store.purge_expired().await.expect("the purge runs");
+
+    for i in 1..=3 {
+        admission
+            .reserve(&request)
+            .await
+            .unwrap_or_else(|e| panic!("purged hold {i}/3 must be released: {e:?}"));
+    }
+}
+
+/// A claim of 100 in and 100 out tokens by `caller`, served on `member`.
+fn small_claim<'a>(caller: &'a str, member: &'a str) -> AdmissionClaim<'a> {
+    AdmissionClaim {
+        caller,
+        provider: member,
+        member,
+        model: "m",
+        requested_model: "m",
+        body_hash: "h",
+        estimated_input_tokens: 100,
+        max_output_tokens: Some(100),
+    }
+}
+
+/// A settlement charging 50 tokens and 50 micro-USD, made now.
+fn charging_settlement() -> Settlement {
+    Settlement {
+        now: OffsetDateTime::now_utc(),
+        succeeded: true,
+        usage_tokens: Some(50),
+        charged_usd: Some(50),
+    }
+}
+
+/// Ages one lease past the purge TTL.
+async fn age_lease(client: &tokio_postgres::Client, lease: &str) {
+    client
+        .execute(
+            "UPDATE admission_leases SET created_at = now() - interval '2 hours' \
+             WHERE id = CAST($1::text AS uuid)",
+            &[&lease],
+        )
+        .await
+        .expect("age the lease");
+}
+
+/// Holds one `admission_windows` row of `caller` open in a transaction until
+/// the returned transaction is committed.
+async fn hold_window<'a>(
+    client: &'a mut tokio_postgres::Client,
+    caller: &str,
+    window_name: &str,
+) -> tokio_postgres::Transaction<'a> {
+    let held = client.transaction().await.expect("holder transaction");
+    held.execute(
+        "SELECT reserved_usd FROM admission_windows \
+         WHERE caller = $1 AND window_name = $2 FOR UPDATE",
+        &[&caller, &window_name],
+    )
+    .await
+    .expect("hold the window row");
+    held
+}
+
+/// Waits for a spawned database task to finish inside its deadline.
+async fn finishes<T>(what: &'static str, task: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap_or_else(|_| panic!("{what} never finished: it deadlocked"))
+        .expect("task")
+}
+
+/// A multi-window key configured out of lock order (`week` before `day`):
+/// `admit`, `settle` and the purge all touch the same two window rows, so
+/// they must take them in one order. The holder pins `week` only, so the
+/// first transaction in takes `day` and stops; a transaction that took
+/// `week` first would be holding it while wanting `day`, and the two would
+/// deadlock instead of queueing.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn multi_window_admit_settle_and_purge_do_not_deadlock() {
+    let store = store().await;
+    let nonce = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let caller = format!("multiwin-lock-{nonce}");
+    let member = format!("multiwin-member-{nonce}");
+    let keys = with_windows(
+        &caller,
+        vec![
+            window(LimitWindow::Week, WindowMetric::Cost, 100_000_000),
+            window(LimitWindow::Day, WindowMetric::Tokens, 100_000_000),
+        ],
+    );
+    let price = ModelPricing {
+        input: "0.000001".parse().expect("decimal"),
+        output: "0.000001".parse().expect("decimal"),
+        ..ModelPricing::default()
+    };
+    let admission = Arc::new(replica_admission(
+        keys,
+        HashMap::from([((member.clone(), "m".to_owned()), price)]),
+        HashMap::new(),
+        store.clone(),
+    ));
+    let claim = small_claim(&caller, &member);
+    let expiring = admission.reserve(&claim).await.expect("first lease");
+    let settling = admission.reserve(&claim).await.expect("second lease");
+
+    let url = test_url().expect("LLM_PROXY_TEST_POSTGRES must be set");
+    let mut holder = raw_client(&url).await;
+    age_lease(&holder, expiring.lease.as_ref().expect("a lease").as_str()).await;
+    let held = hold_window(&mut holder, &caller, "week").await;
+    let observer = raw_client(&url).await;
+
+    let purging = tokio::spawn({
+        let store = store.clone();
+        async move { store.purge_expired().await }
+    });
+    wait_for_blocked(&observer, 1).await;
+    let settling = tokio::spawn({
+        let backend = PostgresAdmissionBackend::new(store);
+        let lease = settling.lease.clone().expect("a lease");
+        async move { backend.settle_async(&lease, &charging_settlement()).await }
+    });
+    wait_for_blocked(&observer, 2).await;
+    let admitting = tokio::spawn({
+        let admission = Arc::clone(&admission);
+        let caller = caller.clone();
+        let member = member.clone();
+        async move { admission.reserve(&small_claim(&caller, &member)).await }
+    });
+    wait_for_blocked(&observer, 3).await;
+    held.commit().await.expect("release the week window row");
+
+    finishes("purge", purging)
+        .await
+        .expect("the purge completes");
+    finishes("settle", settling)
+        .await
+        .expect("the settlement completes");
+    finishes("admit", admitting)
+        .await
+        .expect("the admission completes");
+}
+
 /// A raw connection to the test Postgres, its driver spawned.
 async fn raw_client(url: &str) -> tokio_postgres::Client {
     let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)

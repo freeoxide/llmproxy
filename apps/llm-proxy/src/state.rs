@@ -254,16 +254,16 @@ fn refuse_semantic_cache_without_the_feature(app_config: &AppConfig) -> Result<(
     Ok(())
 }
 
-/// The state of a daemon without a managed key store: the single-node
-/// admission step over any rebuilt budget windows, then `[replica]`, which
-/// replaces that step wholesale when it is configured.
+/// The state of a daemon without a managed key store: any budget-window
+/// backend rebuilt from the usage ledger, then `[replica]`, which replaces
+/// single-node admission wholesale when it is configured.
 async fn single_node_state(
     base: AppState,
     config: &AppConfig,
     registry: &ProviderRegistry,
 ) -> Result<AppState> {
-    let base = match rebuilt_admission(config, registry).await {
-        Some(admission) => base.with_admission(admission),
+    let base = match rebuilt_admission_backend(config).await {
+        Some(backend) => base.with_admission_backend(backend),
         None => base,
     };
     Ok(crate::replica::apply_replica(config, registry, base, None)
@@ -340,26 +340,18 @@ async fn rebuild_budget_windows(
     }
 }
 
-/// The single-node admission step over a backend whose budget windows were
-/// rebuilt from the usage ledger. `None` when there is nothing to rebuild,
-/// which leaves the engine to build its own admission step.
-async fn rebuilt_admission(
+/// The single-node admission counter backend with its budget windows rebuilt
+/// from the usage ledger. `None` when there is nothing to rebuild, leaving
+/// `AppState` with its default in-memory backend (shared across hot reloads).
+async fn rebuilt_admission_backend(
     config: &AppConfig,
-    registry: &ProviderRegistry,
-) -> Option<std::sync::Arc<dyn llm_proxy_engine::Admission>> {
+) -> Option<std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>> {
     if config.storage.is_none() || !carries_windows(&config.auth) {
         return None;
     }
     let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
     rebuild_budget_windows(backend.as_ref(), config, time::OffsetDateTime::now_utc()).await;
-    Some(std::sync::Arc::new(
-        llm_proxy_engine::PolicyAdmission::over_config_backend(
-            &config.auth,
-            registry,
-            std::sync::Arc::clone(&backend)
-                as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>,
-        ),
-    ))
+    Some(backend)
 }
 
 /// The startup merge (plan 09 step 2): the store's live keys join the
@@ -1878,6 +1870,120 @@ verifier = "{phc}"
                 .to_string()
                 .contains(&format!("requests limit {} per week", admitted.len() + 1)),
             "got {refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_reload_sees_new_provider_pricing_and_keeps_rebuilt_windows() {
+        use llm_proxy_engine::EngineError;
+        let (_ledger_dir, ledger) = week_ledger().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cost_window = "[[auth.clients.laptop.windows]]\nperiod = \"week\"\n\
+             metric = \"cost\"\nmax = 10.0\n";
+        let path = windowed_config(dir.path(), Some(&ledger), cost_window);
+        let state = state_over(&path).await;
+
+        // Add a new priced provider on disk and hot-reload.
+        std::fs::write(
+            dir.path().join("providers").join("fresh.toml"),
+            r#"
+[provider]
+name = "fresh"
+api_key = "sk-test"
+auth_style = "bearer"
+
+[provider.adapters.messages]
+protocol = "anthropic_messages"
+endpoint = "http://127.0.0.1:9/v1/messages"
+
+[provider.routes]
+messages = "messages"
+
+[provider.pricing."m"]
+input = "0.000001"
+output = "0.000001"
+"#,
+        )
+        .expect("write fresh provider");
+        crate::reload::reload_registry(&state, &path, None)
+            .await
+            .expect("reload applies new provider");
+
+        let mut req = laptop_request();
+        req.provider_name = "fresh".to_owned();
+        let error = state
+            .engine()
+            .expect("engine")
+            .execute(req)
+            .await
+            .expect_err("reaches discard port rather than failing admission");
+        assert!(
+            !matches!(error, EngineError::BudgetExhausted { .. }),
+            "reloaded provider pricing must be visible to admission, got {error:?}"
+        );
+
+        // Rebuilt request-window counters also survive a hot reload.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let path2 = windowed_config(dir2.path(), Some(&ledger), WEEK_WINDOW);
+        let state2 = state_over(&path2).await;
+        crate::reload::reload_registry(&state2, &path2, None)
+            .await
+            .expect("reload succeeds");
+        let error = state2
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("rebuilt count still fills week window after reload");
+        assert!(
+            matches!(
+                &error,
+                EngineError::RateLimited { message, .. }
+                    if message.contains("requests limit 2 per week")
+            ),
+            "got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_reload_without_storage_keeps_in_memory_budget_windows() {
+        use llm_proxy_engine::EngineError;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let one_window = "[[auth.clients.laptop.windows]]\nperiod = \"week\"\n\
+             metric = \"requests\"\nmax = 1\n";
+        let path = windowed_config(dir.path(), None, one_window);
+        let state = state_over(&path).await;
+
+        // First request passes admission (takes 1/1) and fails at discard port.
+        let first = state
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("nothing listens on discard port");
+        assert!(
+            !matches!(first, EngineError::RateLimited { .. }),
+            "first request must pass admission, got {first:?}"
+        );
+
+        // Hot-reload the config; in-memory window counter must survive.
+        crate::reload::reload_registry(&state, &path, None)
+            .await
+            .expect("reload succeeds");
+
+        let second = state
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("window is already full across reload");
+        assert!(
+            matches!(
+                &second,
+                EngineError::RateLimited { message, .. }
+                    if message.contains("requests limit 1 per week")
+            ),
+            "in-memory window counter must survive hot reload, got {second:?}"
         );
     }
 

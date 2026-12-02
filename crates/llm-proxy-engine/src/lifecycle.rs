@@ -192,14 +192,15 @@ async fn pin_served(
     let Some(session) = session else {
         return;
     };
+    let tokens = cache_tokens(usage);
+    // Skip below-threshold responses so usage-less stream heads do not clobber
+    // an existing pin and unpinned single-turn sessions do not evict warm pins.
+    if tokens < policy.pin_after_cache_tokens.unwrap_or(0) {
+        return;
+    }
     inner
         .affinity
-        .record(
-            session,
-            member,
-            cache_tokens(usage),
-            OffsetDateTime::now_utc(),
-        )
+        .record(session, member, tokens, OffsetDateTime::now_utc())
         .await;
 }
 
@@ -649,11 +650,13 @@ fn quota_spent(error: &EngineError) -> bool {
     )
 }
 
-/// Whether a spent quota refused the ladder's only call. The proxy made one
-/// call and did not retry, so the client gets the upstream's own 429, not
-/// the `RetryExhausted` wrap.
-fn single_spent_call(error: &EngineError, calls: u32) -> bool {
-    quota_spent(error) && calls == 1
+/// Whether a spent quota refused a single-candidate route's only call. The
+/// proxy made one call with no other member to try, so the client gets the
+/// upstream's own 429, not the `RetryExhausted` wrap. Multi-member pools always
+/// wrap so stock SDKs see `x-should-retry: false` when every member is spent or
+/// unavailable.
+fn single_spent_call(error: &EngineError, plan: &RoutePlan, calls: u32) -> bool {
+    quota_spent(error) && calls == 1 && plan.candidates.len() <= 1
 }
 
 /// The wait before another attempt against the same member, or `None` to
@@ -1233,6 +1236,7 @@ async fn run_once_attempt(
         &plan,
         crate::ordering::TokenEstimate::new(estimated_input_tokens, max_output_tokens(&req.core)),
         OffsetDateTime::now_utc(),
+        false,
     )
     .await;
     let ticket = match admit(inner, req, &plan, &order, estimated_input_tokens).await {
@@ -1567,7 +1571,7 @@ async fn run_ladder_once(
     let last = last_error.unwrap_or_else(|| {
         EngineError::Internal("retry ladder ended without attempting".to_owned())
     });
-    if ladder_had_capacity(&ladder.plan) && !single_spent_call(&last, ladder.seq) {
+    if ladder_had_capacity(&ladder.plan) && !single_spent_call(&last, &ladder.plan, ladder.seq) {
         Err(exhausted(inner, &ladder.plan, ladder.seq, last)
             .await
             .into())
@@ -1775,6 +1779,7 @@ async fn execute_stream_attempt(
         &plan,
         crate::ordering::TokenEstimate::new(estimated_input_tokens, max_output_tokens(&req.core)),
         OffsetDateTime::now_utc(),
+        true,
     )
     .await;
     let ticket = match admit(&inner, &req, &plan, &order, estimated_input_tokens).await {
@@ -2193,7 +2198,7 @@ fn build_core_event_stream(
             let last = stream.last_error.clone().unwrap_or_else(|| {
                 EngineError::Internal("retry ladder ended without attempting".to_owned())
             });
-            let wrap = !single_spent_call(&last, stream.ladder.seq);
+            let wrap = !single_spent_call(&last, &stream.ladder.plan, stream.ladder.seq);
             stop_with(&inner, &mut stream, last, wrap).await;
         }
         .instrument(stream_span),

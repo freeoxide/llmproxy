@@ -4148,6 +4148,196 @@ async fn a_stream_that_fails_after_reporting_usage_still_pins_with_it() {
     );
 }
 
+#[tokio::test]
+async fn a_usage_less_stream_head_does_not_unpin_an_already_pinned_session() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (engine, cooldowns) = worth_engine_over(
+        upstream_stream_final_usage(Arc::clone(&release)),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // First turn: pin sess-keep on b with 2000 cache tokens.
+    let first = engine
+        .execute_stream(session_saying("worth", "down-a", "sess-keep", true))
+        .await
+        .expect("fails over to b and commits");
+    release.notify_one();
+    stream_text(first).await;
+    await_cooldown(&cooldowns, "a").await;
+
+    // Second turn on the already-pinned session: stream commits on b with a
+    // usage-less head and stays open. A concurrent request must still hit b.
+    let open = engine
+        .execute_stream(session_saying("worth", "hello", "sess-keep", true))
+        .await
+        .expect("commits on pinned member b");
+    assert!(
+        open.head
+            .iter()
+            .all(|event| !matches!(event, CoreEvent::UsageDelta { .. })),
+        "the head carries no usage"
+    );
+    let during = engine
+        .execute(session_saying("worth", "hello", "sess-keep", false))
+        .await
+        .expect("concurrent request served");
+    assert_eq!(
+        response_text(&during),
+        "from-b",
+        "a usage-less stream head must not overwrite an existing pin with 0"
+    );
+
+    // Client disconnects before the final usage frame arrives; the pin holds.
+    drop(open);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let after_disconnect = engine
+        .execute(session_saying("worth", "hello", "sess-keep", false))
+        .await
+        .expect("post-disconnect request served");
+    assert_eq!(
+        response_text(&after_disconnect),
+        "from-b",
+        "disconnecting before final usage must not lose an existing pin"
+    );
+}
+
+#[tokio::test]
+async fn below_threshold_sessions_do_not_evict_a_warm_pinned_session() {
+    let (members, pool) = worth_pool(
+        upstream_by_prompt("b"),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+    let registry =
+        Arc::new(ProviderRegistry::from_parts(members, vec![pool]).expect("registry with pools"));
+    let cooldowns = Arc::new(CooldownStore::new());
+    let affinity = Arc::new(AffinityTable::new(2));
+    let engine = EngineBuilder::new(test_config())
+        .providers(registry)
+        .cooldowns(Arc::clone(&cooldowns) as Arc<dyn Cooldowns>)
+        .affinity(affinity as Arc<dyn Affinity>)
+        .build()
+        .expect("engine builds");
+
+    // Pin sess-warm on b with 2000 cache tokens.
+    let warm = engine
+        .execute(session_saying("worth", "down-a cached", "sess-warm", false))
+        .await
+        .expect("served by b");
+    assert_eq!(response_text(&warm), "from-b");
+    await_cooldown(&cooldowns, "a").await;
+
+    // Ten unpinned single-turn sessions whose responses report < 1024 cache
+    // tokens must not occupy slots in the 2-slot AffinityTable.
+    for i in 0..10 {
+        let _ = engine
+            .execute(session_saying(
+                "worth",
+                "plain",
+                &format!("single-turn-{i}"),
+                false,
+            ))
+            .await
+            .expect("single turn served");
+    }
+
+    let still_warm = engine
+        .execute(session_saying("worth", "hello", "sess-warm", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&still_warm),
+        "from-b",
+        "below-threshold sessions must not evict a genuinely pinned warm session"
+    );
+}
+
+#[tokio::test]
+async fn a_pool_with_one_healthy_member_returning_spent_429_answers_as_exhausted_ladder() {
+    let cooling = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let spent = spawn_upstream(upstream_429_with(SPENT_FOR_3S, None)).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    cooldowns
+        .cooldown_provider(
+            "cooling",
+            time::OffsetDateTime::now_utc() + Duration::from_secs(30),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    let (engine, bus) = build_engine_on(
+        vec![
+            member("cooling", cooling, None),
+            member("spent", spent, None),
+        ],
+        vec![pool(
+            "half-spent",
+            vec!["cooling", "spent"],
+            ladder_retry(),
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    // Non-streaming: only one call is made (to `spent`), yet the multi-member
+    // pool is now exhausted and must answer RetryExhausted (should_retry = false).
+    let error = engine
+        .execute(engine_request("half-spent", false))
+        .await
+        .expect_err("pool exhausted");
+    assert!(
+        matches!(error, EngineError::RetryExhausted { attempts: 1, .. }),
+        "multi-member pool with cooling sibling must wrap as RetryExhausted, got {error:?}"
+    );
+    assert!(!error.should_retry());
+    assert_eq!(error.status_code(), 429);
+    assert_eq!(attempts(&bus).len(), 1);
+
+    // Streaming: reset `spent`'s cooldown while `cooling` stays cooled.
+    let cooldowns_stream = Arc::new(CooldownStore::new());
+    cooldowns_stream
+        .cooldown_provider(
+            "cooling",
+            time::OffsetDateTime::now_utc() + Duration::from_secs(30),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    let cooling2 = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let spent2 = spawn_upstream(upstream_429_with(SPENT_FOR_3S, None)).await;
+    let (stream_engine, stream_bus) = build_engine_on(
+        vec![
+            member("cooling", cooling2, None),
+            member("spent", spent2, None),
+        ],
+        vec![pool(
+            "half-spent",
+            vec!["cooling", "spent"],
+            ladder_retry(),
+            Default::default(),
+        )],
+        cooldowns_stream as Arc<dyn Cooldowns>,
+    );
+    let stream_err = stream_engine
+        .execute_stream(engine_request("half-spent", true))
+        .await
+        .expect_err("stream pool exhausted");
+    assert!(
+        matches!(stream_err, EngineError::RetryExhausted { attempts: 1, .. }),
+        "multi-member stream pool with cooling sibling must wrap as RetryExhausted, got {stream_err:?}"
+    );
+    assert!(!stream_err.should_retry());
+    assert_eq!(stream_err.status_code(), 429);
+    assert_eq!(attempts(&stream_bus).len(), 1);
+}
+
 /// The member `request`'s answer names, a stream read to its end.
 async fn answered_by(engine: Engine, request: EngineRequest) -> String {
     if request.core.stream {

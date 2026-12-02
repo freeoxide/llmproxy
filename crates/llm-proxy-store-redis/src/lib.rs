@@ -1061,7 +1061,7 @@ impl AdmissionBackend for RedisAdmissionBackend {
             model: demand.model.to_owned(),
             minute,
             day,
-            reserved_tokens: if demand.tracks_caller() {
+            reserved_tokens: if demand.tpm.is_some() {
                 demand.reserved_tokens
             } else {
                 0

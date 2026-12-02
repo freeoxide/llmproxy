@@ -56,6 +56,10 @@ pub struct AppState {
     /// daemon when `[replica]` is configured: it replaces the in-process
     /// one wholesale — the rules are the same, the counters are shared.
     pub(crate) admission_override: Option<Arc<dyn llm_proxy_engine::Admission>>,
+    /// Counter backend for single-node admission: held by the state so every
+    /// engine built (initial and after a hot reload) rebuilds its rules from
+    /// the live config and provider registry while keeping its counters.
+    admission_backend: Arc<dyn llm_proxy_engine::AdmissionBackend>,
     /// Upstream cooldowns, held by the state so every engine it builds rests
     /// members in the same store: a hot reload keeps the cooldowns the
     /// serving engine wrote. This process's own until a replica deployment
@@ -248,6 +252,7 @@ impl AppState {
             client_auth,
             config_source,
             admission_override: None,
+            admission_backend: Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new()),
             cooldowns: Arc::new(llm_proxy_engine::CooldownStore::new()),
             affinity: Arc::new(llm_proxy_engine::AffinityTable::default()),
             runtime_issued_keys: Arc::from(Vec::new()),
@@ -340,6 +345,19 @@ impl AppState {
     #[must_use]
     pub fn with_admission(mut self, admission: Arc<dyn llm_proxy_engine::Admission>) -> Self {
         self.admission_override = Some(admission);
+        self
+    }
+
+    /// Replace the counter backend that single-node admission builds its rules
+    /// over (builder-style): every engine this state builds, including after a
+    /// hot reload, constructs fresh rules from the live config and provider
+    /// registry over this backend so rebuilt and in-flight counters survive.
+    #[must_use]
+    pub fn with_admission_backend(
+        mut self,
+        backend: Arc<dyn llm_proxy_engine::AdmissionBackend>,
+    ) -> Self {
+        self.admission_backend = backend;
         self
     }
 
@@ -521,7 +539,11 @@ impl AppState {
         if let Some(admission) = self.admission_override.clone() {
             builder = builder.admission(admission);
         } else {
-            let admission = llm_proxy_engine::PolicyAdmission::from_config(&config.auth, providers);
+            let admission = llm_proxy_engine::PolicyAdmission::over_config_backend(
+                &config.auth,
+                providers,
+                Arc::clone(&self.admission_backend),
+            );
             if !admission.is_noop() {
                 builder = builder.admission(Arc::new(admission));
             }

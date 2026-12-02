@@ -1524,3 +1524,51 @@ async fn a_hold_left_half_taken_by_a_dropped_connection_is_taken_back_once() {
         );
     }
 }
+
+#[tokio::test]
+async fn window_only_key_settlement_does_not_decrement_unincremented_minute_token_key() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (now, clock) = sunday_clock();
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Requests, 10)]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store.clone()).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let backend = RedisAdmissionBackend::new(store);
+    let request = claim("key", "p", "m");
+    let minute = now.load(Ordering::SeqCst).div_euclid(60);
+    let token_key = format!("test:ad:tok:key:{minute}");
+
+    // Reserve and settle two requests in the same minute with usage_tokens = 100
+    // (while estimated/reserved_tokens is 1000). Without tpm, token_key was never
+    // incremented on admit, so settling must not DECR it by 1000 and drive it negative.
+    for _ in 0..2 {
+        let ticket = admission.reserve(&request).await.expect("admitted");
+        let lease = ticket.lease.as_ref().expect("lease issued");
+        backend
+            .settle_async(
+                lease,
+                &Settlement {
+                    now: clock(),
+                    succeeded: true,
+                    usage_tokens: Some(100),
+                    charged_usd: None,
+                },
+            )
+            .await
+            .expect("settle succeeds");
+    }
+
+    let recorded: i64 = server
+        .get(&token_key)
+        .expect("token key recorded")
+        .parse()
+        .expect("integer counter");
+    assert_eq!(
+        recorded, 200,
+        "window-only key must not DECR minute token_key by unreserved estimate"
+    );
+}

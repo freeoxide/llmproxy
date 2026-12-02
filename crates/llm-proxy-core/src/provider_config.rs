@@ -1236,14 +1236,32 @@ fn validate_key_windows(key_id: &str, windows: &[BudgetWindow]) -> Result<(), Co
         if window.max <= Decimal::ZERO {
             return Err(refuse("max must be above 0".to_owned()));
         }
-        if matches!(window.metric, WindowMetric::Requests | WindowMetric::Tokens)
-            && !window.max.fract().is_zero()
-        {
-            return Err(refuse(format!(
-                "max {} is not a whole number of {}",
-                window.max.normalize(),
-                window.metric
-            )));
+        match window.metric {
+            WindowMetric::Cost => {
+                if window.max < Decimal::new(1, 6) {
+                    return Err(refuse(format!(
+                        "max {} is below 0.000001 USD (1 micro-USD)",
+                        window.max.normalize()
+                    )));
+                }
+            }
+            WindowMetric::Requests | WindowMetric::Tokens => {
+                if !window.max.fract().is_zero() {
+                    return Err(refuse(format!(
+                        "max {} is not a whole number of {}",
+                        window.max.normalize(),
+                        window.metric
+                    )));
+                }
+                if window.max > Decimal::from(u64::MAX) {
+                    return Err(refuse(format!(
+                        "max {} exceeds the largest count of {} ({})",
+                        window.max.normalize(),
+                        window.metric,
+                        u64::MAX
+                    )));
+                }
+            }
         }
         for (field, period, length) in [
             ("days", WindowPeriod::Days, window.days),
@@ -4363,6 +4381,34 @@ usd_per_day = "1"
         assert!(message.contains("`total`"), "got: {message}");
         for period in ["`day`", "`week`", "`month`", "`days`", "`hours`"] {
             assert!(message.contains(period), "{period} missing from: {message}");
+        }
+    }
+
+    #[test]
+    fn a_window_cap_out_of_enforceable_range_is_a_config_error() {
+        let cases = [
+            (
+                "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"cost\"\nmax = 0.0000001\n",
+                "below 0.000001 USD",
+            ),
+            (
+                "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\nmax = \"18446744073709551616\"\n",
+                "exceeds the largest count of requests",
+            ),
+            (
+                "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"tokens\"\nmax = \"18446744073709551616\"\n",
+                "exceeds the largest count of tokens",
+            ),
+        ];
+        for (policy, expected) in cases {
+            let error = load_auth_with(policy)
+                .err()
+                .unwrap_or_else(|| panic!("this window must be refused:\n{policy}"));
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(expected),
+                "expected {expected:?} in the refusal, got: {message}"
+            );
         }
     }
 
