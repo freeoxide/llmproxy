@@ -2,7 +2,7 @@
 //! under one key, and nothing keeps the value, so nothing can turn a
 //! placeholder back.
 
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use hmac::{Hmac, Mac};
@@ -102,8 +102,8 @@ impl DigestKey {
     /// [`DigestError`] when the file cannot be read or created, or holds
     /// something other than 32 bytes.
     pub fn load_or_create(path: &Path) -> Result<Self, DigestError> {
-        match std::fs::read(path) {
-            Ok(bytes) => Self::over(bytes, path),
+        match std::fs::File::open(path) {
+            Ok(file) => Self::read_from(&file, path),
             Err(error) if error.kind() == ErrorKind::NotFound => Self::create(path),
             Err(source) => Err(DigestError::Read {
                 path: path.to_path_buf(),
@@ -126,7 +126,14 @@ impl DigestKey {
         placeholder
     }
 
-    fn over(bytes: Vec<u8>, path: &Path) -> Result<Self, DigestError> {
+    fn read_from(file: &std::fs::File, path: &Path) -> Result<Self, DigestError> {
+        let mut bytes = Vec::with_capacity(KEY_BYTES + 1);
+        file.take((KEY_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|source| DigestError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?;
         let found = bytes.len();
         if found != KEY_BYTES {
             return Err(DigestError::WrongLength {
@@ -134,7 +141,7 @@ impl DigestKey {
                 found,
             });
         }
-        warn_if_open_to_others(path);
+        warn_if_open_to_others(file, path);
         Self::with_key(SecretSlice::from(bytes), path)
     }
 
@@ -149,11 +156,11 @@ impl DigestKey {
     }
 
     fn load(path: &Path) -> Result<Self, DigestError> {
-        let bytes = std::fs::read(path).map_err(|source| DigestError::Read {
+        let file = std::fs::File::open(path).map_err(|source| DigestError::Read {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::over(bytes, path)
+        Self::read_from(&file, path)
     }
 
     fn create(path: &Path) -> Result<Self, DigestError> {
@@ -218,19 +225,35 @@ fn discard(path: &Path) {
 
 /// An existing key file that group or others can read lets them confirm
 /// guessed secrets from the placeholders, so the operator is told.
-#[cfg(unix)]
-fn warn_if_open_to_others(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)
-        .map(|metadata| metadata.permissions().mode() & 0o777)
-        .unwrap_or(0);
-    if mode & 0o077 != 0 {
-        tracing::warn!(
-            path = %path.display(),
-            mode = format!("{mode:o}"),
-            "the guardrails key file is open to group or others; make it mode 600, since anyone \
-             who can read it can confirm guessed secrets from the placeholders"
-        );
+fn warn_if_open_to_others(file: &std::fs::File, path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match file.metadata() {
+            Ok(metadata) => {
+                let mode = metadata.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    tracing::warn!(
+                        path = %path.display(),
+                        mode = format!("{mode:o}"),
+                        "the guardrails key file is open to group or others; make it mode 600, \
+                         since anyone who can read it can confirm guessed secrets from the \
+                         placeholders"
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "cannot inspect permissions on the guardrails key file"
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
     }
 }
 

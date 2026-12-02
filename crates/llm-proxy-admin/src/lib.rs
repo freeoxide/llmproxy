@@ -85,7 +85,8 @@ impl AdminSurface {
 
     /// Serve the usage views over the SQLite ledger, and `POST
     /// /usage/requests` for usage an app reports. The views list the rows
-    /// the proxy wrote unless `/usage/requests` is asked for another source.
+    /// the proxy wrote unless `/usage/requests` or `/usage/summary` is asked
+    /// for another source.
     #[must_use]
     pub fn usage(mut self, reader: UsageReader) -> Self {
         self.usage = Some(Arc::new(reader));

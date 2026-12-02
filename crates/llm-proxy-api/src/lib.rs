@@ -13,4 +13,4 @@
 mod auth;
 mod routes;
 
-pub use routes::UsageApi;
+pub use routes::{UsageApi, ingest_usage_request};

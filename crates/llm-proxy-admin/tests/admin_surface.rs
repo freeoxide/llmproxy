@@ -405,13 +405,16 @@ async fn usage_ingest_refuses_what_the_usage_api_refuses() {
         (status, body["error"]["type"].as_str()),
         (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Some("invalid_request_error")
+            Some("unsupported_media_type")
         )
     );
 
     let too_big = " ".repeat(llm_proxy_storage::MAX_REPORTED_BODY_BYTES + 1);
-    let (status, _) = body_of(app.clone(), post("/usage/requests", Some(too_big))).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, body) = body_of(app.clone(), post("/usage/requests", Some(too_big))).await;
+    assert_eq!(
+        (status, body["error"]["type"].as_str()),
+        (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large"))
+    );
 
     let bad = format!(
         r#"{{"records":[{{"request_id":"rep-1","provider":"anthropic","model":"claude-3","received_at":"2026-11-01T10:00:00Z","completed_at":"2026-11-01T10:00:01Z","tokens":{{"input_tokens":10,"output_tokens":2}},"prompt":"{smuggled}"}}]}}"#

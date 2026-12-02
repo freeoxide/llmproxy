@@ -2457,6 +2457,7 @@ dependencies = [
  "argon2",
  "axum",
  "humantime",
+ "llm-proxy-api",
  "llm-proxy-core",
  "llm-proxy-engine",
  "llm-proxy-server",

@@ -78,33 +78,35 @@ pub fn run_retention_pass(
     if !policy.is_bounded() {
         return Ok(0);
     }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut deleted: u64 = 0;
     if let Some(max_age) = policy.max_age {
         let cutoff = unix_millis(OffsetDateTime::now_utc())
             .saturating_sub(i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX));
-        let n = conn.execute(
+        let n = tx.execute(
             "DELETE FROM requests WHERE COALESCE(received_at, completed_at) < ?1",
             rusqlite::params![cutoff],
         )?;
         deleted += u64::try_from(n).unwrap_or(u64::MAX);
-        let n = conn.execute(
+        let n = tx.execute(
             "DELETE FROM attempts WHERE created_at < ?1",
             rusqlite::params![cutoff],
         )?;
         deleted += u64::try_from(n).unwrap_or(u64::MAX);
     }
     if let Some(max_rows) = policy.max_rows {
-        let mut excess = rows_over(conn, max_rows)?;
+        let mut excess = rows_over(&tx, max_rows)?;
         if excess > 0 {
-            let (requests, attempts) = prune_oldest(conn, "WHERE source = 'reported'", excess)?;
+            let (requests, attempts) = prune_oldest(&tx, "WHERE source = 'reported'", excess)?;
             deleted += requests + attempts;
             excess = excess.saturating_sub(requests);
             if excess > 0 {
-                let (requests, attempts) = prune_oldest(conn, "", excess)?;
+                let (requests, attempts) = prune_oldest(&tx, "", excess)?;
                 deleted += requests + attempts;
             }
         }
     }
+    tx.commit()?;
     Ok(deleted)
 }
 

@@ -58,20 +58,21 @@ where
     }
 }
 
-fn request_text_slots(request: &mut CoreRequest) -> Vec<&mut String> {
-    fn slots<'a>(contents: &'a mut [CoreContent], out: &mut Vec<&'a mut String>) {
-        for content in contents {
-            match content {
-                CoreContent::Text { text, .. } => out.push(text),
-                CoreContent::ToolResult { content, .. } => slots(content, out),
-                _ => {}
-            }
+fn content_text_slots<'a>(contents: &'a mut [CoreContent], out: &mut Vec<&'a mut String>) {
+    for content in contents {
+        match content {
+            CoreContent::Text { text, .. } => out.push(text),
+            CoreContent::ToolResult { content, .. } => content_text_slots(content, out),
+            _ => {}
         }
     }
+}
+
+fn request_text_slots(request: &mut CoreRequest) -> Vec<&mut String> {
     let mut out = Vec::new();
-    slots(&mut request.system, &mut out);
+    content_text_slots(&mut request.system, &mut out);
     for message in &mut request.messages {
-        slots(&mut message.content, &mut out);
+        content_text_slots(&mut message.content, &mut out);
     }
     out
 }
@@ -83,10 +84,10 @@ where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Option<String>>,
 {
-    for content in response.content.iter_mut() {
-        if let CoreContent::Text { text, .. } = content {
-            rewrite(text, &mut mask).await;
-        }
+    let mut slots = Vec::new();
+    content_text_slots(&mut response.content, &mut slots);
+    for text in slots {
+        rewrite(text, &mut mask).await;
     }
 }
 

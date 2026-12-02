@@ -475,21 +475,35 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
         .is_some_and(|essence| essence == "application/json" || essence.ends_with("+json"))
 }
 
+/// Handles `POST /usage/requests`: validates the JSON content type, reads the
+/// bounded body, parses the batch, and writes it to `ingest`. Shared by the
+/// `/usage` API and the admin surface so both answer identically.
+pub async fn ingest_usage_request(ingest: &UsageIngest, req: axum::extract::Request) -> Response {
+    match ingest_inner(ingest, req).await {
+        Ok(body) => Json(body).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 /// `POST /usage/requests`: usage an app reports for calls it made straight
 /// to a vendor, in one bounded batch. The body is read whole and checked
 /// before anything is written, so one bad record refuses the batch and the
 /// answer names that record and its field, never a byte of the body.
-async fn ingest(
-    State(state): State<UsageState>,
+async fn ingest(State(state): State<UsageState>, req: axum::extract::Request) -> Response {
+    ingest_usage_request(&state.ingest, req).await
+}
+
+async fn ingest_inner(
+    ingest: &UsageIngest,
     req: axum::extract::Request,
-) -> Result<Json<IngestBody>, UsageApiError> {
+) -> Result<IngestBody, UsageApiError> {
     if !is_json_content_type(req.headers()) {
         return Err(UsageApiError::UnsupportedMediaType);
     }
     // The body is read whole under the route's limit, and a refusal to
     // read it is answered in this surface's error shape, not the
     // extractor's plain text.
-    let body = match Bytes::from_request(req, &state).await {
+    let body = match Bytes::from_request(req, &()).await {
         Ok(body) => body,
         Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             return Err(UsageApiError::PayloadTooLarge);
@@ -502,12 +516,11 @@ async fn ingest(
     };
     let records = ReportedUsage::parse_batch(&body, OffsetDateTime::now_utc())
         .map_err(|invalid| UsageApiError::InvalidParam(invalid.to_string()))?;
-    let results = state
-        .ingest
+    let results = ingest
         .ingest(&records)
         .await
         .map_err(UsageApiError::Ingest)?;
-    Ok(Json(IngestBody { results }))
+    Ok(IngestBody { results })
 }
 
 #[derive(Serialize)]

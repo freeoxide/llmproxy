@@ -72,9 +72,9 @@ impl RedisCooldowns {
         Self { store }
     }
 
-    /// Reads one cooldown record, deleting it lazily once expired. A failed
-    /// read reads as no record.
-    async fn read_until(&self, key: &str, now: OffsetDateTime) -> Option<i64> {
+    /// Reads one cooldown record, deleting it and its sibling reason key lazily
+    /// once expired. A failed read reads as no record.
+    async fn read_until(&self, key: &str, why_key: &str, now: OffsetDateTime) -> Option<i64> {
         use redis::AsyncCommands;
         let mut conn = self.store.conn.clone();
         let until_ms: Option<i64> = match conn.get(key).await {
@@ -86,7 +86,7 @@ impl RedisCooldowns {
         };
         let until_ms = until_ms?;
         if until_ms <= unix_ms(now) {
-            if let Err(error) = conn.del::<&str, i64>(key).await {
+            if let Err(error) = conn.del::<&[&str], i64>(&[key, why_key]).await {
                 tracing::warn!(%error, "deleting an expired cooldown record failed");
             }
             None
@@ -268,12 +268,12 @@ impl Cooldowns for RedisCooldowns {
         };
         let mut resting = Vec::new();
         for provider in providers {
+            let why_key = provider_why_key(prefix, &provider);
             let until = self
-                .read_until(&provider_key(prefix, &provider), now)
+                .read_until(&provider_key(prefix, &provider), &why_key, now)
                 .await
                 .and_then(from_unix_ms);
             if let Some(until) = until {
-                let why_key = provider_why_key(prefix, &provider);
                 resting.push(RestingCooldown {
                     until,
                     provider: provider.clone(),
@@ -314,8 +314,10 @@ impl Cooldowns for RedisCooldowns {
     }
 
     async fn provider_available(&self, provider: &str, now: OffsetDateTime) -> bool {
-        let key = provider_key(&self.store.prefix, provider);
-        self.read_until(&key, now).await.is_none()
+        let prefix = &self.store.prefix;
+        let key = provider_key(prefix, provider);
+        let why_key = provider_why_key(prefix, provider);
+        self.read_until(&key, &why_key, now).await.is_none()
     }
 
     async fn cooling_credentials(&self, provider: &str, now: OffsetDateTime) -> Vec<String> {
@@ -327,18 +329,22 @@ impl Cooldowns for RedisCooldowns {
     }
 
     async fn provider_remaining(&self, provider: &str, now: OffsetDateTime) -> Option<Duration> {
-        let key = provider_key(&self.store.prefix, provider);
-        let until_ms = self.read_until(&key, now).await?;
+        let prefix = &self.store.prefix;
+        let key = provider_key(prefix, provider);
+        let why_key = provider_why_key(prefix, provider);
+        let until_ms = self.read_until(&key, &why_key, now).await?;
         let remaining = until_ms - unix_ms(now);
         (remaining > 0).then(|| Duration::from_millis(u64::try_from(remaining).unwrap_or(0)))
     }
 
     async fn soonest_reset(&self, providers: &[&str], now: OffsetDateTime) -> Option<Duration> {
+        let prefix = &self.store.prefix;
         let now_ms = unix_ms(now);
         let mut soonest: Option<i64> = None;
         for provider in providers {
-            let key = provider_key(&self.store.prefix, provider);
-            if let Some(until_ms) = self.read_until(&key, now).await
+            let key = provider_key(prefix, provider);
+            let why_key = provider_why_key(prefix, provider);
+            if let Some(until_ms) = self.read_until(&key, &why_key, now).await
                 && soonest.is_none_or(|best| until_ms < best)
             {
                 soonest = Some(until_ms);
