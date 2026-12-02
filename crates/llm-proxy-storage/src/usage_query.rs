@@ -405,8 +405,7 @@ pub fn spend_since(
     let conn = UsageReader::open(path)?;
     let (admitted, params) = admitted_since(since_unix_ms);
     let mut stmt = conn.prepare(&format!(
-        "SELECT caller, \
-         COALESCE(SUM(CASE WHEN COALESCE(cache_hit, 0) = 0 THEN 1 ELSE 0 END), 0) \
+        "SELECT caller, COUNT(*) \
          FROM requests \
          WHERE {admitted} \
          GROUP BY caller",

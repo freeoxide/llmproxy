@@ -32,11 +32,14 @@
 //! the record second, both before any counter moves: the hold a budget
 //! window takes is listed under its lease as it is taken, and a listed
 //! hold with no record reads as a dead lease's, which the next check
-//! gives back. A replica that dies mid-admission leaves a lease for the
-//! reaper at its deadline, and a refusal deletes its own. A replica on an
-//! older build writes TTL records with no index entry, which this reaper
-//! never sees; a budget window gives such a lease's holds back at the
-//! next check once its record has expired.
+//! gives back. The record names the minute's tokens, the day's reservation
+//! and the in-flight slots only once every counter has moved, so a replica
+//! that dies mid-admission has nothing given back that it did not take;
+//! what it had taken by then stays until its counter expires, which fails
+//! closed. A refusal deletes its own lease. A replica on an older build
+//! writes TTL records with no index entry, which this reaper never sees; a
+//! budget window gives such a lease's holds back at the next check once
+//! its record has expired.
 //!
 //! Settlement is ordered, not transactional. An admission reads the
 //! reserved counter (the `INCR` reply) strictly before it reads `spent`,
@@ -188,6 +191,66 @@ const fn held_in(metric: WindowMetric) -> &'static str {
         WindowMetric::Cost => "resv",
         WindowMetric::Requests => "",
     }
+}
+
+impl LeaseRecord {
+    /// The record as admission writes it before any counter moves. It
+    /// names the budget windows whose holds will be listed under the lease,
+    /// since a hold is released only through its listing, and says the
+    /// lease holds no tokens, dollars or slot: those go in once they are
+    /// taken, so a replica that dies mid-admission has nothing given back
+    /// that it did not take.
+    fn pending(demand: &ReservationDemand<'_>) -> Self {
+        let now = demand.now;
+        Self {
+            caller: demand.caller.to_owned(),
+            member: demand.member.to_owned(),
+            model: demand.model.to_owned(),
+            minute: unix_minute(now),
+            day: day_stamp(now),
+            reserved_tokens: 0,
+            reserved_usd: 0,
+            holds_member_slot: false,
+            holds_model_slot: false,
+            windows: demand
+                .windows
+                .iter()
+                .filter(|window| window.metric != WindowMetric::Requests)
+                .filter_map(|window| {
+                    let bucket = window.bucket_at(now.unix_timestamp()).ok()?;
+                    Some(LeaseWindow {
+                        window: window.window,
+                        scope: window.scope.to_string(),
+                        bucket_start: bucket.start,
+                        metric: window.metric,
+                        reserved: window.reserved,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// Completes the record: what the lease holds once every counter has
+    /// moved.
+    fn complete(&mut self, demand: &ReservationDemand<'_>) {
+        self.reserved_tokens = if demand.tpm.is_some() {
+            demand.reserved_tokens
+        } else {
+            0
+        };
+        self.reserved_usd = match (demand.budget_usd_per_day, demand.estimate_usd) {
+            (Some(_), estimate) => estimate.unwrap_or(0),
+            (None, _) => 0,
+        };
+        self.holds_member_slot = demand.member_cap.is_some();
+        self.holds_model_slot = demand.model_cap.is_some();
+    }
+}
+
+/// A lease record as it is stored.
+fn serialized(record: &LeaseRecord) -> Result<String, EngineError> {
+    serde_json::to_string(record)
+        .map_err(|error| EngineError::Internal(format!("serializing admission lease: {error}")))
 }
 
 /// The engine's [`LimitWindow`] carries no serde; a lease keeps it by the
@@ -630,6 +693,31 @@ impl RedisAdmissionBackend {
         Ok(reaped)
     }
 
+    /// Takes a lease that did not complete back out, its record first: with
+    /// the record gone the next check gives back any hold still listed
+    /// under the lease, and the reaper drops an index entry that has no
+    /// record. Best effort, since what stays is released at the deadline.
+    async fn take_back_lease(&self, conn: &mut ConnectionManager, record_key: &str, lease: &str) {
+        if let Err(failure) = conn.del::<&str, ()>(record_key).await {
+            tracing::warn!(
+                %failure,
+                lease,
+                "an unfinished lease's record was not deleted; the reaper releases what it \
+                 holds at its deadline"
+            );
+        } else if let Err(failure) = conn
+            .zrem::<String, &str, usize>(self.leases_index_key(), lease)
+            .await
+        {
+            tracing::warn!(
+                %failure,
+                lease,
+                "an unfinished lease's index entry was not removed; the reaper drops an entry \
+                 with no record"
+            );
+        }
+    }
+
     fn lease_key(&self, lease: &LeaseId) -> String {
         format!("{}:lease:{}", self.store.prefix, lease.as_str())
     }
@@ -856,8 +944,9 @@ impl RedisAdmissionBackend {
         Ok(())
     }
 
-    /// Undoes the slots `acquire_rekey_slots` took for `member`/`model` —
-    /// the budget-refusal half of a rekey.
+    /// Gives back one member slot and one model slot where the caps are
+    /// set: what [`Self::acquire_rekey_slots`] took, or what admission's
+    /// cap checks took for a lease that was not completed.
     async fn release_acquired_slots(
         &self,
         conn: &mut ConnectionManager,
@@ -1362,64 +1451,28 @@ impl RedisAdmissionBackend {
 #[async_trait]
 impl AdmissionBackend for RedisAdmissionBackend {
     async fn admit(&self, demand: &ReservationDemand<'_>) -> Result<LeaseId, EngineError> {
-        let now = demand.now;
         let mut conn = self.store.conn.clone();
-        let minute = unix_minute(now);
-        let day = day_stamp(now);
 
         let id = Uuid::new_v4();
         let lease = LeaseId::new(id.to_string());
-        let record = LeaseRecord {
-            caller: demand.caller.to_owned(),
-            member: demand.member.to_owned(),
-            model: demand.model.to_owned(),
-            minute,
-            day,
-            reserved_tokens: if demand.tpm.is_some() {
-                demand.reserved_tokens
-            } else {
-                0
-            },
-            reserved_usd: match (demand.budget_usd_per_day, demand.estimate_usd) {
-                (Some(_), estimate) => estimate.unwrap_or(0),
-                (None, _) => 0,
-            },
-            holds_member_slot: demand.member_cap.is_some(),
-            holds_model_slot: demand.model_cap.is_some(),
-            windows: demand
-                .windows
-                .iter()
-                .filter(|window| window.metric != WindowMetric::Requests)
-                .filter_map(|window| {
-                    let bucket = window.bucket_at(now.unix_timestamp()).ok()?;
-                    Some(LeaseWindow {
-                        window: window.window,
-                        scope: window.scope.to_string(),
-                        bucket_start: bucket.start,
-                        metric: window.metric,
-                        reserved: window.reserved,
-                    })
-                })
-                .collect(),
-        };
+        let mut record = LeaseRecord::pending(demand);
         let record_key = self.lease_key(&lease);
-        let payload = serde_json::to_string(&record).map_err(|error| {
-            EngineError::Internal(format!("serializing admission lease: {error}"))
-        })?;
         // The lease goes in before any counter moves: a hold is listed
         // under its lease as it is taken, and a listed hold with no record
         // is a dead lease's, which the next check gives back. Written last,
         // that check could release a hold mid-admission. The record carries
         // no TTL — the crash bound is the deadline index, written first so
-        // the reaper never meets a record it cannot find — and a replica
-        // that dies mid-admission has its lease reaped at the deadline.
+        // the reaper never meets a record it cannot find. Until every
+        // counter has moved it says the lease holds no tokens, dollars or
+        // slot, so the reaper gives nothing back on a dead lease's word
+        // alone: what such a replica did take stays until it expires.
         let deadline = demand.now + self.lease_ttl;
         let _: usize = conn
             .zadd(self.leases_index_key(), lease.as_str(), unix_ms(deadline))
             .await
             .map_err(|error| store_error(&error))?;
         let _: () = conn
-            .set(&record_key, payload)
+            .set(&record_key, serialized(&record)?)
             .await
             .map_err(|error| store_error(&error))?;
         let checks = async {
@@ -1431,25 +1484,47 @@ impl AdmissionBackend for RedisAdmissionBackend {
         if let Err(error) = checks {
             // Gone now, whatever a failed rollback left listed is released
             // at the next check instead of by the reaper at the deadline.
-            if let Err(failure) = conn.del::<&String, ()>(&record_key).await {
+            self.take_back_lease(&mut conn, &record_key, lease.as_str())
+                .await;
+            return Err(error);
+        }
+        record.complete(demand);
+        let payload = serialized(&record)?;
+        if let Err(failure) = conn.set::<&String, String, ()>(&record_key, payload).await {
+            // Nothing else holds these counters, so they go back here; what
+            // a failed rollback leaves stays until it expires.
+            let error = store_error(&failure);
+            tracing::warn!(
+                %error,
+                lease = lease.as_str(),
+                "a lease record could not be completed; its reservation is taken back"
+            );
+            self.rollback_windows(
+                &mut conn,
+                demand,
+                &CommittedWindows::all(demand),
+                lease.as_str(),
+            )
+            .await;
+            if let Err(failure) = self
+                .release_acquired_slots(
+                    &mut conn,
+                    demand.member,
+                    demand.model,
+                    demand.member_cap,
+                    demand.model_cap,
+                )
+                .await
+            {
                 tracing::warn!(
                     %failure,
                     lease = lease.as_str(),
-                    "a refused admission's lease record was not deleted; the reaper releases \
-                     what it lists at its deadline"
+                    "the in-flight slots of a lease that was not completed were not released; \
+                     they expire within the hour"
                 );
-            } else {
-                let unlisted: Result<usize, _> =
-                    conn.zrem(self.leases_index_key(), lease.as_str()).await;
-                if let Err(failure) = unlisted {
-                    tracing::warn!(
-                        %failure,
-                        lease = lease.as_str(),
-                        "a refused admission's lease entry was not removed; the reaper drops an \
-                         entry with no record"
-                    );
-                }
             }
+            self.take_back_lease(&mut conn, &record_key, lease.as_str())
+                .await;
             return Err(error);
         }
         Ok(lease)

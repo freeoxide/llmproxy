@@ -435,8 +435,12 @@ that keeps provider prompt caches hitting.
   the request side. The engine runs the guards in order, each inspecting
   the request as the guards before it left it and then rewriting it,
   before any replay, cache lookup, single-flight join or reservation. A
-  rule therefore judges what the earlier rules left, a cache hit never
-  answers what a rule refuses, and a refused request reserves nothing.
+  rule therefore judges what the earlier rules left, and a cache hit never
+  answers what a rule refuses. A refused request still goes through
+  admission, so it counts toward the caller's windows: it reserves once and
+  settles as failed, charging nothing. When admission refuses it as well
+  (the allowlist, the context-window preflight, a rate limit or a budget),
+  that refusal is the answer instead of the rule's.
   With the feature off, configured rules refuse to start.
   With rules configured the daemon builds its engine at startup, so a key
   file that cannot serve stops startup naming the file.
@@ -520,9 +524,11 @@ that keeps provider prompt caches hitting.
   With a cache that answers every lookup, a refused request is never
   looked up and records a failed row
   (`a_cache_hit_never_answers_what_a_pre_call_guard_refuses`). A refused
-  request reserves nothing and still records its failed row, where it used
-  to reserve and refund
-  (`the_engine_drives_admission_reserve_then_settle`).
+  request reserves once, settles as failed with nothing charged and records
+  its failed row (`the_engine_drives_admission_reserve_then_settle`,
+  `a_guard_refused_stream_reserves_then_refunds`). One that is over budget
+  as well gets the budget's 402 on both paths
+  (`a_forbidden_request_over_budget_is_refused_by_admission_not_by_the_guard`).
 - The section is off and closed by default, and parses every action
   (`guardrails_are_off_by_default_closed_and_parse_a_section`). Each
   refusal names its field
@@ -614,15 +620,16 @@ that keeps provider prompt caches hitting.
   them, creating a key fails with that error naming the file; a key file
   created by other means is read. A creator that dies leaves only its
   staged file, `<key file>.<16 hex digits>.tmp`, which nothing cleans up.
-- A rule's refusal now comes before admission. A request that is both over
-  budget and forbidden is refused by the rule (400), where admission used
-  to refuse it first (429 or 402). The test
-  `the_engine_drives_admission_reserve_then_settle` was changed to the new
-  order: a refused request records no reservation where it recorded a
-  reserve and a refund.
 - A streaming joiner is refused by the guard itself before it joins its
   leader, and records its own failed row; it used to receive the leader's
   refusal through the shared lead.
+- The order the guards run in is this section's, not master's fix brief
+  03-3 (`6fa53c3`): there every guard inspected the client's own request
+  before any rewrite, and a cache hit or a joined flight neither ran the
+  rewrites nor keyed on their result. Here a rule listed after a masking
+  rule reads the placeholder, the cache and the single-flight key the
+  request as the guards left it, and a cache hit runs the guards. The
+  merge kept this order without recording a decision between the two.
 - `llm-proxy validate` and `doctor` do not check the section's feature gate
   or its key file, as they do not for `[server.tls]`.
 - The placeholder design follows `tag` and `loadKey` in magpie's

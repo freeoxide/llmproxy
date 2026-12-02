@@ -2039,6 +2039,174 @@ async fn a_refused_admission_leaves_no_lease_in_the_reapers_index() {
     );
 }
 
+/// A lease is written before any counter moves, so a replica that dies
+/// in between leaves a lease that holds nothing. The reaper must give
+/// nothing back on its account: the day's reservation, the minute's tokens
+/// and the in-flight slot that a live request holds stay as they were, and
+/// that request's own settlement is what brings them down.
+#[tokio::test]
+async fn a_lease_reaped_before_its_counters_moved_releases_nothing() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = OffsetDateTime::from_unix_timestamp(at("2026-11-22T12:00:00Z")).expect("sunday");
+    let mut keys = budgeted("3");
+    if let Some(policy) = keys.get_mut("key") {
+        policy.limits.tpm = Some(3_000);
+    }
+    let url = server.url();
+    let connect = || RedisStore::connect(&url, "midcrash");
+    let live = RedisAdmissionBackend::new(connect().await.expect("connect"));
+    let dying = RedisAdmissionBackend::new(connect().await.expect("connect"))
+        .with_lease_ttl(Duration::from_secs(60));
+    let admission_of = |backend: RedisAdmissionBackend| {
+        let clock = Arc::clone(&clock);
+        PolicyAdmission::over_backend(keys.clone(), pricing(), caps(2), Arc::new(backend))
+            .with_clock(move || clock())
+    };
+    let day = day_stamp(sunday);
+    let minute = sunday.unix_timestamp().div_euclid(60);
+    let reserved = format!("midcrash:ad:resv:key:{day}");
+    let tokens = format!("midcrash:ad:tok:key:{minute}");
+    let slot = "midcrash:ad:infl:m:p";
+    let held = |server: &TestRedis| (server.get(&reserved), server.get(&tokens), server.get(slot));
+
+    // A live request holds one claim: 1 USD of the day, 1,000 tokens of the
+    // minute and one of the two slots.
+    let live_ticket = admission_of(live.clone())
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the live request is admitted");
+    let held_now = (
+        Some("1000000".to_owned()),
+        Some("1000".to_owned()),
+        Some("1".to_owned()),
+    );
+    assert_eq!(held(&server), held_now);
+
+    // The dying replica's connection goes down on the first counter it
+    // moves, and again on the delete that would take its lease back out.
+    // The lease's id is not known ahead, so that fault names any key.
+    server.drop_next("INCRBY", &format!(":ad:tok:key:{minute}"));
+    server.drop_next("DEL", "");
+    let error = admission_of(dying.clone())
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect_err("the admission fails on the dropped connection");
+    assert!(matches!(error, EngineError::Internal(_)), "got {error:?}");
+    assert_eq!(
+        held(&server),
+        held_now,
+        "no counter moved before the connection went down"
+    );
+
+    let reaped = dying
+        .reap_expired(sunday + Duration::from_secs(120))
+        .await
+        .expect("reap past the dead lease's deadline");
+    assert_eq!(reaped, 1, "the dead lease is reaped");
+    assert_eq!(
+        held(&server),
+        held_now,
+        "the reaper gave back a reservation, tokens or a slot the dead lease never took"
+    );
+
+    live.settle_async(
+        live_ticket
+            .lease
+            .as_ref()
+            .expect("the live request's lease"),
+        &Settlement {
+            now: sunday,
+            succeeded: false,
+            usage_tokens: None,
+            charged_usd: None,
+        },
+    )
+    .await
+    .expect("the live request settles");
+    assert_eq!(
+        held(&server),
+        (
+            Some("0".to_owned()),
+            Some("0".to_owned()),
+            Some("0".to_owned())
+        ),
+        "the live request's settlement releases exactly its own hold"
+    );
+}
+
+/// A lease whose record cannot be completed gives back everything its
+/// admission took: a live request's counters are as they were, nothing of
+/// it waits for the reaper, and the next request is admitted as if nothing
+/// had been reserved.
+#[tokio::test]
+async fn a_lease_whose_record_cannot_be_completed_takes_back_what_it_took() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = OffsetDateTime::from_unix_timestamp(at("2026-11-22T12:00:00Z")).expect("sunday");
+    let store = RedisStore::connect(&server.url(), "unrecorded")
+        .await
+        .expect("connect");
+    let backend = RedisAdmissionBackend::new(store.clone()).with_lease_ttl(Duration::from_secs(60));
+    let admission =
+        PolicyAdmission::over_backend(budgeted("3"), pricing(), caps(2), Arc::new(backend))
+            .with_clock({
+                let clock = Arc::clone(&clock);
+                move || clock()
+            });
+    let reserved = format!("unrecorded:ad:resv:key:{}", day_stamp(sunday));
+    let slot = "unrecorded:ad:infl:m:p";
+    let held = || (server.get(&reserved), server.get(slot));
+
+    let live = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the live request is admitted");
+    let one_claim = (Some("1000000".to_owned()), Some("1".to_owned()));
+    assert_eq!(held(), one_claim);
+
+    // The record is written twice: pending, then completed once every
+    // counter has moved. The second write is the one that goes unanswered.
+    server.drop_nth("SET", "", 2);
+    let error = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect_err("the completing write fails on the dropped connection");
+    assert!(matches!(error, EngineError::Internal(_)), "got {error:?}");
+    assert_eq!(
+        held(),
+        one_claim,
+        "the failed admission's estimate and slot went back, and the live request's stayed"
+    );
+
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let indexed: Vec<String> = raw
+        .zrangebyscore("unrecorded:leases", "-inf", "+inf")
+        .await
+        .expect("the lease index");
+    assert_eq!(
+        indexed,
+        vec![
+            live.lease
+                .as_ref()
+                .expect("the redis backend issues a lease")
+                .as_str()
+                .to_owned()
+        ],
+        "only the live request's lease waits for the reaper"
+    );
+
+    admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the budget and the slots are as free as before the failure");
+    assert_eq!(held(), (Some("2000000".to_owned()), Some("2".to_owned())));
+}
+
 /// Two reapers racing over the same expired lease must release its
 /// counters exactly once: the record is claimed by the DEL reply count,
 /// so the loser of the race releases nothing and no counter dips

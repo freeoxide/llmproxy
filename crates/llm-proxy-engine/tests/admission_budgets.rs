@@ -1472,10 +1472,10 @@ fn marked_engine_request(request_id: &str, stream: bool) -> EngineRequest {
 
 #[tokio::test]
 async fn a_guard_refused_stream_reserves_then_refunds() {
-    // Behaviour parity with the non-streaming path: the pre-call guards run
-    // after the budget reservation, so a guard-refused request counts toward
-    // rpm/rpd exactly as a guard-refused non-streaming one does today — and
-    // the reservation is refunded with no usage charged.
+    // Behaviour parity with the non-streaming path: a guard-refused request
+    // still goes through admission, so it counts toward rpm/rpd exactly as a
+    // guard-refused non-streaming one does — and the reservation is refunded
+    // with no usage charged.
     let ok = spawn_upstream(upstream_always_ok()).await;
     let registry = ProviderRegistry::from_providers(vec![provider(ok, None)]).expect("registry");
     let log = Arc::new(SettlementLog::default());
@@ -1498,7 +1498,7 @@ async fn a_guard_refused_stream_reserves_then_refunds() {
     assert_eq!(
         log.reserves.load(Ordering::SeqCst),
         1,
-        "the stream reserves before the guards refuse it"
+        "the guard's refusal reserves once, so the request counts toward its caller's windows"
     );
     assert_eq!(
         log.settled.lock().expect("settlement log").as_slice(),
@@ -1518,5 +1518,81 @@ async fn a_guard_refused_stream_reserves_then_refunds() {
     assert_eq!(
         log.settled.lock().expect("settlement log").as_slice(),
         [(false, None, None)]
+    );
+}
+
+/// A guard's refusal goes through admission, so a request that is both
+/// forbidden and over budget gets admission's answer, the 402 an allowed
+/// request gets, on both paths, and its failed row says so.
+#[tokio::test]
+async fn a_forbidden_request_over_budget_is_refused_by_admission_not_by_the_guard() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ok = spawn_upstream(upstream_always_ok_counting(Arc::clone(&calls))).await;
+    let registry = ProviderRegistry::from_providers(vec![provider(ok, None)]).expect("registry");
+    let admission = Arc::new(PolicyAdmission::from_config(&fake_auth_config(), &registry));
+    let bus = Arc::new(RecordingBus::new());
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+        .guard(Arc::new(RejectMarkedRequest) as Arc<dyn Guard>)
+        .build()
+        .expect("engine");
+    let forbidden = |request_id: &str, stream: bool| {
+        marked_engine_request(request_id, stream).with_caller("laptop")
+    };
+
+    // Under the budget the guard's own refusal is the answer.
+    let error = engine
+        .execute(forbidden("marked-under-budget", false))
+        .await
+        .expect_err("the guard refuses the request");
+    assert_eq!(error.status_code(), 400, "got {error:?}");
+
+    // Two answers bill 0.0028 of the day's 0.0032, so nothing more fits.
+    for nonce in ["one", "two"] {
+        engine
+            .execute(distinct_engine_request(
+                "laptop",
+                "claude-sonnet-4-6",
+                nonce,
+            ))
+            .await
+            .expect("the budget fits two requests");
+    }
+
+    for stream in [true, false] {
+        let request_id = if stream { "marked-stream" } else { "marked" };
+        let outcome: Result<(), EngineError> = if stream {
+            engine
+                .execute_stream(forbidden(request_id, true))
+                .await
+                .map(|_| ())
+        } else {
+            engine
+                .execute(forbidden(request_id, false))
+                .await
+                .map(|_| ())
+        };
+        let error = outcome.expect_err("the request is over budget and forbidden");
+        assert_eq!(
+            error.status_code(),
+            402,
+            "admission's refusal is the answer, not the guard's: got {error:?}"
+        );
+        let rows = bus
+            .snapshot()
+            .into_iter()
+            .filter(|event| {
+                matches!(event, ProxyEvent::ResponseFailed(failed)
+                    if failed.request_id.as_str() == request_id && failed.http_status == 402)
+            })
+            .count();
+        assert_eq!(rows, 1, "the failed row carries admission's status");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "no forbidden request reached the upstream"
     );
 }

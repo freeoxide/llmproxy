@@ -54,11 +54,13 @@ struct Db {
     drops: Mutex<Vec<Dropped>>,
 }
 
-/// Close the connection instead of answering a `command` whose key ends
-/// with `key_suffix`.
+/// Close the connection instead of answering the `nth` `command` whose key
+/// ends with `key_suffix`, counting from 1.
 struct Dropped {
     command: String,
     key_suffix: String,
+    /// Matching commands still to answer before this one fires.
+    earlier: usize,
 }
 
 fn now_ms() -> u64 {
@@ -124,6 +126,12 @@ impl TestRedis {
     /// transaction that never reached `EXEC`. Armed faults fire one at a
     /// time, each on the next command that matches.
     pub fn drop_next(&self, command: &str, key_suffix: &str) {
+        self.drop_nth(command, key_suffix, 1);
+    }
+
+    /// Like [`Self::drop_next`], on the `nth` command that matches, counting
+    /// from 1: the ones before it are answered as usual.
+    pub fn drop_nth(&self, command: &str, key_suffix: &str, nth: usize) {
         self.db
             .drops
             .lock()
@@ -131,6 +139,7 @@ impl TestRedis {
             .push(Dropped {
                 command: command.to_ascii_uppercase(),
                 key_suffix: key_suffix.to_owned(),
+                earlier: nth.saturating_sub(1),
             });
     }
 
@@ -252,20 +261,30 @@ fn step(queued: &mut Option<Vec<Vec<String>>>, args: &[String], db: &Arc<Db>) ->
     }
 }
 
-/// Whether an armed fault is for this command; that fault then fires.
+/// Whether an armed fault is for this command; that fault then fires. A
+/// fault with commands still to answer first counts one off and stands.
 fn drops(db: &Arc<Db>, args: &[String]) -> bool {
     let mut armed = db
         .drops
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let fired = armed.iter().position(
+    let fired = armed.iter_mut().position(
         |Dropped {
              command,
              key_suffix,
+             earlier,
          }| {
             args.first()
                 .is_some_and(|name| name.eq_ignore_ascii_case(command))
-                && keys_of(args).iter().any(|key| key.ends_with(key_suffix))
+                && keys_of(args)
+                    .iter()
+                    .any(|key| key.ends_with(key_suffix.as_str()))
+                && if *earlier == 0 {
+                    true
+                } else {
+                    *earlier -= 1;
+                    false
+                }
         },
     );
     if let Some(at) = fired {
