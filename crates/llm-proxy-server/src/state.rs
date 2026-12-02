@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use llm_proxy_adapters::ProviderAdapterRegistry;
+use llm_proxy_adapters::ProviderError;
 use llm_proxy_core::{AppConfig, Counter, Metrics, ProviderRegistry};
 use llm_proxy_engine::{Engine, EngineBuilder, ModelCatalogService};
 use llm_proxy_storage::{EventBus, NoopBus};
-use llm_proxy_transport::ProxyClient;
+use llm_proxy_transport::{DiscoveryClient, ProxyClient};
 
 use crate::auth_pair::SwappingAuthPair;
 use crate::middleware::{ClientAuth, RateLimiter, RequestIdGenerator};
@@ -183,14 +184,17 @@ impl std::fmt::Debug for AppState {
 
 impl AppState {
     /// Construct `AppState` with TOML configuration.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError`] when the model-discovery HTTP client cannot be built.
     pub fn new(
         app_config: AppConfig,
         providers: ProviderRegistry,
         provider_adapters: ProviderAdapterRegistry,
         proxy_client: ProxyClient,
         build: BuildInfo,
-    ) -> Self {
+    ) -> Result<Self, ProviderError> {
         Self::new_with_catalog_dir(
             app_config,
             providers,
@@ -202,7 +206,10 @@ impl AppState {
     }
 
     /// Construct `AppState` with an optional on-disk provider catalog directory.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// [`ProviderError`] when the model-discovery HTTP client cannot be built.
     pub fn new_with_catalog_dir(
         app_config: AppConfig,
         providers: ProviderRegistry,
@@ -210,7 +217,7 @@ impl AppState {
         proxy_client: ProxyClient,
         build: BuildInfo,
         catalog_dir: Option<std::path::PathBuf>,
-    ) -> Self {
+    ) -> Result<Self, ProviderError> {
         let rate_limit_rpm = app_config.server.rate_limit_rpm;
         let client_auth = match ClientAuth::from_config(&app_config.auth) {
             Ok(auth) => Arc::new(auth),
@@ -236,7 +243,7 @@ impl AppState {
         let config_source = Arc::new(llm_proxy_engine::SwappingConfigSource::new(Arc::clone(
             &app_config,
         )));
-        Self {
+        Ok(Self {
             app_config,
             providers: Arc::new(providers),
             provider_adapters: Arc::new(provider_adapters),
@@ -247,7 +254,10 @@ impl AppState {
             metrics: Arc::new(Metrics::new()),
             rate_limiter: Arc::new(RateLimiter::new(rate_limit_rpm)),
             request_id_gen: Arc::new(RequestIdGenerator::new()),
-            model_catalogs: Arc::new(ModelCatalogService::new(catalog_dir)),
+            model_catalogs: Arc::new(ModelCatalogService::new(
+                catalog_dir,
+                DiscoveryClient::try_new()?,
+            )),
             event_bus: Arc::new(NoopBus) as Arc<dyn EventBus>,
             client_auth,
             config_source,
@@ -261,7 +271,7 @@ impl AppState {
             guard_key: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(feature = "guardrails")]
             config_dir: None,
-        }
+        })
     }
 
     /// Replace the serving authenticator (builder-style), keeping the
@@ -447,6 +457,18 @@ impl AppState {
         match self.engine.get() {
             Some(Ok(engine)) => engine.provider_registry(),
             _ => Arc::clone(&self.providers),
+        }
+    }
+
+    /// The per-provider egress clients the live engine sends with (plan 07
+    /// step 11): an owned `Arc`, because a hot reload swaps the engine and
+    /// with it the answer. The startup-wired map until the first engine is
+    /// built.
+    #[must_use]
+    pub fn egress_clients(&self) -> Arc<HashMap<String, Arc<ProxyClient>>> {
+        match self.engine.get() {
+            Some(Ok(engine)) => engine.transport().egress_clients(),
+            _ => Arc::clone(&self.egress_clients),
         }
     }
 
@@ -813,9 +835,10 @@ mod tests {
             make_app_config(),
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         assert_eq!(state.server_name(), "test-proxy");
         assert_eq!(state.request_timeout(), Duration::from_secs(300));
         assert_eq!(state.shutdown_timeout(), Duration::from_secs(30));
@@ -827,9 +850,10 @@ mod tests {
             make_app_config(),
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         assert_eq!(state.server_name(), "test-proxy");
         assert_eq!(state.request_timeout(), Duration::from_secs(300));
     }
@@ -860,9 +884,10 @@ mod tests {
             make_app_config(),
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         let debug_output = format!("{:?}", state);
         assert!(
             !debug_output.contains("sk-secret-key-99999"),
@@ -880,9 +905,10 @@ mod tests {
             make_app_config(),
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         let debug_output = format!("{:?}", state);
         for field in [
             "app_config",
@@ -911,9 +937,10 @@ mod tests {
             make_app_config(),
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         let protocol_names = state.provider_adapters.protocol_names();
         assert!(
             protocol_names.len() >= 4,
@@ -1047,9 +1074,10 @@ mod tests {
             cfg,
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         assert_eq!(
             state.bind_address(),
             "10.0.0.1:8080".parse::<SocketAddr>().unwrap()
@@ -1062,9 +1090,10 @@ mod tests {
             make_app_config(),
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         let cloned = state.clone();
         assert!(
             Arc::ptr_eq(&state.metrics, &cloned.metrics),
@@ -1073,6 +1102,32 @@ mod tests {
         assert!(
             Arc::ptr_eq(&state.build, &cloned.build),
             "cloned AppState should share the same Arc<BuildInfo>"
+        );
+    }
+
+    #[test]
+    fn clones_share_one_engine_instance() {
+        let state = AppState::new(
+            make_app_config(),
+            make_provider_registry(),
+            ProviderAdapterRegistry::builtin(),
+            ProxyClient::try_new().expect("client"),
+            make_build_info(),
+        )
+        .expect("app state");
+        let a = state.clone();
+        let b = state.clone();
+        // Build order matters: the first call lazily materializes the shared
+        // slot; a per-clone cell would build a fresh engine per clone here.
+        let ea = a.engine().expect("engine builds on the first clone");
+        let eb = b.engine().expect("engine builds on the second clone");
+        assert!(
+            Arc::ptr_eq(&ea, &eb),
+            "clones must share one lazily built engine, not rebuild per clone"
+        );
+        assert!(
+            Arc::ptr_eq(&state.engine().expect("engine builds on the original"), &ea),
+            "the original state must hold the same engine as its clones"
         );
     }
 
@@ -1163,9 +1218,10 @@ mod tests {
             cfg,
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         assert_eq!(state.request_timeout(), Duration::ZERO);
     }
 
@@ -1177,9 +1233,10 @@ mod tests {
             cfg,
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         assert_eq!(state.server_name(), "");
     }
 
@@ -1191,9 +1248,10 @@ mod tests {
             cfg,
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         assert_eq!(state.server_name(), "代理服务器-ünïcödé");
     }
 
@@ -1206,9 +1264,10 @@ mod tests {
             cfg,
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         assert_eq!(state.server_name(), long_name);
     }
 
@@ -1226,9 +1285,10 @@ mod tests {
             cfg,
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
-        );
+        )
+        .expect("app state");
         assert!(
             state.client_auth.current_client_auth().is_enforced(),
             "invalid auth config must fail closed, not open"
@@ -1387,9 +1447,10 @@ mod tests {
             make_app_config(),
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
         )
+        .expect("app state")
         .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
         let registry = state.providers();
 
@@ -1497,9 +1558,10 @@ mod tests {
             make_app_config(),
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
         )
+        .expect("app state")
         .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
         // The first engine serves from the state's slot, as the daemon's does.
         let first = state.engine().expect("the engine builds");
@@ -1600,9 +1662,10 @@ mod tests {
                 cfg,
                 make_provider_registry(),
                 ProviderAdapterRegistry::builtin(),
-                ProxyClient::new(),
+                ProxyClient::try_new().expect("client"),
                 make_build_info(),
-            );
+            )
+            .expect("app state");
         }
         String::from_utf8(buf.lock().expect("buffer lock not poisoned").clone())
             .expect("captured bytes are UTF-8")
@@ -1673,9 +1736,10 @@ mod tests {
             cfg,
             make_provider_registry(),
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             make_build_info(),
         )
+        .expect("app state")
         .with_client_auth(Arc::new(client_auth));
         let debug = format!("{state:?}");
         assert!(
@@ -1696,9 +1760,10 @@ mod tests {
                 make_app_config(),
                 make_provider_registry(),
                 ProviderAdapterRegistry::builtin(),
-                ProxyClient::new(),
+                ProxyClient::try_new().expect("client"),
                 make_build_info(),
             )
+            .expect("app state")
         }
 
         fn section(toml_text: &str) -> GuardrailsConfig {

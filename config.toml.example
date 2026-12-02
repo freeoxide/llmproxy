@@ -18,7 +18,7 @@ log_level = "info"
 hot_reload = false
 # Requests per minute, keyed by the caller's client key id when
 # authenticated and by client IP otherwise. 0 disables rate limiting.
-# Direct loopback connections are exempt unless trust_forwarded_headers = true.
+# Unauthenticated direct loopback connections are exempt unless trust_forwarded_headers = true; callers with a client key are always limited.
 rate_limit_rpm = 100
 # Use X-Forwarded-For / X-Real-IP for client identity. Enable only behind a
 # trusted reverse proxy that overwrites these headers.
@@ -185,8 +185,9 @@ mode = "none"
 #   Authorization: Bearer laptop.2V7mZ9xQ4k...
 # The id prefix selects exactly one verifier, so a wrong token costs at
 # most one argon2 run regardless of how many keys exist. A bare secret
-# with no dot still works (checked against every key in turn), but its
-# lookup cost grows with the key count.
+# with no dot is refused unless [auth] legacy_bare_tokens = true (the
+# opt-in scans keys in turn, capped, and its cost grows with the key
+# count).
 #
 # [auth.clients]
 # laptop = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$..."

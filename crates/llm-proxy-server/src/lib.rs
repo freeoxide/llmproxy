@@ -56,10 +56,14 @@ fn usage_api(state: &AppState) -> Option<llm_proxy_api::UsageApi> {
 /// Returns `None` when no `[auth.admin]` token or `[storage]` is configured
 /// or the `admin` cargo feature is off. The queries are `GET`s; the one
 /// route that writes is `POST /usage/requests`, which takes usage an app
-/// reports for calls it made straight to a vendor. With metrics attached
-/// the same surface serves `/metrics` (Prometheus exposition, plan 07 step
-/// 7) behind the same token. `/usage/cooldowns` lists what the state's
-/// cooldown store is resting, why, and until when.
+/// reports for calls it made straight to a vendor. `/usage/cooldowns` lists
+/// what the state's cooldown store is resting, why, and until when.
+///
+/// Metrics (plan 07 step 7) is `Snapshot::to_prometheus_text` + a
+/// token-gated `/metrics` route: on the `admin-ui` dedicated admin listener
+/// (no `[storage]` needed), and on the `/usage` surface (dedicated or
+/// `admin_on_main_listener`) when `[storage]` is configured — served here
+/// behind the same admin token.
 #[must_use = "the Router must be used with a server"]
 pub fn admin_router_with_ingest(_state: &AppState) -> Option<Router> {
     #[cfg(feature = "admin")]

@@ -10,8 +10,10 @@
 //!
 //! 1. Authenticate the caller — the HTTP layer's job; the engine records the
 //!    identity it is given.
-//! 2. Apply caller limits and key allowlists — server middleware today, the
-//!    [`Admission`] trait's slot later.
+//! 2. Apply caller limits and key allowlists — the per-key allowlists are
+//!    [`Admission::authorize`], asked as soon as slot 3 names the first
+//!    member and before slots 4 and 5; the per-IP rate limit is server
+//!    middleware, and per-key windows and budgets are reserved at slot 6.
 //! 3. Resolve the route — [`Router`].
 //! 4. Claim the idempotency key — [`IdempotencyStore`] (opt-in; 409 only
 //!    while the first request runs, replay after).
@@ -20,10 +22,12 @@
 //! 6. Reserve budget — [`Admission`].
 //! 7. Pre-call guards — [`Guard`]. Numbered where plan 03 put them, run
 //!    before step 3: in order, each guard inspects the request and then
-//!    rewrites it, so a refusal wins over a replay, a cache hit, a
-//!    single-flight join or a reservation.
-//! 8. Request mutations in fixed phases — adapter encode (same-format
-//!    passthrough or the cross-format field policy).
+//!    rewrites it, so a refusal wins over a replay, a cache hit or a
+//!    single-flight join. A refusal then reserves at step 6 and settles as
+//!    failed, so it counts toward the caller's windows; a reservation refused
+//!    there is the answer instead.
+//! 8. Apply request mutations in their fixed phases — adapter encode
+//!    (same-format passthrough or the cross-format field policy).
 //! 9. The attempt loop — pick credential ([`CredentialSource`]), encode, send
 //!    via the transport, retry or fail over (later plan).
 //! 10. Hold the stream until it can be committed — the first-byte window of
@@ -35,29 +39,35 @@
 
 #![deny(missing_docs)]
 
+// The crate's one public surface is the root: each module below is private
+// and re-exports its complete public API here, so every public item is
+// reachable through exactly one path. `lifecycle`, `preflight` and `probe`
+// stay public modules with no re-export.
 mod admission;
 mod admission_backend;
-pub mod cache;
-pub mod catalog;
-pub mod classification;
-pub mod error;
-pub mod error_policy;
-pub mod headers;
+mod cache;
+mod catalog;
+mod classification;
+mod error;
+mod error_policy;
+mod headers;
 mod health;
 pub mod lifecycle;
 mod ordering;
 pub mod preflight;
 pub mod probe;
-pub mod traits;
-pub mod types;
+mod traits;
+mod types;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use llm_proxy_adapters::{ProviderAdapterRegistry, ProviderAdapterTarget};
-use llm_proxy_core::{AppConfig, Counter, Metrics, ProviderRegistry};
+use llm_proxy_core::{
+    AppConfig, Counter, MAX_PROVIDER_NAME_LEN, Metrics, ProviderRegistry, is_valid_provider_name,
+};
 use llm_proxy_storage::EventBus;
-use llm_proxy_transport::ProxyClient;
+use llm_proxy_transport::{DiscoveryClient, ProxyClient};
 
 pub use admission::{
     CallerUsage, KeyPolicy, PolicyAdmission, WindowRule, seed_windows, window_starts,
@@ -70,11 +80,15 @@ pub use cache::{
     IdempotencyClaim, IdempotencyStore, MemoryCache, SingleFlight, StoredOutcome, StreamShares,
 };
 pub use catalog::{ModelCatalogService, write_catalog_atomic};
-pub use classification::{ErrorClass, classify, parse_duration_suffix, parse_retry_after};
-pub use error::{
-    AuthOwner, EngineError, map_provider_error, map_upstream_status, sanitize_upstream_error_body,
+pub use classification::{
+    ErrorClass, MAX_ADVERTISED_RETRY_AFTER_SECS, classify, next_wait, parse_duration_suffix,
+    parse_retry_after, rate_limit_reset, rate_limit_reset_at,
 };
-pub use error_policy::{STATUS_POLICY, StatusCodePolicy, policy_for};
+pub use error::{
+    AuthOwner, EngineError, fully_sanitize_upstream_error, map_provider_error, map_upstream_status,
+    retry_after_from_headers, sanitize_upstream_error_body,
+};
+pub use error_policy::{STATUS_POLICY, StatusCodePolicy, policy_for, should_retry};
 pub use headers::select_forwarded_headers;
 pub use health::{
     Affinity, AffinityPin, AffinityTable, CooldownReason, CooldownStore, Cooldowns, RestingCooldown,
@@ -88,17 +102,8 @@ pub use traits::{
 };
 pub use types::{ClientDialect, EngineRequest, EngineResponse, EngineStream, InboundRequest};
 
-const MAX_PROVIDER_NAME_LEN: usize = 128;
-#[expect(
-    clippy::expect_used,
-    reason = "the pattern is a compile-time-constant regex literal; a failure is a programming \
-              error caught the moment this static is first used, not a runtime input"
-)]
-static PROVIDER_NAME_REGEX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"^[a-z0-9_-]+$").expect("valid provider name regex")
-});
-
-/// Validates a provider name from the URL path.
+/// Validates a provider name from the URL path against the same canonical
+/// form config load enforces ([`llm_proxy_core::is_valid_provider_name`]).
 ///
 /// # Errors
 ///
@@ -115,7 +120,7 @@ pub fn validate_provider_name(name: &str) -> Result<(), EngineError> {
             "provider name exceeds maximum length of {MAX_PROVIDER_NAME_LEN} characters"
         )));
     }
-    if !PROVIDER_NAME_REGEX.is_match(name) {
+    if !is_valid_provider_name(name) {
         return Err(EngineError::InvalidProviderName(format!(
             "provider name \"{name}\" contains invalid characters; \
              only lowercase ASCII letters, digits, hyphens, and underscores are allowed"
@@ -135,7 +140,7 @@ pub(crate) struct EngineInner {
     pub(crate) cache: Arc<dyn Cache>,
     pub(crate) guards: Vec<Arc<dyn Guard>>,
     pub(crate) credentials: Arc<dyn CredentialSource>,
-    pub(crate) usage: EventBusSink,
+    pub(crate) usage: Arc<dyn UsageSink>,
     pub(crate) catalogs: Arc<ModelCatalogService>,
     pub(crate) metrics: Arc<Metrics>,
     /// Passive upstream health (plan 04 steps 3, 9): provider and
@@ -221,6 +226,14 @@ impl TransportTable {
         }
         &self.shared
     }
+
+    /// The per-provider egress overrides as an owned `Arc` (plan 07 step
+    /// 11): a hot reload reads the previous engine's map to reuse unchanged
+    /// providers' clients instead of rebuilding their pools.
+    #[must_use]
+    pub fn egress_clients(&self) -> Arc<HashMap<String, Arc<ProxyClient>>> {
+        Arc::clone(&self.egress)
+    }
 }
 
 /// The request engine. Clone is cheap (`Arc`-shared); build one with
@@ -296,9 +309,10 @@ impl Engine {
         &self.inner.metrics
     }
 
-    /// The usage sink (wrap of the configured event bus).
+    /// The usage sink (default: an [`EventBusSink`] over the configured
+    /// event bus).
     #[must_use]
-    pub fn usage_sink(&self) -> &EventBusSink {
+    pub fn usage_sink(&self) -> &Arc<dyn UsageSink> {
         &self.inner.usage
     }
 
@@ -326,13 +340,14 @@ pub struct EngineBuilder {
     config: Arc<dyn ConfigSource>,
     providers: Arc<ProviderRegistry>,
     adapters: Arc<ProviderAdapterRegistry>,
-    transport: TransportTable,
+    shared_client: Option<Arc<ProxyClient>>,
+    egress: HashMap<String, Arc<ProxyClient>>,
     router: Option<Arc<dyn Router>>,
     admission: Option<Arc<dyn Admission>>,
     cache: Option<Arc<dyn Cache>>,
     guards: Vec<Arc<dyn Guard>>,
     credentials: Option<Arc<dyn CredentialSource>>,
-    usage: Option<EventBusSink>,
+    usage: Option<Arc<dyn UsageSink>>,
     catalogs: Option<Arc<ModelCatalogService>>,
     metrics: Option<Arc<Metrics>>,
     counter: Option<Counter>,
@@ -342,25 +357,28 @@ pub struct EngineBuilder {
 
 impl EngineBuilder {
     /// Start from a configuration snapshot, an empty provider registry, the
-    /// built-in adapters and one shared transport client.
-    ///
-    /// # Panics
-    ///
-    /// Never in practice: an empty provider registry is always valid.
-    #[expect(
-        clippy::expect_used,
-        reason = "an empty provider registry cannot fail validation; the builder surfaces real config errors from build()"
-    )]
+    /// built-in adapters and a shared transport client built from the
+    /// snapshot's `[server.upstream_timeouts]` in [`Self::build`].
     #[must_use]
     pub fn new(config: AppConfig) -> Self {
-        let providers = ProviderRegistry::from_providers(vec![])
-            .expect("an empty provider registry is always valid");
-        Self::from_parts(
-            Arc::new(StaticConfigSource::new(Arc::new(config))),
-            Arc::new(providers),
-            Arc::new(ProviderAdapterRegistry::builtin()),
-            Arc::new(ProxyClient::new()),
-        )
+        Self {
+            config: Arc::new(StaticConfigSource::new(Arc::new(config))),
+            providers: Arc::new(ProviderRegistry::empty()),
+            adapters: Arc::new(ProviderAdapterRegistry::builtin()),
+            shared_client: None,
+            egress: HashMap::new(),
+            router: None,
+            admission: None,
+            cache: None,
+            guards: Vec::new(),
+            credentials: None,
+            usage: None,
+            catalogs: None,
+            metrics: None,
+            counter: None,
+            cooldowns: None,
+            affinity: None,
+        }
     }
 
     /// Start from explicit parts.
@@ -375,7 +393,8 @@ impl EngineBuilder {
             config,
             providers,
             adapters,
-            transport: TransportTable::new(shared_client),
+            shared_client: Some(shared_client),
+            egress: HashMap::new(),
             router: None,
             admission: None,
             cache: None,
@@ -424,7 +443,7 @@ impl EngineBuilder {
     /// Wire the per-provider egress clients.
     #[must_use]
     pub fn egress_clients(mut self, egress: HashMap<String, Arc<ProxyClient>>) -> Self {
-        self.transport = self.transport.with_egress(egress);
+        self.egress = egress;
         self
     }
 
@@ -467,7 +486,16 @@ impl EngineBuilder {
     /// Send usage rows to this event bus (default: [`NoopBus`]).
     #[must_use]
     pub fn event_bus(mut self, bus: Arc<dyn EventBus>) -> Self {
-        self.usage = Some(EventBusSink::new(bus));
+        self.usage = Some(Arc::new(EventBusSink::new(bus)));
+        self
+    }
+
+    /// Replace the usage sink (default: an [`EventBusSink`] over
+    /// [`NoopBus`]). The last setter wins: installing a sink after
+    /// [`Self::event_bus`] replaces the bus-backed sink.
+    #[must_use]
+    pub fn usage_sink(mut self, sink: Arc<dyn UsageSink>) -> Self {
+        self.usage = Some(sink);
         self
     }
 
@@ -517,17 +545,35 @@ impl EngineBuilder {
     /// # Errors
     ///
     /// [`EngineError::Internal`] when a configured provider names a protocol
-    /// no registered adapter serves.
+    /// no registered adapter serves, when the configuration snapshot cannot
+    /// be loaded, or when the transport client cannot be built.
     pub fn build(self) -> Result<Engine, EngineError> {
-        let catalogs = self
-            .catalogs
-            .unwrap_or_else(|| Arc::new(ModelCatalogService::new(None)));
+        let shared_client = match self.shared_client {
+            Some(client) => client,
+            None => {
+                let config = self.config.load()?;
+                Arc::new(
+                    ProxyClient::try_with_timeouts(&config.server.upstream_timeouts)
+                        .map_err(|error| EngineError::Internal(error.to_string()))?,
+                )
+            }
+        };
+        let catalogs = match self.catalogs {
+            Some(catalogs) => catalogs,
+            None => Arc::new(ModelCatalogService::new(
+                None,
+                DiscoveryClient::try_new()
+                    .map_err(|error| EngineError::Internal(error.to_string()))?,
+            )),
+        };
         let known_protocols = self.adapters.protocol_names();
         self.providers
             .validate_protocols(known_protocols.iter().map(String::as_str))
             .map_err(|error| EngineError::Internal(error.to_string()))?;
-        let usage = self.usage.unwrap_or_else(|| {
-            EventBusSink::new(Arc::new(llm_proxy_storage::NoopBus) as Arc<dyn EventBus>)
+        let usage: Arc<dyn UsageSink> = self.usage.unwrap_or_else(|| {
+            Arc::new(EventBusSink::new(
+                Arc::new(llm_proxy_storage::NoopBus) as Arc<dyn EventBus>
+            ))
         });
         let health = self
             .cooldowns
@@ -557,7 +603,7 @@ impl EngineBuilder {
             config: self.config,
             providers: self.providers,
             adapters: self.adapters,
-            transport: self.transport,
+            transport: TransportTable::new(shared_client).with_egress(self.egress),
             router,
             admission: self
                 .admission
@@ -590,7 +636,7 @@ mod tests {
 
     #[test]
     fn transport_table_picks_the_wired_egress_client_only_for_that_provider() {
-        let shared = Arc::new(ProxyClient::new());
+        let shared = Arc::new(ProxyClient::try_new().expect("client"));
         let egress = Arc::new(
             ProxyClient::try_with_egress_proxy("socks5h://127.0.0.1:1080")
                 .expect("egress proxy client builds"),
@@ -616,5 +662,34 @@ mod tests {
         assert!(validate_provider_name("UPPER").is_err());
         assert!(validate_provider_name("has space").is_err());
         assert!(validate_provider_name(&"x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn path_validator_rejects_the_same_unsafe_provider_names_as_config() {
+        // The same table the config-side validator is tested against, so the
+        // URL path and config load accept exactly the same set of names.
+        for name in [
+            "a/b", "a\\b", "a.b", "a b", "a\tb", "a\nb", "A", "", "é", "../x",
+        ] {
+            match validate_provider_name(name) {
+                Err(EngineError::InvalidProviderName(_)) => {}
+                other => {
+                    panic!("name {name:?} must be rejected with InvalidProviderName, got {other:?}")
+                }
+            }
+        }
+        validate_provider_name("a-b_1").expect("canonical slug stays accepted");
+    }
+
+    #[test]
+    fn provider_name_longer_than_core_limit_is_rejected_by_the_path_validator() {
+        let err = validate_provider_name(&"a".repeat(65)).expect_err(
+            "a 65-char name exceeds the 64-char shared limit and must not pass the path validator",
+        );
+        assert!(
+            matches!(err, EngineError::InvalidProviderName(_)),
+            "expected InvalidProviderName, got {err:?}"
+        );
+        validate_provider_name(&"a".repeat(64)).expect("64-char name is accepted");
     }
 }

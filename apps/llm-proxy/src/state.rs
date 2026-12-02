@@ -123,7 +123,7 @@ pub async fn load_toml_state_from_config(
     llm_proxy_server::ClientAuth::from_config(&app_config.auth)
         .with_context(|| "building client auth from [auth] config")?;
 
-    let egress_clients = build_egress_clients(&app_config, &registry)?;
+    let egress_clients = build_egress_clients(&app_config, &registry, None)?;
 
     let event_bus = build_event_bus(&app_config)?;
 
@@ -154,6 +154,7 @@ pub async fn load_toml_state_from_config(
         build_info(),
         Some(cache_dir),
     )
+    .context("building app state")?
     .with_egress_clients(egress_clients)
     .with_event_bus(event_bus);
     #[cfg(feature = "guardrails")]
@@ -167,58 +168,21 @@ pub async fn load_toml_state_from_config(
     // as an equivalent file key, and the counters survive the swap.
     #[cfg(feature = "admin-ui")]
     let state = match managed {
-        Some(source) => {
-            let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
-            let started = time::OffsetDateTime::now_utc();
-            rebuild_budget_windows(backend.as_ref(), &app_config, started).await;
-            // The same merged `[auth]` the state itself validated above;
-            // re-parsed so the pair owns its authenticator half from the
-            // start (the parse is PHC-string work, no hashing).
-            let initial_auth = llm_proxy_server::ClientAuth::from_config(&app_config.auth)
-                .context("rebuilding client auth for the swap pair")?;
-            let pair = std::sync::Arc::new(llm_proxy_server::SwappingAuthPair::new(
-                std::sync::Arc::new(initial_auth),
-                std::sync::Arc::new(llm_proxy_engine::PolicyAdmission::over_config_backend(
-                    &app_config.auth,
-                    &registry,
-                    std::sync::Arc::clone(&backend)
-                        as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>,
-                )),
-            ));
-            // The startup merge added the store's ids to the running
-            // config; record them so a hot reload can attribute the ids the
-            // file never had instead of blaming the file's own clients.
-            let base = base
-                .with_runtime_issued_keys(source.specs.iter().map(|(id, _)| id.clone()).collect())
-                .with_auth_pair(std::sync::Arc::clone(&pair));
-            let (state, replica_installer) = crate::replica::apply_replica(
-                &app_config,
-                &registry,
-                base,
-                Some(std::sync::Arc::clone(&pair)),
-            )
-            .await?;
-            let installer: AdmissionInstaller = match replica_installer {
-                Some(replica) => replica,
-                None => single_node_admission_installer(
-                    state.clone(),
-                    std::sync::Arc::clone(&backend)
-                        as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>,
-                ),
-            };
-            spawn_managed_key_refresh(
-                source.store,
-                source.file_auth,
-                source.specs,
-                pair,
-                installer,
-            );
-            state
+        Some(source) => managed_key_state(&app_config, &registry, base, source).await?,
+        None => {
+            let base = seeded_single_node_admission(&app_config, &registry, base).await;
+            crate::replica::apply_replica(&app_config, &registry, base, None)
+                .await?
+                .0
         }
-        None => single_node_state(base, &app_config, &registry).await?,
     };
     #[cfg(not(feature = "admin-ui"))]
-    let state = single_node_state(base, &app_config, &registry).await?;
+    let state = {
+        let base = seeded_single_node_admission(&app_config, &registry, base).await;
+        crate::replica::apply_replica(&app_config, &registry, base, None)
+            .await?
+            .0
+    };
 
     #[cfg(feature = "guardrails")]
     build_guarded_engine(&state)?;
@@ -252,23 +216,6 @@ fn refuse_semantic_cache_without_the_feature(app_config: &AppConfig) -> Result<(
         );
     }
     Ok(())
-}
-
-/// The state of a daemon without a managed key store: any budget-window
-/// backend rebuilt from the usage ledger, then `[replica]`, which replaces
-/// single-node admission wholesale when it is configured.
-async fn single_node_state(
-    base: AppState,
-    config: &AppConfig,
-    registry: &ProviderRegistry,
-) -> Result<AppState> {
-    let base = match rebuilt_admission_backend(config).await {
-        Some(backend) => base.with_admission_backend(backend),
-        None => base,
-    };
-    Ok(crate::replica::apply_replica(config, registry, base, None)
-        .await?
-        .0)
 }
 
 /// Whether any configured key carries a budget window.
@@ -340,18 +287,68 @@ async fn rebuild_budget_windows(
     }
 }
 
-/// The single-node admission counter backend with its budget windows rebuilt
-/// from the usage ledger. `None` when there is nothing to rebuild, leaving
-/// `AppState` with its default in-memory backend (shared across hot reloads).
-async fn rebuilt_admission_backend(
-    config: &AppConfig,
-) -> Option<std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>> {
-    if config.storage.is_none() || !carries_windows(&config.auth) {
-        return None;
+/// The managed-key arm of [`load_toml_state_from_config`]: one swappable
+/// (authenticator, admission rules) pair over an app-owned backend, seeded
+/// from the usage ledger when `[storage]` is set on a single node, plus the
+/// refresh loop that rebuilds both halves when the store's live key set
+/// changes. The seeded counters survive those swaps: every rebuild runs
+/// over this same backend.
+#[cfg(feature = "admin-ui")]
+async fn managed_key_state(
+    app_config: &AppConfig,
+    registry: &ProviderRegistry,
+    base: AppState,
+    source: ManagedKeySource,
+) -> Result<AppState> {
+    let memory_backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
+    if let (Some(storage), None) = (&app_config.storage, &app_config.replica) {
+        seed_day_budgets(&memory_backend, &storage.path).await;
+        rebuild_budget_windows(
+            memory_backend.as_ref(),
+            app_config,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await;
     }
-    let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
-    rebuild_budget_windows(backend.as_ref(), config, time::OffsetDateTime::now_utc()).await;
-    Some(backend)
+    let backend = memory_backend as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>;
+    // The same merged `[auth]` the state itself validated above; re-parsed
+    // so the pair owns its authenticator half from the start (the parse is
+    // PHC-string work, no hashing).
+    let initial_auth = llm_proxy_server::ClientAuth::from_config(&app_config.auth)
+        .context("rebuilding client auth for the swap pair")?;
+    let pair = std::sync::Arc::new(llm_proxy_server::SwappingAuthPair::new(
+        std::sync::Arc::new(initial_auth),
+        std::sync::Arc::new(llm_proxy_engine::PolicyAdmission::over_config_backend(
+            &app_config.auth,
+            registry,
+            std::sync::Arc::clone(&backend),
+        )),
+    ));
+    // The startup merge added the store's ids to the running config;
+    // record them so a hot reload can attribute the ids the file never had
+    // instead of blaming the file's own clients.
+    let base = base
+        .with_runtime_issued_keys(source.specs.iter().map(|(id, _)| id.clone()).collect())
+        .with_auth_pair(std::sync::Arc::clone(&pair));
+    let (state, replica_installer) = crate::replica::apply_replica(
+        app_config,
+        registry,
+        base,
+        Some(std::sync::Arc::clone(&pair)),
+    )
+    .await?;
+    let installer: AdmissionInstaller = match replica_installer {
+        Some(replica) => replica,
+        None => single_node_admission_installer(state.clone(), backend),
+    };
+    spawn_managed_key_refresh(
+        source.store,
+        source.file_auth,
+        source.specs,
+        pair,
+        installer,
+    );
+    Ok(state)
 }
 
 /// The startup merge (plan 09 step 2): the store's live keys join the
@@ -672,12 +669,16 @@ pub fn load_registry_with_checks(
 
     // Self-loop refusal (backlog 32): an upstream that resolves to one of
     // this instance's own listeners would forward to itself forever. The
-    // listeners are the main bind plus the admin bind when one is served.
+    // listeners are the main bind, the admin bind when one is served, and
+    // the MCP gateway's bind when `[mcp]` is configured.
     let mut own_listeners = vec![app_config.server.bind];
     if app_config.admin_posture().is_some() && app_config.server.dedicated_admin_listener() {
         if let Some(admin_bind) = app_config.server.effective_admin_bind() {
             own_listeners.push(admin_bind);
         }
+    }
+    if let Some(mcp) = app_config.mcp.as_ref() {
+        own_listeners.push(mcp.bind);
     }
     let loop_problems = llm_proxy_core::self_loop_problems(registry.iter(), &own_listeners);
     if !loop_problems.is_empty() {
@@ -762,22 +763,19 @@ fn providers_with_family_routes(registry: &ProviderRegistry) -> Vec<String> {
         .collect()
 }
 
-/// Base URL (without its query string) of a provider's mapped `native` adapter,
-/// or `None` when the provider does not map `native`.
-pub(crate) fn native_route_base(provider: &ProviderConfig) -> Option<&str> {
+/// Base URL of a provider's mapped `native` adapter with the userinfo,
+/// query and fragment stripped (`endpoint_for_display`), or `None` when the
+/// provider does not map `native`.
+pub(crate) fn native_route_base(provider: &ProviderConfig) -> Option<String> {
     let native = provider.routes.native.as_deref()?;
-    Some(
-        provider
-            .adapters
-            .get(native)
-            .map_or("<no such adapter>", |adapter| {
-                llm_proxy_core::provider_config::endpoint_without_query(&adapter.endpoint)
-            }),
-    )
+    Some(match provider.adapters.get(native) {
+        Some(adapter) => llm_proxy_core::provider_config::endpoint_for_display(&adapter.endpoint),
+        None => "<no such adapter>".to_owned(),
+    })
 }
 
 /// Warning text for one provider that maps `native`, naming the provider and
-/// the mapped base URL without its query string.
+/// the mapped base URL without its userinfo, query or fragment.
 pub fn native_route_warning(provider: &ProviderConfig) -> Option<String> {
     let base = native_route_base(provider)?;
     Some(format!(
@@ -790,7 +788,8 @@ pub fn native_route_warning(provider: &ProviderConfig) -> Option<String> {
 
 /// Emit one warning per provider that maps `native`: the route hands that
 /// provider's credential to every path under the mapped adapter's base
-/// URL. The base is named without its query, which can carry a key.
+/// URL. The base is named without its userinfo or query, either of which
+/// can carry a key.
 pub fn warn_native_routes(registry: &ProviderRegistry) {
     for provider in registry.iter() {
         let Some(base) = native_route_base(provider) else {
@@ -798,7 +797,7 @@ pub fn warn_native_routes(registry: &ProviderRegistry) {
         };
         tracing::warn!(
             provider = %provider.name,
-            base,
+            base = %base,
             "NATIVE ROUTE: every path under this base is forwarded with this provider's own \
              credential; a vendor that serves account management under the same base exposes \
              it to every caller that passes client auth"
@@ -807,31 +806,56 @@ pub fn warn_native_routes(registry: &ProviderRegistry) {
 }
 
 /// Per-provider egress-proxy clients from `[provider.egress]` — also the
-/// rebuild path for a hot reload (plan 07 step 11).
+/// rebuild path for a hot reload (plan 07 step 11). `previous` is the
+/// running state a reload reuses from: a provider whose egress proxy and
+/// upstream timeouts are unchanged keeps its existing client — and the
+/// pooled upstream connections inside it — instead of getting a fresh pool.
 pub(crate) fn build_egress_clients(
     app_config: &AppConfig,
     registry: &ProviderRegistry,
+    previous: Option<(
+        &AppConfig,
+        &ProviderRegistry,
+        &std::collections::HashMap<String, std::sync::Arc<ProxyClient>>,
+    )>,
 ) -> Result<std::collections::HashMap<String, std::sync::Arc<ProxyClient>>> {
     let mut egress_clients = std::collections::HashMap::new();
     for provider in registry.iter() {
-        if let Some(egress) = &provider.egress {
-            let client = ProxyClient::try_with_egress_proxy_and_timeouts(
-                &egress.proxy,
-                &app_config.server.upstream_timeouts,
-            )
-            .with_context(|| {
-                format!(
-                    "building egress proxy client for provider \"{}\" from [provider.egress]",
-                    provider.name
-                )
-            })?;
-            info!(
-                provider = %provider.name,
-                scheme = egress.proxy.split("://").next().unwrap_or_default(),
-                "routing upstream traffic through the configured egress proxy"
-            );
-            egress_clients.insert(provider.name.clone(), std::sync::Arc::new(client));
+        let Some(egress) = &provider.egress else {
+            continue;
+        };
+        let reused = previous.and_then(|(previous_config, previous_registry, previous_clients)| {
+            let timeouts_unchanged =
+                previous_config.server.upstream_timeouts == app_config.server.upstream_timeouts;
+            let proxy_unchanged = previous_registry
+                .get(&provider.name)
+                .and_then(|previous_provider| previous_provider.egress.as_ref())
+                == Some(egress);
+            (timeouts_unchanged && proxy_unchanged)
+                .then(|| previous_clients.get(&provider.name))
+                .flatten()
+                .cloned()
+        });
+        if let Some(client) = reused {
+            egress_clients.insert(provider.name.clone(), client);
+            continue;
         }
+        let client = ProxyClient::try_with_egress_proxy_and_timeouts(
+            &egress.proxy,
+            &app_config.server.upstream_timeouts,
+        )
+        .with_context(|| {
+            format!(
+                "building egress proxy client for provider \"{}\" from [provider.egress]",
+                provider.name
+            )
+        })?;
+        info!(
+            provider = %provider.name,
+            scheme = egress.proxy.split("://").next().unwrap_or_default(),
+            "routing upstream traffic through the configured egress proxy"
+        );
+        egress_clients.insert(provider.name.clone(), std::sync::Arc::new(client));
     }
     Ok(egress_clients)
 }
@@ -860,6 +884,96 @@ fn build_event_bus(
         }
         None => Ok(std::sync::Arc::new(llm_proxy_storage::NoopBus)),
     }
+}
+
+/// Seeds the in-process admission backend's day windows from the usage
+/// ledger (plan 05 step 5): today's spend and rpd counts per caller, read
+/// from `requests` rows since 00:00 UTC, so a restart cannot reset a
+/// `usd_per_day` budget or an rpd counter. Only the day window is seeded —
+/// minute windows cover 60 seconds, shorter than any restart gap, so
+/// rpm/tpm restart empty. A failed read only warns: the ledger is also what
+/// `/usage` reads, so a broken store must not keep the proxy from serving.
+/// Replica stores are durable already and skip this (their admission is
+/// swapped in over a shared backend, which discards these counters).
+async fn seed_day_budgets(backend: &llm_proxy_engine::MemoryAdmissionBackend, ledger: &Path) {
+    let since_ms = time::OffsetDateTime::now_utc()
+        .replace_time(time::Time::MIDNIGHT)
+        .unix_timestamp()
+        .saturating_mul(1000);
+    let path = ledger.to_owned();
+    let rows =
+        match tokio::task::spawn_blocking(move || llm_proxy_storage::spend_since(&path, since_ms))
+            .await
+        {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    %error,
+                    "seeding daily budgets from the usage ledger failed; day budgets start at zero"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "seeding daily budgets task failed; day budgets start at zero"
+                );
+                return;
+            }
+        };
+    let callers = rows.len();
+    let now = time::OffsetDateTime::now_utc();
+    for row in &rows {
+        let Some(caller) = row.caller.as_deref() else {
+            continue;
+        };
+        backend.seed_day(
+            now,
+            caller,
+            u64::try_from(row.requests).unwrap_or(u64::MAX),
+            llm_proxy_engine::to_micro_usd(row.spend),
+        );
+    }
+    info!(callers, "seeded daily budgets from the usage ledger");
+}
+
+/// Single-node admission over an app-owned backend so the day windows and
+/// the budget windows can be seeded from the usage ledger before serving.
+/// Only the `[storage]` single-node case deviates from the engine's own
+/// default: without `[storage]` everything resets on restart anyway, and a
+/// `[replica]` store is the durable counter already. The backend is handed
+/// to the state rather than a built admission step: every engine the state
+/// builds, a hot reload's included, constructs the default rules
+/// (`PolicyAdmission::from_config`) over it, so a new provider's pricing and
+/// caps reach admission while the seeded counters survive.
+async fn seeded_single_node_admission(
+    app_config: &AppConfig,
+    registry: &ProviderRegistry,
+    base: AppState,
+) -> AppState {
+    let (Some(storage), None) = (&app_config.storage, &app_config.replica) else {
+        return base;
+    };
+    let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
+    // The engine keeps its allow-all default over a policy set that
+    // restricts nothing, so a seeded backend would never be read.
+    if llm_proxy_engine::PolicyAdmission::over_config_backend(
+        &app_config.auth,
+        registry,
+        std::sync::Arc::clone(&backend) as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>,
+    )
+    .is_noop()
+    {
+        return base;
+    }
+    seed_day_budgets(&backend, &storage.path).await;
+    rebuild_budget_windows(
+        backend.as_ref(),
+        app_config,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await;
+    base.with_admission_backend(backend)
 }
 
 /// Emit the startup warnings naming the admin `/usage` mount posture.
@@ -1264,6 +1378,147 @@ path = \"{}\"
             "absent [storage] must keep the no-op bus (today's behavior), got: {debug}"
         );
         llm_proxy_storage::EventBus::close(state.event_bus().as_ref());
+    }
+
+    /// Writes a real ledger with one caller's day: a paid 0.25 USD request
+    /// and a cache hit priced at 7.00 USD that the seed must ignore. The
+    /// flush runs on the blocking pool: `close` waits on the writer task,
+    /// which only progresses while the runtime thread stays free.
+    async fn seed_day_ledger(db_path: &std::path::Path) {
+        let bus = llm_proxy_storage::SqliteEventBus::open(
+            db_path,
+            llm_proxy_storage::RetentionPolicy {
+                max_age: None,
+                max_rows: None,
+                prune_every: std::time::Duration::from_secs(3600),
+            },
+        )
+        .expect("seed ledger");
+        let now = time::OffsetDateTime::now_utc();
+        for (id, cost_total, cache_hit) in [
+            ("seed-1", Some(rust_decimal::Decimal::new(25, 2)), false),
+            ("seed-2", Some(rust_decimal::Decimal::new(700, 2)), true),
+        ] {
+            let received = llm_proxy_storage::ProxyEvent::RequestReceived(
+                llm_proxy_storage::RequestReceived {
+                    request_id: id.to_owned(),
+                    timestamp: now,
+                    caller: "laptop".to_owned(),
+                    provider: "prov-a".to_owned(),
+                    route_kind: "messages".to_owned(),
+                    client_protocol: "anthropic".to_owned(),
+                    model: llm_proxy_protocol::core::ModelRef {
+                        requested: "claude-3".to_owned(),
+                        upstream: None,
+                    },
+                    streaming: false,
+                    body_hash: "digest".to_owned(),
+                    session_id: None,
+                },
+            );
+            let completed = llm_proxy_storage::ProxyEvent::ResponseCompleted(
+                llm_proxy_storage::ResponseCompleted {
+                    request_id: id.to_owned(),
+                    timestamp: now,
+                    provider: "prov-a".to_owned(),
+                    upstream_message_id: None,
+                    model: llm_proxy_protocol::core::ModelRef {
+                        requested: "claude-3".to_owned(),
+                        upstream: None,
+                    },
+                    usage: llm_proxy_protocol::core::Usage {
+                        input_tokens: 100,
+                        output_tokens: 10,
+                        provenance: llm_proxy_protocol::core::UsageProvenance::ProviderReported,
+                        ..llm_proxy_protocol::core::Usage::default()
+                    },
+                    cost: cost_total.map(|total| llm_proxy_protocol::core::Cost {
+                        input: rust_decimal::Decimal::ZERO,
+                        output: rust_decimal::Decimal::ZERO,
+                        cache_creation: rust_decimal::Decimal::ZERO,
+                        cache_read: rust_decimal::Decimal::ZERO,
+                        reasoning: rust_decimal::Decimal::ZERO,
+                        total,
+                    }),
+                    stop_reason: llm_proxy_protocol::core::StopReason::EndTurn,
+                    latency_ms: 12,
+                    ttft_ms: None,
+                    credential_id: None,
+                    cache_hit,
+                },
+            );
+            llm_proxy_storage::EventBus::emit(&bus, &received);
+            llm_proxy_storage::EventBus::emit(&bus, &completed);
+        }
+        tokio::task::spawn_blocking(move || llm_proxy_storage::EventBus::close(&bus))
+            .await
+            .expect("flush the seed ledger");
+    }
+
+    #[tokio::test]
+    async fn load_toml_state_seeds_day_budgets_from_the_ledger_when_storage_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("usage.db");
+        seed_day_ledger(&db_path).await;
+
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "test"
+
+[storage]
+path = "{}"
+
+[auth]
+mode = "client-keys"
+
+[auth.clients.laptop]
+verifier = "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$eEnjdfBL8hfvU2QuGOpow8Yq2Jyrr8GXKYgtAAsscSs"
+
+[auth.clients.laptop.budget]
+usd_per_day = "1.00"
+"#,
+                db_path.display()
+            ),
+        )
+        .unwrap();
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let layer = build_log_layer(&LogFormat::Json, BufferWriter(std::sync::Arc::clone(&buf)));
+        use tracing_subscriber::layer::SubscriberExt;
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let state = load_toml_state(
+            &config,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect("state with [storage] and a budgeted key");
+        drop(_guard);
+
+        let captured = String::from_utf8(buf.lock().expect("buffer lock not poisoned").clone())
+            .expect("captured bytes are UTF-8");
+        assert!(
+            captured.contains("seeded daily budgets from the usage ledger"),
+            "startup must seed day budgets from the ledger when [storage] is set: {captured}"
+        );
+        assert!(
+            captured.contains("\"callers\":1"),
+            "exactly one caller group must come out of the seed query (the cache hit is not a \
+             paid request): {captured}"
+        );
+        let closer = std::sync::Arc::clone(state.event_bus());
+        tokio::task::spawn_blocking(move || llm_proxy_storage::EventBus::close(&*closer))
+            .await
+            .expect("close the state's ledger");
     }
 
     fn write_provider_file(dir: &std::path::Path, egress: Option<&str>) {
@@ -2125,6 +2380,7 @@ path = "usage.db"
                     token: secrecy::SecretString::from("admin-secret"),
                     key_store: None,
                 }),
+                legacy_bare_tokens: false,
             },
             storage: Some(StorageConfig {
                 path: "usage.db".into(),
@@ -2301,6 +2557,58 @@ server_name = "t"
         );
     }
 
+    /// The MCP gateway's dedicated listener is one of this instance's own
+    /// listeners: an upstream pointed at it forwards through the gateway to
+    /// the proxy and back, so the self-loop check must cover it too.
+    #[test]
+    fn an_upstream_on_the_mcp_listener_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            dir.path().join("providers/loopy-mcp.toml"),
+            r#"[provider]
+name = "loopy-mcp"
+api_key = "k"
+auth_style = "bearer"
+[provider.adapters.chat]
+protocol = "anthropic_messages"
+endpoint = "http://127.0.0.1:3457/v1/messages"
+[provider.routes]
+messages = "chat"
+"#,
+        )
+        .unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "t"
+
+[mcp]
+bind = "127.0.0.1:3457"
+tokens = ["t"]
+"#,
+        )
+        .unwrap();
+
+        let app_config = llm_proxy_core::load_app_config(&path).unwrap();
+        let err = load_registry_with_checks(
+            &app_config,
+            &path,
+            &llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+        )
+        .expect_err("an upstream naming the MCP gateway listener is invalid");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("loopy-mcp") && message.contains("self-referential"),
+            "the refusal names the provider and the reason: {message}"
+        );
+    }
+
     #[tokio::test]
     async fn startup_accepts_an_upstream_on_another_port() {
         let dir = tempfile::tempdir().unwrap();
@@ -2312,6 +2620,61 @@ server_name = "t"
         )
         .await
         .expect("an upstream on another port is not a loop");
+    }
+
+    /// A `passthrough_auth` provider under client-keys auth forwards the
+    /// caller's client key to the upstream, so startup refuses, exactly
+    /// like `llm-proxy validate` (same `load_registry_with_checks` path).
+    #[tokio::test]
+    async fn startup_refuses_passthrough_provider_with_client_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            dir.path().join("providers/pt.toml"),
+            r#"[provider]
+name = "pt"
+api_key = "unused"
+passthrough_auth = true
+auth_style = "bearer"
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "http://127.0.0.1:9/v1/chat/completions"
+[provider.routes]
+chat_completions = "chat"
+"#,
+        )
+        .unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[server]
+bind = "0.0.0.0:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "test"
+
+[auth]
+mode = "client-keys"
+
+[auth.clients]
+laptop = "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$eEnjdfBL8hfvU2QuGOpow8Yq2Jyrr8GXKYgtAAsscSs"
+"#,
+        )
+        .unwrap();
+        let err = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect_err("startup must refuse client-keys with a passthrough_auth provider");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("pt") && message.contains("client key"),
+            "the refusal names the provider and the client key it would leak: {message}"
+        );
     }
 
     #[tokio::test]
@@ -3039,10 +3402,13 @@ endpoint = "{endpoint}"
     }
 
     /// The audit's live repro, issued while the daemon is running: a key
-    /// created through the admin surface's store connection with tpm=60,
+    /// created through the admin surface's store connection with tpm=110,
     /// behind an upstream that reports prompt_tokens=50 per embeddings
     /// call — three tiny calls must answer 200, 200, 429 exactly like the
-    /// equivalent file key.
+    /// equivalent file key. Each 48-byte JSON body reserves 12 estimated
+    /// input tokens at admission (chars/4), so the second call projects
+    /// 50 settled + 12 reserved (admitted) and the third 100 + 12
+    /// (refused) — reported usage is what pushes it over.
     #[tokio::test]
     #[cfg(feature = "endpoint-families")]
     async fn a_runtime_issued_managed_keys_tpm_is_enforced() {
@@ -3073,7 +3439,7 @@ endpoint = "{endpoint}"
 
         let issued = admin_view(dir.path())
             .create(&llm_proxy_admin::KeyPolicyInput {
-                tpm: Some(60),
+                tpm: Some(110),
                 ..llm_proxy_admin::KeyPolicyInput::default()
             })
             .expect("runtime issuance");
@@ -3105,7 +3471,8 @@ endpoint = "{endpoint}"
         assert_eq!(
             third.status(),
             StatusCode::TOO_MANY_REQUESTS,
-            "third call crosses the runtime-issued tpm of 60 (50 charged per call)"
+            "third call crosses the runtime-issued tpm of 110 (50 charged per call, 12 \
+             reserved at admission)"
         );
     }
 

@@ -33,11 +33,10 @@ pub(crate) struct AdminState {
 
 pub(crate) fn router(surface: AdminSurface) -> Router {
     let auth = Arc::clone(&surface.auth);
-    let has_cooldowns = surface.cooldowns_ref().is_some();
     let state = AdminState {
         surface: Arc::new(surface),
     };
-    let mut router = Router::new()
+    let mut routes = Router::new()
         .route("/", get(ui::index))
         .route("/keys", get(list_keys).post(create_key))
         .route("/keys/{key_id}/revoke", post(revoke_key))
@@ -51,10 +50,16 @@ pub(crate) fn router(surface: AdminSurface) -> Router {
         )
         .route("/usage/keys", get(usage_keys))
         .route("/mcp", post(mcp::endpoint));
-    if has_cooldowns {
-        router = router.route("/usage/cooldowns", get(usage_cooldowns));
+    // Like `UsageApi`, the route does not exist unless the metrics
+    // registry was attached, so the surface shape is unchanged for
+    // embedders that never call `AdminSurface::metrics`.
+    if state.surface.metrics.is_some() {
+        routes = routes.route("/metrics", get(prometheus_metrics));
     }
-    router
+    if state.surface.cooldowns_ref().is_some() {
+        routes = routes.route("/usage/cooldowns", get(usage_cooldowns));
+    }
+    routes
         .layer(from_fn_with_state(auth, crate::auth::require_admin))
         .layer(TraceLayer::new_for_http())
         .layer(SetResponseHeaderLayer::overriding(
@@ -73,6 +78,25 @@ pub(crate) fn router(surface: AdminSurface) -> Router {
         ))
         .layer(CatchPanicLayer::new())
         .with_state(state)
+}
+
+/// Prometheus exposition of the runtime counters (plan 07 step 7),
+/// behind the admin token like every other route on this surface. The
+/// route exists only when `AdminSurface::metrics` was called, so the
+/// missing-registry arm is unreachable through the router.
+async fn prometheus_metrics(State(state): State<AdminState>) -> Response {
+    let Some(metrics) = state.surface.metrics_ref() else {
+        return admin_error("no metrics were attached to this surface".to_owned());
+    };
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        metrics.get_snapshot().to_prometheus_text(),
+    )
+        .into_response()
 }
 
 async fn list_keys(State(state): State<AdminState>) -> Response {
@@ -316,9 +340,9 @@ async fn usage_requests(
         .and_then(|raw| raw.parse::<i64>().ok())
         .unwrap_or(100);
     if !(1..=MAX_PAGE_LIMIT).contains(&limit) {
-        return admin_error(format!(
+        return action_error(AdminActionError::invalid(format!(
             "limit must be between 1 and {MAX_PAGE_LIMIT}, got {limit}"
-        ));
+        )));
     }
     // Observed rows only unless asked otherwise: a reported caller is a
     // label an app chose, not a key.

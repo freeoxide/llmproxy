@@ -50,9 +50,20 @@ unless real use says otherwise.
   (`AdmissionBackend`), the cooldown view behind `Cooldowns` (now
   wall-clock), so the replica stores implement engine seams instead of
   their own copy of the rules. Redis: every counter move is one atomic
-  `INCR`, refusals roll back, unsettled leases expire on a TTL; two
-  instances over one store enforce one budget between them,
-  concurrently, and a refund on one releases budget for the other.
+  `INCR`, refusals roll back; unsettled leases are reaped past their
+  deadline (a deadline index plus a 60 s reaper on every replica,
+  exactly one release per lease); two instances over one store enforce
+  one budget between them, concurrently, and a refund on one releases
+  budget for the other.
+  Settlement charges spend before releasing the reservation (settle-vs-
+  admit is ordering, not a transaction), and one lease settles its
+  counters exactly once.
+  A cooldown's reset and its reason are two keys written in one step.
+  Their names share no hash tag, so a Redis Cluster deployment needs one:
+  Cluster keeps every key of a step in one slot.
+  A write never shortens a cooldown, in either store: a reset is kept
+  only when it is later than the one already there, and its reason moves
+  with it.
   Postgres: one transaction per admission (windows, caps and the lease
   commit together or not at all), deadpool-managed pool, a purge timer;
   the same done-when holds. Both suites also ran against the real
@@ -72,7 +83,11 @@ unless real use says otherwise.
   MCP tools under protocol revision 2026-07-28 — single-JSON responses,
   202 for notifications, `-32020` header validation, 404/`-32601` for
   unknown methods, `initialize` answered for older-era clients — behind
-  the same admin token.
+  the same admin token. The main listener never serves that surface:
+  keys, config view, UI and MCP tools are served only on the dedicated
+  admin listener; `admin_on_main_listener = true` exposes the
+  read-only usage API only (pinned by
+  `the_main_router_never_serves_keys_config_or_mcp`).
 - `llm-proxy-guardrails` (step 4, conflict 9): every guard declares a
   mode (pre-call, buffered, post-hoc) and a fail policy (open or
   closed); the engine's `Guard` trait gained in-place
@@ -83,14 +98,16 @@ unless real use says otherwise.
   the engine refuses the same-format passthrough shortcut, so the
   redacted core, not the raw client bytes, reaches the upstream.
 - `llm-proxy-semantic-cache` (step 5, conflict 7) implements the
-  engine's `Cache` trait: caller-scoped buckets, prompts embedded
-  through an `Embedder` trait (default: the offline deterministic
-  trigram embedder), threshold-gated cosine matching, TTL and per-caller
-  bounds, complete non-streaming responses only. The engine's `CacheKey`
-  now carries the normalized request so the cache embeds the prompt
-  instead of the body hash. Wired from `[server.semantic_cache]` behind
-  the `semantic-cache` feature, off by default; the data-class policy
-  page covers what it stores.
+  engine's `Cache` trait: caller-scoped buckets keyed additionally on
+  the request shape (route kind, tools, tool choice, sampling, provider
+  hints, message roles), prompts embedded through an `Embedder` trait
+  (default: the offline deterministic trigram embedder), threshold-gated
+  cosine matching, TTL and per-caller bounds, complete non-streaming
+  responses only; requests with non-text content are never cached or
+  served. The engine's `CacheKey` now carries the normalized request so
+  the cache embeds the prompt instead of the body hash. Wired from
+  `[server.semantic_cache]` behind the `semantic-cache` feature, off by
+  default; the data-class policy page covers what it stores.
 - `llm-proxy-mcp` (step 6, conflict 17): MCP clients reach configured
   upstream MCP servers through the proxy on its own listener with its
   own token list and a per-token session table aged out by TTL. Every
@@ -131,7 +148,11 @@ unless real use says otherwise.
   schema creation behind a transaction-scoped advisory lock
   (`pg_advisory_xact_lock`), verified by three consecutive concurrent
   clean runs. Both suites are `#[ignore]`d without their env vars; the
-  default test run still uses the in-repo loopback fakes.
+  default test run still uses the in-repo loopback fakes. CI now runs
+  both suites against Redis 7 and Postgres 16 service containers on
+  every push (the `live-stores` job in `.github/workflows/ci.yml`), and
+  an `--ignored` run without the env var fails naming it instead of
+  passing vacuously.
 - Live MCP verification (both directions), against the official
   reference implementations run locally: the reference "everything"
   server (`@modelcontextprotocol/server-everything` 2.2.1, Streamable
@@ -177,3 +198,12 @@ unless real use says otherwise.
   like). This environment has no upstream API keys, so the families were
   verified against the self-hosted servers above, which implement the
   same documented wire APIs.
+- Ongoing live evidence: the MCP suites (server-everything 2.2.1,
+  inspector 2.14.0) and the embeddings, rerank and audio family tests
+  (llama.cpp `server-b7205`, speaches `0.8.0-cpu`) run nightly in
+  `.github/workflows/live-external.yml`; every live test fails naming
+  its env var when the server is missing, so a run cannot pass
+  vacuously. Still manual only: images (no published `sd-server` image
+  to pin), files and batches (the llama-stack 0.7.3 reference run needs
+  a run.yaml and llama.cpp chat backend not validated in CI), and the
+  OpenAI/Cohere SDK checks (no in-repo live tests).

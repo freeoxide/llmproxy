@@ -974,6 +974,16 @@ pub struct AuthConfig {
     /// requires its bearer token.
     #[serde(default)]
     pub admin: Option<AdminAuthConfig>,
+    /// Accept tokens without a `<key-id>.` prefix (pre-prefix behaviour).
+    ///
+    /// Default `false`: a bare token is refused without running any
+    /// verifier, so a bad token's lookup cost stays flat whatever the key
+    /// count. When `true`, a bare token is checked against every
+    /// configured key in turn — its cost grows with the key count, up to
+    /// the cap the server applies (`ClientAuth`). Existing deployments
+    /// that hand out bare secrets set this to keep them working.
+    #[serde(default)]
+    pub legacy_bare_tokens: bool,
 }
 
 /// One client key: its verifier, optionally plus its admission policy
@@ -1663,7 +1673,8 @@ pub struct ProviderConfig {
     /// Supports `${ENV_VAR}` interpolation (applied to the raw TOML *before*
     /// this field is constructed, so the resolved value is what gets wrapped).
     ///
-    /// Wrapped in [`SecretString`]: redacted in [`Debug`] and [`Display`] output
+    /// Wrapped in [`SecretString`]: redacted in [`Debug`] and
+    /// [`Display`](std::fmt::Display) output
     /// and zeroized on drop. Not serialized (`skip_serializing`): credentials
     /// never leak through serialization paths, so round-tripping a
     /// `ProviderFile` through serialize/deserialize FAILS because `api_key`
@@ -1885,6 +1896,22 @@ pub const NEVER_FORWARDED_HEADERS: &[&str] = &[
     "x-llm-proxy-hop",
 ];
 
+/// Header-name prefixes that are never forwarded upstream: browser headers
+/// that leak the caller's environment, and CORS/security headers the browser
+/// owns. One definition shared by config validation and the runtime
+/// forwarder.
+pub const NEVER_FORWARDED_HEADER_PREFIXES: &[&str] = &["sec-", "access-control-", "browser-"];
+
+/// Whether a lowercased header name is on the never-forwarded set, by exact
+/// name or by prefix. Config validation rejects configured allowlist entries
+/// with this; the runtime forwarder drops them even when configured.
+pub fn is_never_forwarded_header(lower_name: &str) -> bool {
+    NEVER_FORWARDED_HEADERS.contains(&lower_name)
+        || NEVER_FORWARDED_HEADER_PREFIXES
+            .iter()
+            .any(|p| lower_name.starts_with(p))
+}
+
 /// How the API key is sent in HTTP headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1989,6 +2016,34 @@ pub fn endpoint_without_query(endpoint: &str) -> &str {
     endpoint
         .split_once('?')
         .map_or(endpoint, |(base, _query)| base)
+}
+
+/// An endpoint URL fit for human-facing output (errors, doctor rows): the
+/// userinfo (`user:pass@`) is stripped from the authority and the query
+/// string and fragment are dropped — all three are places credentials hide
+/// (`http://user:pass@host`, a Gemini-style `?key=` parameter). The scheme,
+/// host and path stay so the operator can still find the adapter the error
+/// is about.
+#[must_use]
+pub fn endpoint_for_display(endpoint: &str) -> String {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        // No scheme means no authority, so no userinfo to strip; the query
+        // and fragment can still carry secrets.
+        return endpoint
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let path = rest
+        .strip_prefix(authority)
+        .unwrap_or_default()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    format!("{scheme}://{host}{path}")
 }
 
 /// The kind of client-facing route being requested.
@@ -2740,20 +2795,27 @@ pub fn validate_provider_config(
     Ok(())
 }
 
+/// Canonical provider-name length limit, shared by config validation and the
+/// engine's URL path validation: 64 ASCII characters.
+pub const MAX_PROVIDER_NAME_LEN: usize = 64;
+
+/// Whether `name` is a canonical provider name: 1..=[`MAX_PROVIDER_NAME_LEN`]
+/// bytes of lowercase ASCII letters, digits, `_` or `-`. Config validation and
+/// the engine's URL path validation accept exactly this set.
+#[must_use]
+pub fn is_valid_provider_name(name: &str) -> bool {
+    (1..=MAX_PROVIDER_NAME_LEN).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
 fn validate_name(name: &str) -> Result<(), ConfigValidationError> {
     if name.trim().is_empty() {
         return Err(ConfigValidationError::EmptyProviderName);
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "the pattern is a compile-time-constant regex literal; a failure is a \
-                  programming error caught the moment this static is first used"
-    )]
-    static PROVIDER_NAME_SLUG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^[a-z0-9_-]{1,64}$").expect("valid provider name slug regex")
-    });
-    if !PROVIDER_NAME_SLUG.is_match(name) {
+    if !is_valid_provider_name(name) {
         return Err(ConfigValidationError::InvalidProviderNameFormat {
             provider: name.to_owned(),
         });
@@ -2907,7 +2969,7 @@ fn validate_adapters(
             return Err(ConfigValidationError::InvalidEndpointScheme {
                 provider: name.to_owned(),
                 adapter: adapter_name.clone(),
-                endpoint: adapter_cfg.endpoint.clone(),
+                endpoint: endpoint_for_display(&adapter_cfg.endpoint),
             });
         }
         validate_cleartext_endpoint(name, adapter_name, &adapter_cfg.endpoint)?;
@@ -2951,10 +3013,7 @@ fn validate_forwarded_inbound_headers(
             });
         }
         let lower = header.to_ascii_lowercase();
-        if NEVER_FORWARDED_HEADERS.contains(&lower.as_str())
-            || lower.starts_with("sec-")
-            || lower.starts_with("access-control-")
-        {
+        if is_never_forwarded_header(&lower) {
             return Err(ConfigValidationError::ForbiddenForwardedHeader {
                 provider: provider.to_owned(),
                 adapter: adapter.to_owned(),
@@ -2980,7 +3039,7 @@ fn validate_discovery(provider: &ProviderConfig, name: &str) -> Result<(), Confi
         return Err(ConfigValidationError::InvalidEndpointScheme {
             provider: name.to_owned(),
             adapter: "discovery".to_owned(),
-            endpoint: discovery.endpoint.clone(),
+            endpoint: endpoint_for_display(&discovery.endpoint),
         });
     }
     validate_cleartext_endpoint(name, "discovery", &discovery.endpoint)?;
@@ -3026,33 +3085,25 @@ fn validate_catalog(
 }
 
 fn validate_routes(provider: &ProviderConfig, name: &str) -> Result<(), ConfigValidationError> {
-    for (route_kind, adapter_name) in [
-        (
-            "chat_completions",
-            provider.routes.chat_completions.as_ref(),
-        ),
-        ("messages", provider.routes.messages.as_ref()),
-        ("responses", provider.routes.responses.as_ref()),
-        (
-            "generate_content",
-            provider.routes.generate_content.as_ref(),
-        ),
-    ] {
-        let Some(adapter_name) = adapter_name else {
+    for kind in ProviderRouteKind::ALL {
+        let Some(adapter_name) = provider.routes.get(kind) else {
             continue;
         };
-        let aname = adapter_name.trim();
-        if aname.is_empty() {
+        if adapter_name.trim().is_empty() {
             return Err(ConfigValidationError::EmptyRouteAdapterName {
                 provider: name.to_owned(),
-                route_kind: route_kind.to_owned(),
+                route_kind: kind.config_key().to_owned(),
             });
         }
-        if !provider.adapters.contains_key(aname) {
+        // The registry resolves `provider.routes.get(kind)` to
+        // `provider.adapters.get(adapter_name)` with the value verbatim, so
+        // the existence check must compare the same exact string. A
+        // whitespace-padded name is therefore simply unknown here.
+        if !provider.adapters.contains_key(adapter_name) {
             return Err(ConfigValidationError::UnknownRouteAdapter {
                 provider: name.to_owned(),
-                route_kind: route_kind.to_owned(),
-                adapter: aname.to_owned(),
+                route_kind: kind.config_key().to_owned(),
+                adapter: adapter_name.to_owned(),
             });
         }
     }
@@ -3154,7 +3205,7 @@ fn validate_cleartext_endpoint(
         return Err(ConfigValidationError::CleartextCredentials {
             provider: provider.to_owned(),
             adapter: adapter.to_owned(),
-            endpoint: endpoint.to_owned(),
+            endpoint: endpoint_for_display(endpoint),
             host: host.to_owned(),
         });
     }
@@ -3162,10 +3213,7 @@ fn validate_cleartext_endpoint(
 }
 
 fn scheme_region(endpoint: &str) -> &str {
-    match endpoint.find("://") {
-        Some(idx) => &endpoint[..idx],
-        None => "",
-    }
+    endpoint.split_once("://").map_or("", |(scheme, _)| scheme)
 }
 
 const EGRESS_PROXY_SCHEMES: [&str; 4] = ["socks5h", "socks5", "http", "https"];
@@ -3230,7 +3278,8 @@ fn validate_prompt_cache(
         let invalid = pointer.is_empty()
             || !pointer.starts_with('/')
             || pointer.ends_with('/')
-            || pointer.contains("//");
+            || pointer.contains("//")
+            || has_invalid_escape(pointer);
         if invalid {
             return Err(ConfigValidationError::InvalidStripPointer {
                 provider: name.to_owned(),
@@ -3239,6 +3288,19 @@ fn validate_prompt_cache(
         }
     }
     Ok(())
+}
+
+/// RFC 6901: within a reference token, `~` must be followed by `0` (a
+/// literal `~`) or `1` (a literal `/`); any other follower, or a dangling
+/// `~` at the end of a token, is an invalid escape.
+fn has_invalid_escape(pointer: &str) -> bool {
+    let mut chars = pointer.chars().peekable();
+    while let Some(current) = chars.next() {
+        if current == '~' && !matches!(chars.peek(), Some(&'0') | Some(&'1')) {
+            return true;
+        }
+    }
+    false
 }
 
 fn validate_headers(
@@ -3510,9 +3572,10 @@ pub fn ollama_target_problems(
 /// field (compared as rendered values, so the message can name the field),
 /// the auth mode, the whole `[auth.clients]` map (key ids as a set, and —
 /// under an unchanged id — the verifier and policy too, named
-/// `auth.clients.<id>`), the admin token, and the storage ledger. Provider
-/// and pool files are reloadable and are not compared here. Empty result:
-/// the reload may proceed.
+/// `auth.clients.<id>`), the admin token, the admin key store
+/// (`auth.admin.key_store`), the storage ledger, the `[replica]` section
+/// and the `[mcp]` section. Provider and pool files are reloadable and are
+/// not compared here. Empty result: the reload may proceed.
 ///
 /// Secrets are compared by equality and never rendered. A verifier rotated
 /// under an existing key id or an edited policy is restart-required as
@@ -3570,12 +3633,79 @@ pub fn restart_required_changes(current: &AppConfig, next: &AppConfig) -> Vec<St
     if token_of(current) != token_of(next) {
         changes.push("auth.admin".to_owned());
     }
+    let key_store_of = |config: &AppConfig| -> Option<PathBuf> {
+        config
+            .auth
+            .admin
+            .as_ref()
+            .and_then(|admin| admin.key_store.clone())
+    };
+    if key_store_of(current) != key_store_of(next) {
+        changes.push("auth.admin.key_store".to_owned());
+    }
     match (&current.storage, &next.storage) {
         (Some(a), Some(b)) if a == b => {}
         (None, None) => {}
         _ => changes.push("storage".to_owned()),
     }
+    if !replica_matches(&current.replica, &next.replica) {
+        changes.push("replica".to_owned());
+    }
+    if !mcp_matches(&current.mcp, &next.mcp) {
+        changes.push("mcp".to_owned());
+    }
     changes
+}
+
+/// Whether two `[replica]` sections are interchangeable without a restart:
+/// both absent, or both present with the same backend, key prefix and
+/// resolved URL. `ReplicaConfig` carries no `PartialEq` and its URL is
+/// `skip_serializing`, so the comparison is field-wise and the connection
+/// string is compared by equality without ever being rendered.
+fn replica_matches(current: &Option<ReplicaConfig>, next: &Option<ReplicaConfig>) -> bool {
+    match (current, next) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.backend == b.backend
+                && a.prefix == b.prefix
+                && a.url.expose_secret() == b.url.expose_secret()
+        }
+        _ => false,
+    }
+}
+
+/// Whether two `[mcp]` sections are interchangeable without a restart:
+/// both absent, or both present with the same bind, session TTL, tokens as
+/// an ordered list (rotation is a change), and upstreams pairwise on name,
+/// URL and bearer token. Every token is `skip_serializing`, so a
+/// rendered-JSON comparison would miss a token rotation; the comparison is
+/// field-wise and never renders a secret.
+fn mcp_matches(current: &Option<McpGatewayConfig>, next: &Option<McpGatewayConfig>) -> bool {
+    fn exposed(token: &Option<SecretString>) -> Option<&str> {
+        token.as_ref().map(SecretString::expose_secret)
+    }
+    let upstreams_match = |a: &[McpUpstreamConfig], b: &[McpUpstreamConfig]| -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                a.name == b.name && a.url == b.url && exposed(&a.token) == exposed(&b.token)
+            })
+    };
+    let tokens_match = |a: &[SecretString], b: &[SecretString]| -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(a, b)| a.expose_secret() == b.expose_secret())
+    };
+    match (current, next) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.bind == b.bind
+                && a.session_ttl == b.session_ttl
+                && tokens_match(&a.tokens, &b.tokens)
+                && upstreams_match(&a.upstreams, &b.upstreams)
+        }
+        _ => false,
+    }
 }
 
 /// Whether two specs for the same key id are the same key material and the
@@ -3653,7 +3783,8 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
 /// and are set only under `strategy = "weighted"`, and affinity settings
 /// that are positive and unset under `on_conflict = "refuse"`. Membership
 /// and name collisions with providers are checked by
-/// [`validate_registry_pools`], which sees both sets.
+/// [`ProviderRegistry::validate_pools`](crate::provider_registry::ProviderRegistry::validate_pools),
+/// which sees both sets.
 ///
 /// # Errors
 ///
@@ -4014,6 +4145,191 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_empty_catalog_entry_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("empty-catalog-id.toml");
+        std::fs::write(
+            &path,
+            r#"
+[provider]
+name = "example"
+api_key = "key"
+auth_style = "bearer"
+
+[[provider.catalog.models]]
+id = " "
+"#,
+        )
+        .expect("write provider toml");
+
+        let err = load_provider_config(&path, None).expect_err("whitespace id must be rejected");
+        match err.validation_error() {
+            Some(ConfigValidationError::EmptyCatalogEntryId { provider }) => {
+                assert_eq!(provider, "example");
+            }
+            other => panic!("expected EmptyCatalogEntryId, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_provider_names_with_unsafe_characters() {
+        for name in [
+            "a/b", "a\\b", "a.b", "a b", "a\tb", "a\nb", "A", "", "é", "../x",
+        ] {
+            let provider = ProviderConfig {
+                name: name.to_owned(),
+                api_key: SecretString::from("secret"),
+                auth_style: AuthStyle::Bearer,
+                passthrough_auth: false,
+                api_keys: None,
+                retry: None,
+                egress: None,
+                adapters: HashMap::new(),
+                routes: ProviderRoutesConfig::default(),
+                model_aliases: HashMap::new(),
+                discovery: None,
+                catalog: None,
+                pricing: HashMap::new(),
+                concurrency: None,
+                pricing_sync: None,
+                prompt_cache: None,
+            };
+            let err = validate_provider_config(&provider, None)
+                .expect_err("unsafe provider name must be rejected");
+            match &err {
+                ConfigValidationError::EmptyProviderName => assert_eq!(name, ""),
+                ConfigValidationError::InvalidProviderNameFormat { provider: reported } => {
+                    assert_eq!(reported, name);
+                }
+                other => panic!("name {name:?}: expected a name error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn auth_style_round_trips_through_toml() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Wrapper {
+            style: AuthStyle,
+        }
+        for (style, kebab) in [
+            (AuthStyle::Bearer, "bearer"),
+            (AuthStyle::XApiKey, "x-api-key"),
+            (AuthStyle::XGoogleApiKey, "x-google-api-key"),
+            (AuthStyle::Both, "both"),
+        ] {
+            let encoded = toml::to_string(&Wrapper { style }).expect("serialises");
+            assert!(
+                encoded.contains(&format!("style = \"{kebab}\"")),
+                "AuthStyle::{style:?} must serialise as {kebab:?}, got: {encoded}"
+            );
+            let decoded: Wrapper = toml::from_str(&encoded).expect("parses back");
+            assert_eq!(decoded.style, style, "round trip must preserve {style:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_route_pointing_at_missing_adapter() {
+        for kind in ProviderRouteKind::ALL {
+            let provider: ProviderFile = toml::from_str(&format!(
+                r#"
+[provider]
+name = "example"
+api_key = "key"
+auth_style = "bearer"
+
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "https://example.com/v1/chat/completions"
+
+[provider.routes]
+{} = "ghost"
+"#,
+                kind.config_key()
+            ))
+            .expect("provider config");
+            let err = validate_provider_config(&provider.provider, None)
+                .expect_err("a route naming an unknown adapter must fail at config load");
+            assert_eq!(
+                err,
+                ConfigValidationError::UnknownRouteAdapter {
+                    provider: "example".to_owned(),
+                    route_kind: kind.config_key().to_owned(),
+                    adapter: "ghost".to_owned(),
+                },
+                "{kind:?} must reject a dangling adapter reference"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_empty_route_adapter_name() {
+        for kind in ProviderRouteKind::ALL {
+            for value in ["", "  "] {
+                let provider: ProviderFile = toml::from_str(&format!(
+                    r#"
+[provider]
+name = "example"
+api_key = "key"
+auth_style = "bearer"
+
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "https://example.com/v1/chat/completions"
+
+[provider.routes]
+{} = "{}"
+"#,
+                    kind.config_key(),
+                    value
+                ))
+                .expect("provider config");
+                let err = validate_provider_config(&provider.provider, None)
+                    .expect_err("an empty route adapter name must fail at config load");
+                assert_eq!(
+                    err,
+                    ConfigValidationError::EmptyRouteAdapterName {
+                        provider: "example".to_owned(),
+                        route_kind: kind.config_key().to_owned(),
+                    },
+                    "{kind:?} must reject the empty route adapter name {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_rejects_route_adapter_name_with_surrounding_whitespace() {
+        let provider: ProviderFile = toml::from_str(
+            r#"
+[provider]
+name = "example"
+api_key = "key"
+auth_style = "bearer"
+
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "https://example.com/v1/chat/completions"
+
+[provider.routes]
+chat_completions = " chat "
+"#,
+        )
+        .expect("provider config");
+        let err = validate_provider_config(&provider.provider, None).expect_err(
+            "route lookup uses the untrimmed adapter name, so a padded name must fail at load",
+        );
+        assert_eq!(
+            err,
+            ConfigValidationError::UnknownRouteAdapter {
+                provider: "example".to_owned(),
+                route_kind: "chat_completions".to_owned(),
+                adapter: " chat ".to_owned(),
+            }
+        );
+    }
+
+    #[test]
     fn passthrough_providers_with_client_keys_are_refused() {
         let auth = AuthConfig {
             mode: AuthMode::ClientKeys,
@@ -4022,6 +4338,7 @@ mod tests {
                 ClientKeySpec::Verifier(secrecy::SecretString::from("argon2id$hash")),
             )]),
             admin: None,
+            legacy_bare_tokens: false,
         };
         let mut provider = make_minimal_provider("passthrough-provider");
         provider.passthrough_auth = true;
@@ -4045,6 +4362,7 @@ mod tests {
             mode: AuthMode::None,
             clients: HashMap::new(),
             admin: None,
+            legacy_bare_tokens: false,
         };
         let mut provider = make_minimal_provider("passthrough-provider");
         provider.passthrough_auth = true;
@@ -4062,6 +4380,7 @@ mod tests {
                 ClientKeySpec::Verifier(secrecy::SecretString::from("argon2id$hash")),
             )]),
             admin: None,
+            legacy_bare_tokens: false,
         };
         let provider = make_minimal_provider("keyed-provider");
 
@@ -4580,6 +4899,56 @@ chat_completions = "chat"
         );
     }
 
+    /// A cleartext or invalid-scheme error is exactly when an endpoint is
+    /// most likely to carry credentials — userinfo in the authority or a
+    /// Gemini-style `?key=` in the query — so the Display string must keep
+    /// the host but never echo the secrets (fix-brief 07-14).
+    #[test]
+    fn cleartext_error_does_not_echo_userinfo_or_query() {
+        let echo_adapter_endpoint = |endpoint: &str| {
+            let mut provider = make_minimal_provider("echo");
+            let Some(adapter) = provider.adapters.get_mut("chat") else {
+                panic!("minimal provider has a chat adapter");
+            };
+            adapter.endpoint = endpoint.to_owned();
+            validate_provider_config(&provider, None)
+                .expect_err("a credential-bearing endpoint must be refused")
+        };
+        let assert_no_secrets = |message: &str, secrets: &[&str]| {
+            for secret in secrets {
+                assert!(
+                    !message.contains(secret),
+                    "the error must not echo {secret:?}: {message}"
+                );
+            }
+        };
+
+        let error =
+            echo_adapter_endpoint("http://alice:s3cret@api.example.com/v1/chat?key=TOPSECRET");
+        assert!(
+            matches!(error, ConfigValidationError::CleartextCredentials { .. }),
+            "got: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("api.example.com"),
+            "the host must stay in the error so the operator can find the adapter: {message}"
+        );
+        assert_no_secrets(&message, &["alice", "s3cret", "TOPSECRET", "?key="]);
+
+        let error = echo_adapter_endpoint("ftp://bob:pw@h/x?k=v");
+        assert!(
+            matches!(error, ConfigValidationError::InvalidEndpointScheme { .. }),
+            "got: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("invalid endpoint scheme"),
+            "the invalid-scheme error must fire: {message}"
+        );
+        assert_no_secrets(&message, &["bob", "pw", "k=v", "?k="]);
+    }
+
     #[test]
     fn cleartext_endpoints_to_machine_local_hosts_are_exempt() {
         for endpoint in [
@@ -4645,7 +5014,19 @@ chat_completions = "chat"
         });
         validate_provider_config(&provider, None).expect("well-formed pointers validate");
 
-        for malformed in ["metadata/user_id", "/metadata//user_id", "/metadata/", ""] {
+        for malformed in [
+            "metadata/user_id",
+            "/metadata//user_id",
+            "/metadata/",
+            "",
+            // RFC 6901: a `~` in a reference token must be followed by `0`
+            // or `1`; anything else would survive the split as a literal.
+            "/a~2",
+            "/a~",
+            "/~",
+            "/a~x/b",
+            "/a/b~",
+        ] {
             let mut provider = make_minimal_provider("hygienic");
             provider.prompt_cache = Some(PromptCacheConfig {
                 strip_volatile: vec![malformed.to_owned()],
@@ -4658,6 +5039,16 @@ chat_completions = "chat"
                 "the error must say what a pointer is: {error}"
             );
         }
+
+        let mut provider = make_minimal_provider("hygienic");
+        provider.prompt_cache = Some(PromptCacheConfig {
+            strip_volatile: vec!["/a~0b".to_owned(), "/a~1b/c".to_owned()],
+            inject_markers: false,
+        });
+        assert!(
+            validate_provider_config(&provider, None).is_ok(),
+            "escaped `~0` and `~1` are well-formed RFC 6901 pointers"
+        );
     }
 
     #[test]
@@ -5045,6 +5436,8 @@ hold = "1s"
             "cookie",
             "sec-fetch-mode",
             "x-request-id",
+            "browser-use",
+            "Sec-CH-UA",
         ] {
             let mut provider = make_minimal_provider("fwd-provider");
             let adapter = provider.adapters.get_mut("chat").expect("chat adapter");
@@ -5212,6 +5605,109 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
             prune_interval: Duration::from_secs(3600),
         });
         assert!(restart_required_changes(&current, &next).contains(&"storage".to_owned()));
+    }
+
+    /// The managed key store, the `[replica]` store and the `[mcp]` gateway
+    /// are all wired once at startup, so any edit of them is
+    /// restart-required — including edits a rendered-JSON comparison cannot
+    /// see, because `url` and every token are `skip_serializing`. A refusal
+    /// names fields and never renders a secret.
+    #[test]
+    fn restart_required_changes_covers_key_store_replica_and_mcp() {
+        // A key_store added under an unchanged admin token is its own field,
+        // not blamed on the token.
+        let mut current = base_config();
+        current.auth.admin = Some(AdminAuthConfig {
+            token: SecretString::from("admin-tok"),
+            key_store: None,
+        });
+        let mut next = current.clone();
+        next.auth.admin = Some(AdminAuthConfig {
+            token: SecretString::from("admin-tok"),
+            key_store: Some("keys.db".into()),
+        });
+        let key_store_change = restart_required_changes(&current, &next);
+        assert!(
+            key_store_change.contains(&"auth.admin.key_store".to_owned()),
+            "an added key_store is restart-required: {key_store_change:?}"
+        );
+        assert!(
+            !key_store_change.contains(&"auth.admin".to_owned()),
+            "an unchanged token must not be blamed: {key_store_change:?}"
+        );
+
+        // [replica]: added, then URL-rotated between two Some sections, then
+        // merely re-stated.
+        let mut current = base_config();
+        current.replica = Some(ReplicaConfig {
+            backend: ReplicaBackend::Redis,
+            url: SecretString::from("redis://a"),
+            prefix: "p".to_owned(),
+        });
+        let mut next = current.clone();
+        next.replica = None;
+        assert_eq!(
+            restart_required_changes(&current, &next),
+            vec!["replica".to_owned()]
+        );
+        let mut next = current.clone();
+        next.replica = Some(ReplicaConfig {
+            backend: ReplicaBackend::Redis,
+            url: SecretString::from("redis://b"),
+            prefix: "p".to_owned(),
+        });
+        let replica_change = restart_required_changes(&current, &next);
+        assert_eq!(
+            replica_change,
+            vec!["replica".to_owned()],
+            "a rotated replica URL is restart-required even though it never renders"
+        );
+        assert!(
+            restart_required_changes(&current, &current).is_empty(),
+            "a merely re-stated [replica] section still reloads"
+        );
+
+        // [mcp]: added, then token-rotated between two Some sections (the
+        // case a JSON compare would miss), then merely re-stated.
+        let mcp = |token: &str| McpGatewayConfig {
+            bind: "127.0.0.1:9100".parse().expect("bind parses"),
+            tokens: vec![SecretString::from(token)],
+            upstreams: Vec::new(),
+            session_ttl: Duration::from_secs(1800),
+        };
+        let mut current = base_config();
+        current.mcp = Some(mcp("t1"));
+        let mut next = current.clone();
+        next.mcp = None;
+        assert_eq!(
+            restart_required_changes(&current, &next),
+            vec!["mcp".to_owned()]
+        );
+        let mut next = current.clone();
+        next.mcp = Some(mcp("t2"));
+        let mcp_change = restart_required_changes(&current, &next);
+        assert_eq!(
+            mcp_change,
+            vec!["mcp".to_owned()],
+            "a rotated gateway token is restart-required even though it never renders"
+        );
+        assert!(
+            restart_required_changes(&current, &current).is_empty(),
+            "a merely re-stated [mcp] section still reloads"
+        );
+
+        // No refusal anywhere names a secret.
+        for change in key_store_change
+            .iter()
+            .chain(&replica_change)
+            .chain(&mcp_change)
+        {
+            assert!(!change.contains("t1"), "tokens never render: {change}");
+            assert!(
+                !change.contains("redis://"),
+                "connection strings never render: {change}"
+            );
+        }
     }
 
     #[test]
@@ -6281,7 +6777,7 @@ endpoint = "https://example.com/v1"
     #[test]
     fn validate_rejects_provider_name_exceeding_length_limit() {
         let provider = ProviderConfig {
-            name: "a".repeat(65),
+            name: "a".repeat(MAX_PROVIDER_NAME_LEN + 1),
             api_key: SecretString::from("key"),
             auth_style: AuthStyle::Bearer,
             passthrough_auth: false,
@@ -6307,7 +6803,7 @@ endpoint = "https://example.com/v1"
     #[test]
     fn validate_accepts_provider_name_at_max_length() {
         let provider = ProviderConfig {
-            name: "a".repeat(64),
+            name: "a".repeat(MAX_PROVIDER_NAME_LEN),
             api_key: SecretString::from("key"),
             auth_style: AuthStyle::Bearer,
             passthrough_auth: false,

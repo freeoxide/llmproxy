@@ -188,7 +188,7 @@ pub(super) fn route_error_response(protocol: ClientProtocol, error: &RouteError)
         _ => llm_proxy_engine::policy_for(status.as_u16()).is_some_and(|row| row.should_retry),
     };
     response.headers_mut().insert(
-        "x-should-retry",
+        X_SHOULD_RETRY,
         HeaderValue::from_static(if should_retry { "true" } else { "false" }),
     );
     if let Some(secs) = error.retry_after_secs() {
@@ -202,6 +202,40 @@ pub(crate) const INTERNAL_ERROR_CLIENT_MESSAGE: &str = "internal server error";
 pub(crate) const PROVIDER_DECODE_CLIENT_MESSAGE: &str = "provider response decode error";
 pub(crate) const UPSTREAM_PASSTHROUGH_CLIENT_MESSAGE: &str = "upstream rejected the request";
 pub(crate) const UPSTREAM_COLLAPSE_CLIENT_MESSAGE: &str = "upstream service error";
+
+/// The `x-should-retry` header name, shared by [`route_error_response`] and
+/// [`stamp_retry_policy`].
+const X_SHOULD_RETRY: &str = "x-should-retry";
+
+/// Stamps `x-should-retry` on an error response that was not built through
+/// [`route_error_response`] — the loop guard's 508, the host guard's 403, a
+/// `CatchPanicLayer` 500 — so the one policy table governs every error the
+/// router emits (plan 05 step 1). An existing header is never overwritten
+/// (`RetryExhausted` relies on its own `false`), and non-error responses are
+/// left alone.
+pub(crate) fn stamp_retry_policy(response: &mut Response) {
+    let status = response.status();
+    if status.as_u16() < 400 {
+        return;
+    }
+    if response.headers().contains_key(X_SHOULD_RETRY) {
+        return;
+    }
+    let should_retry = match llm_proxy_engine::policy_for(status.as_u16()) {
+        Some(row) => row.should_retry,
+        None => {
+            tracing::error!(
+                status = status.as_u16(),
+                "response status has no policy row"
+            );
+            false
+        }
+    };
+    response.headers_mut().insert(
+        X_SHOULD_RETRY,
+        HeaderValue::from_static(if should_retry { "true" } else { "false" }),
+    );
+}
 fn anthropic_error_response(error: &RouteError) -> Response<Body> {
     let (status, error_type, message) = extract_error_fields(error);
 
@@ -413,11 +447,9 @@ pub(crate) fn extract_error_fields(error: &RouteError) -> (StatusCode, &'static 
             "not_found_error",
             format!("model '{model}' not found"),
         ),
-        RouteError::UnsupportedRoute(msg) => (
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            msg.clone(),
-        ),
+        RouteError::UnsupportedRoute(msg) => {
+            (StatusCode::NOT_FOUND, "not_found_error", msg.clone())
+        }
         RouteError::InvalidProviderName(msg) => (
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -1237,6 +1269,40 @@ mod tests {
         assert_ne!(ClientProtocol::Anthropic, ClientProtocol::OpenAiChat);
     }
 
+    /// One unique slot per `RouteError` variant, declared in enum order. The
+    /// exhaustive match (no wildcard arm) breaks the build when a variant is
+    /// added without updating it, and [`VARIANT_COUNT`] plus
+    /// `every_route_error_covers_every_variant` then refuse to pass until the
+    /// new variant also has a representative (fix brief 05-2).
+    fn variant_slot(error: &RouteError) -> usize {
+        match error {
+            RouteError::InvalidRequest(_) => 0,
+            RouteError::ModelNotAllowed(_) => 1,
+            RouteError::UnknownProvider(_) => 2,
+            RouteError::UnknownModel(_) => 3,
+            RouteError::UnsupportedRoute(_) => 4,
+            RouteError::InvalidProviderName(_) => 5,
+            RouteError::Upstream { .. } => 6,
+            RouteError::UpstreamTimeout(_) => 7,
+            RouteError::RetryExhausted { .. } => 8,
+            RouteError::AffinityRefused => 9,
+            RouteError::ProviderDecode(_) => 10,
+            RouteError::Internal(_) => 11,
+            RouteError::RateLimited { .. } => 12,
+            RouteError::BudgetExhausted { .. } => 13,
+            RouteError::Overloaded { .. } => 14,
+            RouteError::Forbidden(_) => 15,
+            RouteError::IdempotencyInFlight => 16,
+            RouteError::NotFound => 17,
+            RouteError::RequestTimeout => 18,
+            RouteError::PayloadTooLarge => 19,
+            RouteError::MethodNotAllowed => 20,
+            RouteError::Unauthorized => 21,
+        }
+    }
+
+    const VARIANT_COUNT: usize = 22;
+
     /// One representative per `RouteError` variant: the status table the
     /// server renders is exactly the engine's policy table (plan 05 step 1).
     fn every_route_error() -> Vec<RouteError> {
@@ -1290,6 +1356,20 @@ mod tests {
     }
 
     #[test]
+    fn every_route_error_covers_every_variant() {
+        let mut slots: Vec<usize> = every_route_error().iter().map(variant_slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let expected: Vec<usize> = (0..VARIANT_COUNT).collect();
+        assert_eq!(
+            slots, expected,
+            "every_route_error() must carry at least one representative for \
+             every RouteError variant; missing slots name the variants no \
+             representative covers"
+        );
+    }
+
+    #[test]
     fn every_server_status_is_in_the_engine_policy_table() {
         for error in every_route_error() {
             let (status, _type, _message) = extract_error_fields(&error);
@@ -1300,31 +1380,154 @@ mod tests {
         }
     }
 
+    /// A spend budget is never retried: the 402 response says so even though
+    /// the budget eventually resets, because an SDK retry ladder cannot wait
+    /// out the window (fix brief 05-12).
     #[test]
-    fn every_error_response_carries_the_tables_retry_choice() {
+    fn budget_exhaustion_is_never_retried() {
+        let error = RouteError::BudgetExhausted {
+            message: "daily usd budget spent".into(),
+            retry_after_secs: None,
+        };
+        for protocol in [ClientProtocol::Anthropic, ClientProtocol::OpenAiChat] {
+            let response = route_error_response(protocol, &error);
+            assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-should-retry")
+                    .and_then(|v| v.to_str().ok()),
+                Some("false"),
+                "a spend budget is never something the client should retry"
+            );
+        }
+    }
+
+    /// Rate windows (429) and capacity refusals (503) are the two statuses
+    /// the client is told to retry, and each carries `Retry-After` exactly
+    /// when the proxy knows an advised wait (fix brief 05-12).
+    #[test]
+    fn capacity_and_rate_refusals_ask_the_client_to_retry_later() {
+        let cases = [
+            (
+                RouteError::RateLimited {
+                    message: "rpm window full".into(),
+                    retry_after_secs: Some(30),
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                RouteError::RateLimited {
+                    message: "rpm window full".into(),
+                    retry_after_secs: None,
+                },
+                StatusCode::TOO_MANY_REQUESTS,
+            ),
+            (
+                RouteError::Overloaded {
+                    message: "concurrency cap saturated".into(),
+                    retry_after_secs: Some(1),
+                },
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                RouteError::Overloaded {
+                    message: "concurrency cap saturated".into(),
+                    retry_after_secs: None,
+                },
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ];
+        for (error, expected_status) in cases {
+            let advised = error.retry_after_secs();
+            let response = route_error_response(ClientProtocol::OpenAiChat, &error);
+            assert_eq!(response.status(), expected_status);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-should-retry")
+                    .and_then(|v| v.to_str().ok()),
+                Some("true"),
+                "{error:?} must tell the client to try again later"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                advised.map(|secs| secs.to_string()).as_deref(),
+                "{error:?} carries Retry-After exactly when it has an advised wait"
+            );
+        }
+    }
+
+    /// Every rendered error carries a deliberate `x-should-retry`: exactly
+    /// "true" or "false", never absent and never another value (fix brief
+    /// 05-12). Which of the two each status gets is pinned by the named
+    /// properties and the router-level test.
+    #[test]
+    fn every_response_has_a_valid_header_value() {
         for error in every_route_error() {
             for protocol in [ClientProtocol::Anthropic, ClientProtocol::OpenAiChat] {
                 let response = route_error_response(protocol, &error);
-                let status = response.status().as_u16();
-                let expected = if matches!(error, RouteError::RetryExhausted { .. }) {
-                    "false"
-                } else if llm_proxy_engine::policy_for(status)
-                    .expect("row exists")
-                    .should_retry
-                {
-                    "true"
-                } else {
-                    "false"
-                };
-                assert_eq!(
-                    response
-                        .headers()
-                        .get("x-should-retry")
-                        .and_then(|v| v.to_str().ok()),
-                    Some(expected),
-                    "{error:?} ({status}) must carry the table's x-should-retry"
+                let header = response
+                    .headers()
+                    .get("x-should-retry")
+                    .and_then(|value| value.to_str().ok());
+                assert!(
+                    header == Some("true") || header == Some("false"),
+                    "{error:?} must carry a deliberate x-should-retry, got {header:?}"
                 );
             }
+        }
+    }
+
+    /// The server-level twin of the engine property in `error_policy.rs`: a
+    /// ladder that already retried never asks the client to retry, whatever
+    /// the last underlying status's own row says (plan 04 step 12; fix brief
+    /// 05-12).
+    #[test]
+    fn an_exhausted_ladder_never_asks_the_client_to_retry() {
+        use llm_proxy_engine::EngineError;
+        let last_errors = vec![
+            EngineError::Unauthorized,
+            EngineError::RateLimited {
+                message: "rpm".into(),
+                retry_after: Some(std::time::Duration::from_secs(30)),
+            },
+            EngineError::BudgetExhausted {
+                message: "usd".into(),
+                retry_after: None,
+            },
+            EngineError::Overloaded {
+                message: "cap".into(),
+                retry_after: Some(std::time::Duration::from_secs(1)),
+            },
+            EngineError::Upstream {
+                status: 502,
+                body: String::new(),
+                auth_owner: llm_proxy_engine::AuthOwner::Operator,
+                retry_after: None,
+                quota_reset: None,
+            },
+            EngineError::Internal("x".into()),
+        ];
+        for last in last_errors {
+            let exhausted = EngineError::RetryExhausted {
+                attempts: 2,
+                last: Box::new(last),
+                retry_after: Some(std::time::Duration::from_secs(1)),
+            };
+            let response =
+                route_error_response(ClientProtocol::Anthropic, &RouteError::from(exhausted));
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-should-retry")
+                    .and_then(|v| v.to_str().ok()),
+                Some("false"),
+                "an exhausted ladder must not ask the client to retry"
+            );
         }
     }
 
@@ -1387,6 +1590,12 @@ mod tests {
                 StatusCode::SERVICE_UNAVAILABLE,
             ),
             (EngineError::Forbidden("no".into()), StatusCode::FORBIDDEN),
+            (
+                EngineError::UnsupportedRoute(
+                    "provider \"p\" does not support route \"messages\"".into(),
+                ),
+                StatusCode::NOT_FOUND,
+            ),
         ];
         for (engine_error, expected) in cases {
             let engine_status = engine_error.status_code();

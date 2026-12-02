@@ -87,6 +87,10 @@ pub fn router(state: AppState) -> Router {
         .layer(
             ServiceBuilder::new()
                 .layer(from_fn_with_state(Arc::clone(&id_gen), inject_request_id))
+                .layer(from_fn_with_state(
+                    state.clone(),
+                    crate::host_guard::enforce_host_origin,
+                ))
                 .layer(trace),
         );
 
@@ -116,10 +120,16 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(CatchPanicLayer::new())
         .with_state(state);
-    match usage_on_main {
+    let router = match usage_on_main {
         Some(usage) => router.merge(usage),
         None => router,
-    }
+    };
+    // The outermost layer (plan 05 step 1): every error the router emits —
+    // including the loop guard's 508 and the host guard's 403, whose inline
+    // bodies never reach `normalize_error_responses`, and the 404/405
+    // fallbacks and a merged admin router — leaves carrying the one policy
+    // table's `x-should-retry` row.
+    router.layer(axum::middleware::from_fn(stamp_error_policy))
 }
 
 /// The provider-scoped API surface: every client dialect's route, each under
@@ -494,6 +504,15 @@ fn make_request_span(req: &Request) -> tracing::Span {
         path = %req.uri().path(),
     )
 }
+/// Stamps the policy table's `x-should-retry` row onto every error response
+/// that bubbles out of the inner layers without one (plan 05 step 1): the
+/// guards' inline bodies, the 404/405 fallbacks, panic 500s, and a merged
+/// admin router. See [`error_response::stamp_retry_policy`].
+async fn stamp_error_policy(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    error_response::stamp_retry_policy(&mut response);
+    response
+}
 async fn normalize_error_responses(
     State(event_bus): State<Arc<dyn EventBus>>,
     req: Request,
@@ -531,10 +550,12 @@ async fn normalize_error_responses(
     }
     rewritten
 }
-/// Path prefixes of the non-chat endpoint families (plan 09 step 7): all
-/// of them are OpenAI-dialect APIs, and the native route's handler renders
-/// its errors in the OpenAI shape.
+/// Path prefixes of the non-chat OpenAI-dialect endpoint families
+/// (plan 09 step 7, plus the completions/moderations text families), and
+/// of the native route, whose handler renders its errors in that shape.
 const OPENAI_FAMILY_PATHS: &[&str] = &[
+    "/v1/completions",
+    "/v1/moderations",
     "/v1/embeddings",
     "/v1/rerank",
     "/v1/audio/",
@@ -560,8 +581,14 @@ fn protocol_for_path(path: &str) -> error_response::ClientProtocol {
     let route = dialect_path(path);
     // The dialect of the path decides the error body shape for layer-level
     // failures (auth, limits, 404/405) that never reach a route handler.
-    if route.starts_with("/v1/chat/completions")
-        || route.starts_with("/v1/chat/edits")
+    // Everything under a `chat` segment is OpenAI-shaped, including unknown
+    // subpaths that only hit the 404/405 fallback (remodel plan). `/v1/models`
+    // has no single inbound client protocol — its listing body is an
+    // OpenAI+Anthropic superset and the handler already answers OpenAI-shaped
+    // errors — so its layer failures are OpenAI-shaped too (remodel plan).
+    if route.starts_with("/v1/chat/")
+        || route.ends_with("/v1/chat")
+        || route.ends_with("/v1/models")
         || OPENAI_FAMILY_PATHS
             .iter()
             .any(|prefix| route.starts_with(prefix))
@@ -628,7 +655,7 @@ async fn method_not_allowed(State(state): State<AppState>, req: Request) -> impl
 #[cfg(test)]
 mod tests {
     use super::error_response::ClientProtocol;
-    use super::{cors_layer_for, protocol_for_path};
+    use super::{cors_layer_for, error_response, protocol_for_path};
 
     #[test]
     fn a_provider_named_native_keeps_each_dialects_error_shape() {
@@ -664,6 +691,63 @@ mod tests {
     }
 
     #[test]
+    fn protocol_for_path_classifies_chat_prefixes_as_openai() {
+        for path in [
+            "/providers/p/v1/chat/completions",
+            "/providers/p/v1/chat/typo",
+            "/providers/p/v1/chat",
+            "/v1/chat/completions",
+            "/providers/p/v1/completions",
+            "/providers/p/v1/moderations",
+        ] {
+            assert_eq!(
+                protocol_for_path(path),
+                error_response::ClientProtocol::OpenAiChat,
+                "{path} must classify as OpenAI-shaped"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_for_path_classifies_models_listing_as_openai() {
+        for path in [
+            "/providers/p/v1/models",
+            "/providers/nope/v1/models",
+            "/v1/models",
+        ] {
+            assert_eq!(
+                protocol_for_path(path),
+                error_response::ClientProtocol::OpenAiChat,
+                "{path} must classify as OpenAI-shaped so layer failures match the handler"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_for_path_keeps_non_chat_families() {
+        assert_eq!(
+            protocol_for_path("/providers/p/v1/messages"),
+            error_response::ClientProtocol::Anthropic
+        );
+        assert_eq!(
+            protocol_for_path("/providers/p/v1/messages/count_tokens"),
+            error_response::ClientProtocol::Anthropic
+        );
+        assert_eq!(
+            protocol_for_path("/providers/p/v1/responses"),
+            error_response::ClientProtocol::OpenAiResponses
+        );
+        assert_eq!(
+            protocol_for_path("/providers/p/v1beta/models/gemini:generateContent"),
+            error_response::ClientProtocol::Gemini
+        );
+        assert_eq!(
+            protocol_for_path("/api/tags"),
+            error_response::ClientProtocol::Ollama
+        );
+    }
+
+    #[test]
     fn cors_layer_absent_when_origins_unset() {
         assert!(cors_layer_for(None).is_none());
     }
@@ -693,6 +777,45 @@ mod tests {
             "https://app.example.com".to_owned(),
         ];
         assert!(cors_layer_for(Some(&origins)).is_some());
+    }
+
+    #[test]
+    fn source_guards_forbid_global_model_routing() {
+        // Model routing is per-provider by URL; a global model route must be
+        // reintroduced nowhere in the route modules. Each file is cut at its
+        // first `#[cfg(test)]` so the guard list below does not trip itself.
+        let forbidden = [
+            "resolve_model_route",
+            "ModelRoute",
+            "resolve_adapter_target",
+            "ModelRouteError",
+            "ProviderModelConfig",
+        ];
+        let modules = [
+            ("chat.rs", include_str!("chat.rs")),
+            ("messages.rs", include_str!("messages.rs")),
+            ("responses.rs", include_str!("responses.rs")),
+            ("gemini_generate.rs", include_str!("gemini_generate.rs")),
+            ("models.rs", include_str!("models.rs")),
+            ("token_count.rs", include_str!("token_count.rs")),
+            ("families.rs", include_str!("families.rs")),
+            ("ollama.rs", include_str!("ollama.rs")),
+            ("core_pipeline.rs", include_str!("core_pipeline.rs")),
+            ("mod.rs", include_str!("mod.rs")),
+        ];
+        for (file, source) in modules {
+            let prod = source
+                .split_once("#[cfg(test)]")
+                .map(|(prod, _)| prod)
+                .unwrap_or(source);
+            for pattern in &forbidden {
+                assert!(
+                    !prod.contains(pattern),
+                    "routes/{file} production code must not contain '{pattern}' \
+                     (route modules resolve providers by URL, not a global model route)"
+                );
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -753,6 +876,7 @@ mod auth_gate_tests {
                 mode: llm_proxy_core::AuthMode::ClientKeys,
                 clients,
                 admin: None,
+                legacy_bare_tokens: false,
             },
             storage: None,
             replica: None,
@@ -763,14 +887,15 @@ mod auth_gate_tests {
             app_config,
             llm_proxy_core::ProviderRegistry::from_providers(vec![]).expect("empty registry"),
             llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
-            llm_proxy_transport::ProxyClient::new(),
+            llm_proxy_transport::ProxyClient::try_new().expect("client"),
             crate::state::BuildInfo {
                 name: "test",
                 version: "0.0.0",
                 target: "test",
                 git_sha: "test",
             },
-        );
+        )
+        .expect("app state");
 
         let router = Router::new()
             .route(
@@ -796,7 +921,10 @@ mod auth_gate_tests {
     #[tokio::test]
     async fn valid_token_passes_when_the_peer_has_budget() {
         let (app, _state) = auth_router(100);
-        let response = app.oneshot(bearer_request("sekrit-token")).await.unwrap();
+        let response = app
+            .oneshot(bearer_request("laptop.sekrit-token"))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
 
@@ -805,12 +933,15 @@ mod auth_gate_tests {
         let (app, state) = auth_router(1);
         let first = app
             .clone()
-            .oneshot(bearer_request("wrong-token"))
+            .oneshot(bearer_request("laptop.wrong-token"))
             .await
             .unwrap();
         assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(state.metrics.get_snapshot().rate_limited, 0);
-        let second = app.oneshot(bearer_request("sekrit-token")).await.unwrap();
+        let second = app
+            .oneshot(bearer_request("laptop.sekrit-token"))
+            .await
+            .unwrap();
         assert_eq!(
             second.status(),
             StatusCode::UNAUTHORIZED,

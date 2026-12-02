@@ -200,6 +200,25 @@ impl FamilyContext<'_> {
             target.upstream_model.as_str()
         }
     }
+
+    /// What one family call reserves with, at the input `estimate`. A
+    /// family body has no output cap, so the reservation sets none.
+    fn claim<'a>(
+        &'a self,
+        target: &'a llm_proxy_core::ProviderAdapterTargetConfig,
+        estimated_input_tokens: u64,
+    ) -> llm_proxy_engine::AdmissionClaim<'a> {
+        llm_proxy_engine::AdmissionClaim {
+            caller: &self.caller,
+            provider: self.provider,
+            member: &target.provider_name,
+            model: self.billed_model(target),
+            requested_model: &self.requested_model,
+            body_hash: &self.body_hash,
+            estimated_input_tokens,
+            max_output_tokens: None,
+        }
+    }
 }
 
 /// The prepared egress side of one family call.
@@ -284,10 +303,12 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
     };
 
     // Admission: the same reserve/settle step the chat pipeline runs. A
-    // refusal never reaches the upstream. The reservation itself carries
-    // no token estimate (families have no chat-style estimator); the
-    // settlement in `account` charges the provider-reported usage, so
-    // per-key TPM windows and priced budgets count family traffic.
+    // refusal never reaches the upstream. The reservation carries the
+    // body's coarse input estimate ([`input_estimate`]); the settlement
+    // in `account` charges the provider-reported usage, so per-key TPM
+    // windows and priced budgets count family traffic.
+    let estimated_input_tokens =
+        input_estimate(spec, &outbound_body, outbound_content_type.as_deref());
     let engine = match state.engine() {
         Ok(engine) => engine,
         Err(error) => {
@@ -296,16 +317,7 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
         }
     };
     let admission = engine.shared_admission();
-    let claim = llm_proxy_engine::AdmissionClaim {
-        caller: &ctx.caller,
-        provider,
-        member: &target.provider_name,
-        model: ctx.billed_model(&target),
-        requested_model: &ctx.requested_model,
-        body_hash: &ctx.body_hash,
-        estimated_input_tokens: 0,
-        max_output_tokens: None,
-    };
+    let claim = ctx.claim(&target, estimated_input_tokens);
     let ticket = match admission.reserve(&claim).await {
         Ok(ticket) => ticket,
         Err(error) => return family_error(state.event_bus(), &ctx, &RouteError::from(error)),
@@ -642,6 +654,26 @@ struct TokenCounts {
     input_tokens: Option<u64>,
     #[serde(default)]
     output_tokens: Option<u64>,
+}
+
+/// The reservation's input estimate for a prepared family body: JSON
+/// bodies stand in for tokens at the coarse chars/4 rate (families have
+/// no chat-style estimator, so the outbound body length is what a TPM
+/// window or priced budget sees before settlement); opaque byte bodies —
+/// a multipart upload, a file — reserve zero: bytes are not tokens. The
+/// native route sends the body as it came, so its content type decides.
+fn input_estimate(spec: &FamilySpec, outbound_body: &[u8], content_type: Option<&str>) -> u64 {
+    let json = match spec.body {
+        FamilyBody::Aliased => true,
+        FamilyBody::Verbatim => false,
+        FamilyBody::VerbatimWithModel => is_json_content_type(content_type),
+    };
+    if !json {
+        return 0;
+    }
+    u64::try_from(outbound_body.len())
+        .unwrap_or(u64::MAX)
+        .div_ceil(4)
 }
 
 /// Rewrites the family body for egress: JSON families get their `model`

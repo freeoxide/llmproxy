@@ -16,16 +16,13 @@ use llm_proxy_adapters::{
     ProtocolName, ProviderAdapter, ProviderAdapterTarget, ProviderStreamDecoder,
 };
 use llm_proxy_core::{
-    AppConfig, AuthStyle, ProviderAdapterConfig, ProviderConfig, ProviderRegistry,
-    ProviderRouteKind, ProviderRoutesConfig, ServerConfig,
-};
-use llm_proxy_engine::error::EngineError;
-use llm_proxy_engine::traits::{
-    Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, Cache, CacheEntry, CacheKey,
-    CredentialSource, Guard, GuardDecision,
+    AffinityConfig, AppConfig, AuthStyle, ProviderAdapterConfig, ProviderConfig, ProviderRegistry,
+    ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
 use llm_proxy_engine::{
-    ClientDialect, EngineBuilder, EngineRequest, EngineResponse, InboundRequest,
+    Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, Cache, CacheEntry, CacheKey,
+    ClientDialect, CredentialSource, EngineBuilder, EngineError, EngineRequest, EngineResponse,
+    Guard, GuardDecision, InboundRequest, ResolvedTarget, RoutePlan, RouteQuery, Router, UsageSink,
 };
 use llm_proxy_protocol::core::{CoreEvent, CoreRequest, CoreResponse};
 use llm_proxy_storage::{EventBus, NoopBus, ProxyEvent, RecordingBus};
@@ -263,7 +260,7 @@ async fn spawn(app: axum::Router) -> String {
     format!("http://{addr}/echo")
 }
 
-fn echo_provider(endpoint: String) -> ProviderConfig {
+fn echo_provider(name: &str, endpoint: String) -> ProviderConfig {
     let mut adapters = HashMap::new();
     adapters.insert(
         "main".to_owned(),
@@ -281,7 +278,7 @@ fn echo_provider(endpoint: String) -> ProviderConfig {
         ..Default::default()
     };
     ProviderConfig {
-        name: "echo".to_owned(),
+        name: name.to_owned(),
         api_key: SecretString::from("configured-key"),
         auth_style: AuthStyle::Bearer,
         passthrough_auth: false,
@@ -335,8 +332,12 @@ fn config() -> AppConfig {
 }
 
 fn request(text: &str) -> EngineRequest {
+    request_for("echo", text)
+}
+
+fn request_for(provider: &str, text: &str) -> EngineRequest {
     EngineRequest::new(
-        "echo",
+        provider,
         ProviderRouteKind::Messages,
         ClientDialect::Anthropic,
         llm_proxy_protocol::core::CoreRequest {
@@ -394,7 +395,7 @@ async fn a_registered_custom_protocol_serves_through_the_pipeline() {
     let endpoint = spawn(upstream_app(Arc::clone(&seen))).await;
 
     let registry =
-        ProviderRegistry::from_providers(vec![echo_provider(endpoint)]).expect("registry");
+        ProviderRegistry::from_providers(vec![echo_provider("echo", endpoint)]).expect("registry");
     let engine = EngineBuilder::new(config())
         .register_adapter(Arc::new(EchoAdapter))
         .expect("custom adapter registers")
@@ -435,7 +436,7 @@ async fn the_engine_drives_admission_reserve_then_settle() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = spawn(upstream_app(Arc::clone(&seen))).await;
     let registry =
-        ProviderRegistry::from_providers(vec![echo_provider(endpoint)]).expect("registry");
+        ProviderRegistry::from_providers(vec![echo_provider("echo", endpoint)]).expect("registry");
     let admission = Arc::new(RecordingAdmission::default());
 
     let engine = EngineBuilder::new(config())
@@ -454,8 +455,9 @@ async fn the_engine_drives_admission_reserve_then_settle() {
         "a successful request reserves then settles"
     );
 
-    // A request the guards refuse never reaches admission, so it reserves
-    // nothing and nothing can leak.
+    // A request the guards refuse reserves once and settles as failed,
+    // without egress: the refusal counts toward the caller's windows and
+    // nothing leaks.
     admission.events.lock().expect("admission lock").clear();
     let bus = Arc::new(RecordingBus::new());
     let failing = EngineBuilder::new(config())
@@ -463,6 +465,7 @@ async fn the_engine_drives_admission_reserve_then_settle() {
         .expect("adapter registers")
         .providers(Arc::new(
             ProviderRegistry::from_providers(vec![echo_provider(
+                "echo",
                 "http://127.0.0.1:9/echo".to_owned(),
             )])
             .expect("registry"),
@@ -477,10 +480,10 @@ async fn the_engine_drives_admission_reserve_then_settle() {
         .await
         .expect_err("guard rejects");
     assert!(matches!(error, EngineError::InvalidRequest(ref msg) if msg.contains("guard")));
-    assert!(
-        admission.events.lock().expect("admission lock").is_empty(),
-        "a request the guards refuse reserves nothing: {:?}",
-        admission.events.lock().expect("admission lock")
+    assert_eq!(
+        admission.events.lock().expect("admission lock").as_slice(),
+        ["reserve", "settle-failed"],
+        "a request the guards refuse reserves once and refunds its reservation"
     );
     let failed = bus
         .snapshot()
@@ -500,6 +503,7 @@ async fn the_engine_drives_admission_reserve_then_settle() {
         .expect("adapter registers")
         .providers(Arc::new(
             ProviderRegistry::from_providers(vec![echo_provider(
+                "echo",
                 "http://127.0.0.1:9/echo".to_owned(),
             )])
             .expect("registry"),
@@ -563,6 +567,7 @@ async fn a_stream_task_that_panics_still_settles_its_reservation() {
         .expect("adapter registers")
         .providers(Arc::new(
             ProviderRegistry::from_providers(vec![echo_provider(
+                "echo",
                 "http://127.0.0.1:9/echo".to_owned(),
             )])
             .expect("registry"),
@@ -603,7 +608,7 @@ async fn a_custom_credential_source_rotates_keys() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = spawn(upstream_app(Arc::clone(&seen))).await;
     let registry =
-        ProviderRegistry::from_providers(vec![echo_provider(endpoint)]).expect("registry");
+        ProviderRegistry::from_providers(vec![echo_provider("echo", endpoint)]).expect("registry");
 
     let engine = EngineBuilder::new(config())
         .register_adapter(Arc::new(EchoAdapter))
@@ -630,7 +635,7 @@ async fn a_custom_cache_serves_the_second_request_without_egress() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let endpoint = spawn(upstream_app(Arc::clone(&seen))).await;
     let registry =
-        ProviderRegistry::from_providers(vec![echo_provider(endpoint)]).expect("registry");
+        ProviderRegistry::from_providers(vec![echo_provider("echo", endpoint)]).expect("registry");
     let cache = Arc::new(HashMapCache::default());
 
     let engine = EngineBuilder::new(config())
@@ -652,4 +657,215 @@ async fn a_custom_cache_serves_the_second_request_without_egress() {
     );
     assert_eq!(cache.hits.load(Ordering::SeqCst), 1);
     assert_eq!(first.core.id, second.core.id, "the cached response replays");
+}
+
+/// A user-supplied [`UsageSink`]: captures every ledger event the engine
+/// emits, exactly as an SDK user would.
+#[derive(Debug, Default)]
+struct CollectingSink {
+    events: std::sync::Mutex<Vec<ProxyEvent>>,
+}
+
+impl UsageSink for CollectingSink {
+    fn record(&self, event: &ProxyEvent) {
+        self.events
+            .lock()
+            .expect("usage sink lock")
+            .push(event.clone());
+    }
+}
+
+fn event_kind(event: &ProxyEvent) -> &'static str {
+    match event {
+        ProxyEvent::RequestReceived(_) => "request_received",
+        ProxyEvent::AttemptCompleted(_) => "attempt_completed",
+        ProxyEvent::ResponseCompleted(_) => "response_completed",
+        ProxyEvent::ResponseFailed(_) => "response_failed",
+    }
+}
+
+fn event_request_id(event: &ProxyEvent) -> String {
+    match event {
+        ProxyEvent::RequestReceived(row) => row.request_id.clone(),
+        ProxyEvent::AttemptCompleted(row) => row.request_id.clone(),
+        ProxyEvent::ResponseCompleted(row) => row.request_id.clone(),
+        ProxyEvent::ResponseFailed(row) => row.request_id.clone(),
+    }
+}
+
+#[tokio::test]
+async fn a_custom_usage_sink_receives_the_ledger_events() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint = spawn(upstream_app(Arc::clone(&seen))).await;
+    let registry = ProviderRegistry::from_providers(vec![echo_provider("echo", endpoint.clone())])
+        .expect("registry");
+    let sink = Arc::new(CollectingSink::default());
+
+    let engine = EngineBuilder::new(config())
+        .register_adapter(Arc::new(EchoAdapter))
+        .expect("adapter registers")
+        .providers(Arc::new(registry))
+        .usage_sink(Arc::clone(&sink) as Arc<dyn UsageSink>)
+        .build()
+        .expect("engine builds");
+
+    let req = request("hello");
+    let request_id = req.request_id.clone();
+    engine.execute(req).await.expect("execute");
+
+    let events = sink.events.lock().expect("usage sink lock").clone();
+    let kinds: Vec<&'static str> = events.iter().map(event_kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "request_received",
+            "attempt_completed",
+            "response_completed"
+        ],
+        "one successful non-streaming request writes its ledger rows in order"
+    );
+    let ids: Vec<String> = events.iter().map(event_request_id).collect();
+    assert_eq!(
+        ids,
+        [request_id.clone(), request_id.clone(), request_id],
+        "every row carries the request's id"
+    );
+
+    // Last setter wins: a builder that installs `.event_bus(recording)` and
+    // then `.usage_sink(custom)` delivers to the custom sink only.
+    let later_sink = Arc::new(CollectingSink::default());
+    let bus = Arc::new(RecordingBus::new());
+    let registry =
+        ProviderRegistry::from_providers(vec![echo_provider("echo", endpoint)]).expect("registry");
+    let engine = EngineBuilder::new(config())
+        .register_adapter(Arc::new(EchoAdapter))
+        .expect("adapter registers")
+        .providers(Arc::new(registry))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .usage_sink(Arc::clone(&later_sink) as Arc<dyn UsageSink>)
+        .build()
+        .expect("engine builds");
+    engine.execute(request("hello")).await.expect("execute");
+    assert!(
+        bus.snapshot().is_empty(),
+        "a later usage_sink replaces an earlier event_bus: got {:?}",
+        bus.snapshot()
+    );
+    let later_events = later_sink.events.lock().expect("usage sink lock").clone();
+    let later_kinds: Vec<&'static str> = later_events.iter().map(event_kind).collect();
+    assert_eq!(
+        later_kinds,
+        [
+            "request_received",
+            "attempt_completed",
+            "response_completed"
+        ],
+        "the later-set sink receives the ledger rows"
+    );
+}
+
+/// A custom [`Router`] that ignores the provider the client addressed and
+/// pins every request to provider `b`, installed through
+/// [`EngineBuilder::router`] exactly as an SDK user would.
+#[derive(Debug)]
+struct PinnedRouter {
+    registry: Arc<ProviderRegistry>,
+}
+
+#[async_trait]
+impl Router for PinnedRouter {
+    async fn resolve(&self, query: &RouteQuery<'_>) -> Result<RoutePlan, EngineError> {
+        // Deliberately ignore `query.provider`: resolve the pinned member's
+        // adapter target through the same registry the default router uses.
+        let target = self
+            .registry
+            .resolve_provider_route("b", query.route_kind, query.requested_model)
+            .map_err(EngineError::from_route_error)?;
+        Ok(RoutePlan {
+            route: query.provider.to_owned(),
+            candidates: vec![ResolvedTarget { target }],
+            retry: RetryConfig {
+                max_attempts: 1,
+                backoff: std::time::Duration::ZERO,
+                cooldown: std::time::Duration::from_secs(30),
+                total_timeout: std::time::Duration::ZERO,
+                hold: std::time::Duration::ZERO,
+            },
+            affinity: AffinityConfig::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_custom_router_chooses_the_target() {
+    let seen_a = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_b = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let endpoint_a = spawn(upstream_app(Arc::clone(&seen_a))).await;
+    let endpoint_b = spawn(upstream_app(Arc::clone(&seen_b))).await;
+
+    // Provider b aliases the requested model, so its upstream echo carries
+    // "b-upstream-model" — the only way to tell whose upstream answered.
+    let mut provider_b = echo_provider("b", endpoint_b);
+    provider_b
+        .model_aliases
+        .insert("echo-model".to_owned(), "b-upstream-model".to_owned());
+    let registry = Arc::new(
+        ProviderRegistry::from_providers(vec![echo_provider("a", endpoint_a), provider_b])
+            .expect("registry"),
+    );
+    let bus = Arc::new(RecordingBus::new());
+
+    let engine = EngineBuilder::new(config())
+        .register_adapter(Arc::new(EchoAdapter))
+        .expect("adapter registers")
+        .providers(Arc::clone(&registry))
+        .router(Arc::new(PinnedRouter {
+            registry: Arc::clone(&registry),
+        }) as Arc<dyn Router>)
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+
+    let response = engine
+        .execute(request_for("a", "hello"))
+        .await
+        .expect("execute");
+    let text = match response.core.content.first() {
+        Some(llm_proxy_protocol::core::CoreContent::Text { text, .. }) => text.clone(),
+        _ => String::new(),
+    };
+    assert!(
+        text.contains("b-upstream-model"),
+        "the response must come from provider b's upstream: {text}"
+    );
+    assert!(
+        seen_a.lock().expect("upstream lock").is_empty(),
+        "provider a's upstream must see zero calls: {:?}",
+        seen_a.lock().expect("upstream lock")
+    );
+    assert_eq!(
+        seen_b.lock().expect("upstream lock").len(),
+        1,
+        "provider b's upstream serves the attempt"
+    );
+
+    let attempts: Vec<llm_proxy_storage::AttemptCompleted> = bus
+        .snapshot()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::AttemptCompleted(row) => Some(row),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts.len(), 1, "exactly one attempt row");
+    assert_eq!(
+        attempts.first().map(|row| row.provider.as_str()),
+        Some("b"),
+        "the attempt row names provider b"
+    );
+    assert_eq!(
+        attempts.first().map(|row| row.route.as_str()),
+        Some("a"),
+        "the row keeps the client's route"
+    );
 }

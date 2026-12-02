@@ -1,8 +1,16 @@
 //! A minimal in-process Redis server for tests: the command subset the
-//! store actually issues (strings, hashes, sets, streams and `MULTI`/`EXEC`
-//! transactions), executed with real Redis command semantics (one command
-//! or one transaction at a time, integer counters, lazy key expiry) over a
-//! real TCP socket on loopback, speaking RESP2.
+//! store actually issues (strings, hashes, sets, sorted sets and streams),
+//! plus `MULTI`/`EXEC` transactions, executed with real Redis command
+//! semantics (one command or one transaction at a time, integer counters,
+//! lazy key expiry) over a real TCP socket on loopback, speaking RESP2.
+//!
+//! Limitation: this server cannot interpret Lua. `EVAL` runs only the
+//! crate's own cooldown set-if-greater script
+//! ([`crate::cooldowns::SET_IF_GREATER`]), executed natively — the compare
+//! and the writes of the reset and its reason under one lock, matching a
+//! real server's script atomicity — and rejects every other script with an
+//! error. The real Lua script is exercised by the ignored live suite
+//! (`tests/live_server.rs`).
 //!
 //! This exists so the store's client code runs against the real wire
 //! protocol, not a mock of the client library, in environments that have
@@ -11,11 +19,15 @@
 //! tests and for downstream integration tests (the app's replica-arm
 //! runtime tests).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// One snapshot of the live string keyspace, taken after a mutating
+/// command while tracing is on.
+pub type KeySnapshot = BTreeMap<String, String>;
 
 /// Handle to the running test server.
 pub struct TestRedis {
@@ -32,8 +44,10 @@ struct Db {
     strings: Mutex<HashMap<String, (String, Option<u64>)>>,
     hashes: Mutex<HashMap<String, (Vec<(String, String)>, Option<u64>)>>,
     sets: Mutex<HashMap<String, Vec<String>>>,
+    zsets: Mutex<HashMap<String, Vec<(f64, String)>>>,
     streams: Mutex<HashMap<String, Vec<String>>>,
     stream_seq: Mutex<u64>,
+    trace: Mutex<Option<Vec<KeySnapshot>>>,
     /// Held while one command, or one transaction's queued commands, run.
     gate: Mutex<()>,
     /// The faults a test armed, in the order they fire.
@@ -104,10 +118,11 @@ impl TestRedis {
     }
 
     /// Close the connection instead of answering the next `command` whose
-    /// key ends with `key_suffix`: what a dropped connection looks like to
-    /// the client, with every command before it already applied, unless it
-    /// sat in a transaction that never reached `EXEC`. Armed faults fire
-    /// one at a time, each on the next command that matches.
+    /// key ends with `key_suffix` (`EVAL`'s keys follow its script and
+    /// their count): what a dropped connection looks like to the client,
+    /// with every command before it already applied, unless it sat in a
+    /// transaction that never reached `EXEC`. Armed faults fire one at a
+    /// time, each on the next command that matches.
     pub fn drop_next(&self, command: &str, key_suffix: &str) {
         self.db
             .drops
@@ -154,6 +169,29 @@ impl TestRedis {
             .get(key)
             .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
             .and_then(|(_, expiry)| *expiry)
+    }
+
+    /// Begin recording a snapshot of the live string keyspace after every
+    /// mutating command (`SET SETEX DEL EXPIRE INCR DECR INCRBY DECRBY
+    /// EVAL ZADD ZREM`): every state a concurrent reader of the store
+    /// could observe.
+    pub fn start_trace(&self) {
+        *self
+            .db
+            .trace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Vec::new());
+    }
+
+    /// Take the recorded snapshots and stop tracing.
+    #[must_use]
+    pub fn take_trace(&self) -> Vec<KeySnapshot> {
+        self.db
+            .trace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .unwrap_or_default()
     }
 }
 
@@ -227,13 +265,30 @@ fn drops(db: &Arc<Db>, args: &[String]) -> bool {
          }| {
             args.first()
                 .is_some_and(|name| name.eq_ignore_ascii_case(command))
-                && args.get(1).is_some_and(|key| key.ends_with(key_suffix))
+                && keys_of(args).iter().any(|key| key.ends_with(key_suffix))
         },
     );
     if let Some(at) = fired {
         armed.swap_remove(at);
     }
     fired.is_some()
+}
+
+/// A command's keys: what follows its name, except for `EVAL`, whose keys
+/// follow its script and their count.
+fn keys_of(args: &[String]) -> &[String] {
+    match args.first().map(String::as_str) {
+        Some(name) if name.eq_ignore_ascii_case("EVAL") => {
+            let count = args
+                .get(2)
+                .and_then(|count| count.parse::<usize>().ok())
+                .unwrap_or(0);
+            let keys = 3..3_usize.saturating_add(count);
+            args.get(keys).unwrap_or(&[])
+        }
+        Some(_) => args.get(1..).unwrap_or(&[]),
+        None => &[],
+    }
 }
 
 /// Reads one RESP2 command (array of bulk strings); `None` on EOF or a
@@ -266,13 +321,14 @@ fn read_line<R: Read>(reader: &mut R, buffer: &mut Vec<u8>) -> Option<()> {
         if reader.read_exact(&mut byte).is_err() {
             return None;
         }
-        if byte[0] == b'\n' {
+        let [value] = byte;
+        if value == b'\n' {
             if buffer.last() == Some(&b'\r') {
                 buffer.pop();
             }
             return Some(());
         }
-        buffer.push(byte[0]);
+        buffer.push(value);
     }
 }
 
@@ -425,6 +481,151 @@ fn handle_set(db: &Arc<Db>, rest: &[String]) -> String {
     simple("OK")
 }
 
+/// `EVAL script numkeys key ... arg ...` — only the crate's cooldown
+/// set-if-greater script is run, natively (the compare and the writes of
+/// the reset and its reason under one lock, the atomicity a real server
+/// gives every script); any other script is refused, because this server
+/// cannot interpret Lua.
+fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
+    let (Some(script), Some(numkeys)) = (rest.first(), rest.get(1)) else {
+        return error("EVAL needs a script and the number of keys");
+    };
+    if script != crate::cooldowns::SET_IF_GREATER || numkeys != "2" {
+        return error("this test server only runs the crate's own scripts");
+    }
+    let (Some(key), Some(why_key), Some(until), Some(ttl), Some(reason)) = (
+        rest.get(2),
+        rest.get(3),
+        rest.get(4),
+        rest.get(5),
+        rest.get(6),
+    ) else {
+        return error("EVAL needs two keys and three arguments");
+    };
+    let (Ok(until), Ok(ttl)) = (until.parse::<i64>(), ttl.parse::<u64>()) else {
+        return error("EVAL arguments are not numbers");
+    };
+    let mut map = db
+        .strings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stored = live(&map, key).and_then(|value| value.parse::<i64>().ok());
+    if stored.is_some_and(|current| current >= until) {
+        return integer(0);
+    }
+    // One expiry for both keys, so the reason goes with its reset.
+    let expiry = Some(now_ms() + ttl.saturating_mul(1_000));
+    map.insert(key.to_owned(), (until.to_string(), expiry));
+    map.insert(why_key.to_owned(), (reason.to_owned(), expiry));
+    integer(1)
+}
+
+fn score_bound(raw: &str) -> Option<f64> {
+    match raw.to_ascii_lowercase().as_str() {
+        "-inf" | "-infinity" => Some(f64::NEG_INFINITY),
+        "inf" | "+inf" | "infinity" | "+infinity" => Some(f64::INFINITY),
+        other => other.parse().ok(),
+    }
+}
+
+fn zadd(db: &Arc<Db>, rest: &[String]) -> String {
+    // ZADD key score member
+    let (Some(key), Some(score), Some(member)) = (rest.first(), rest.get(1), rest.get(2)) else {
+        return error("ZADD needs a key, a score and a member");
+    };
+    let Ok(score) = score.parse::<f64>() else {
+        return error("ZADD score is not a number");
+    };
+    let mut zsets = db
+        .zsets
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let bucket = zsets.entry(key.clone()).or_default();
+    let mut added = 0_i64;
+    match bucket.iter_mut().find(|(_, existing)| existing == member) {
+        Some(entry) => entry.0 = score,
+        None => {
+            bucket.push((score, member.clone()));
+            added = 1;
+        }
+    }
+    bucket.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    integer(added)
+}
+
+fn zrem(db: &Arc<Db>, rest: &[String]) -> String {
+    // ZREM key member [member ...]
+    let (Some(key), members) = (rest.first(), rest.get(1..).unwrap_or(&[])) else {
+        return error("ZREM needs a key and a member");
+    };
+    if members.is_empty() {
+        return error("ZREM needs a member");
+    }
+    let mut zsets = db
+        .zsets
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let removed = match zsets.get_mut(key) {
+        Some(bucket) => {
+            let before = bucket.len();
+            bucket.retain(|(_, member)| !members.contains(member));
+            before - bucket.len()
+        }
+        None => 0,
+    };
+    integer(i64::try_from(removed).unwrap_or(0))
+}
+
+fn zrangebyscore(db: &Arc<Db>, rest: &[String]) -> String {
+    // ZRANGEBYSCORE key min max [LIMIT offset count], inclusive bounds,
+    // -inf/+inf accepted like plain numbers.
+    let (Some(key), Some(min), Some(max)) = (rest.first(), rest.get(1), rest.get(2)) else {
+        return error("ZRANGEBYSCORE needs a key and a score range");
+    };
+    let (Some(min), Some(max)) = (score_bound(min), score_bound(max)) else {
+        return error("ZRANGEBYSCORE bound is not a number");
+    };
+    let mut offset = 0_usize;
+    let mut count = usize::MAX;
+    let mut index = 3;
+    while let Some(option) = rest.get(index) {
+        if option.eq_ignore_ascii_case("LIMIT") {
+            offset = rest
+                .get(index + 1)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            count = rest
+                .get(index + 2)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            index += 3;
+        } else {
+            return error(&format!("unsupported ZRANGEBYSCORE option {option}"));
+        }
+    }
+    let zsets = db
+        .zsets
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let selected: Vec<&String> = zsets
+        .get(key)
+        .map(|bucket| {
+            bucket
+                .iter()
+                .filter(|(score, _)| *score >= min && *score <= max)
+                .map(|(_, member)| member)
+                .skip(offset)
+                .take(count)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut payload = format!("*{}\r\n", selected.len());
+    for member in &selected {
+        payload.push_str(&bulk(Some(member)));
+    }
+    payload
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one match over the supported command set; each arm is a line or three"
@@ -434,7 +635,7 @@ fn handle(args: &[String], db: &Arc<Db>) -> String {
         return error("empty command");
     };
     let rest = args.get(1..).unwrap_or(&[]);
-    match command.as_str() {
+    let reply = match command.as_str() {
         "PING" => simple("PONG"),
         "AUTH" | "SELECT" | "CLIENT" | "COMMAND" => simple("OK"),
         "HELLO" => error("unknown command 'HELLO'"),
@@ -443,6 +644,7 @@ fn handle(args: &[String], db: &Arc<Db>) -> String {
         "HSET" => handle_hash_set(db, rest),
         "HDEL" => handle_hash_del(db, rest),
         "HGETALL" => handle_hash_get_all(db, rest),
+        "EVAL" => handle_eval(db, rest),
         "DEL" => {
             let mut removed = 0_i64;
             {
@@ -588,6 +790,9 @@ fn handle(args: &[String], db: &Arc<Db>) -> String {
             }
             payload
         }
+        "ZADD" => zadd(db, rest),
+        "ZREM" => zrem(db, rest),
+        "ZRANGEBYSCORE" => zrangebyscore(db, rest),
         "XADD" => {
             // XADD key id field value [field value ...] — the store sends
             // `*` for the id; any id is accepted.
@@ -609,7 +814,57 @@ fn handle(args: &[String], db: &Arc<Db>) -> String {
             simple(&format!("0-{seq}"))
         }
         other => error(&format!("unknown command '{other}'")),
+    };
+    if is_traced_mutation(&command) && !reply.starts_with('-') {
+        trace_snapshot(db);
     }
+    reply
+}
+
+/// The mutating commands whose application is recorded by `start_trace`.
+fn is_traced_mutation(command: &str) -> bool {
+    matches!(
+        command,
+        "SET"
+            | "SETEX"
+            | "DEL"
+            | "EXPIRE"
+            | "INCR"
+            | "DECR"
+            | "INCRBY"
+            | "DECRBY"
+            | "EVAL"
+            | "ZADD"
+            | "ZREM"
+    )
+}
+
+/// Records one snapshot of the live string keyspace, when tracing is on.
+///
+/// The trace lock is held across capture and push: a snapshot built while
+/// a newer snapshot was already pushed would record an older keyspace
+/// after a newer one, and the trace would show a monotonic value going
+/// backwards that the store never actually stored.
+fn trace_snapshot(db: &Arc<Db>) {
+    let mut trace = db
+        .trace
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(trace) = trace.as_mut() else {
+        return;
+    };
+    let snapshot: KeySnapshot = {
+        let strings = db
+            .strings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        strings
+            .iter()
+            .filter(|(_, (_, expiry))| expiry.is_none_or(|at| now_ms() < at))
+            .map(|(key, (value, _))| (key.clone(), value.clone()))
+            .collect()
+    };
+    trace.push(snapshot);
 }
 
 #[cfg(test)]

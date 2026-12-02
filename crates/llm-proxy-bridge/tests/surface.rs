@@ -211,6 +211,118 @@ async fn execute_cross_format_encodes_the_caller_dialect_back() {
     );
 }
 
+/// Serves one fixed Anthropic body that carries an unknown top-level field
+/// and an unknown field inside a content block, so the passthrough and
+/// re-encode branches of `execute` can be told apart by where those fields
+/// end up (fix brief 10-15, report row 7).
+const PASSTHROUGH_UPSTREAM_BODY: &str = r#"{"id":"msg_bridge_1","type":"message","role":"assistant","content":[{"type":"text","text":"hello from the fake","novel_block_meta":{"budget":4096}}],"model":"claude-sonnet-4-5","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":11,"output_tokens":3},"upstream_custom_field":"kept"}"#;
+
+async fn spawn_passthrough_upstream() -> String {
+    let app = Router::new().route(
+        "/{*path}",
+        post(|| async move {
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                PASSTHROUGH_UPSTREAM_BODY,
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            tracing::trace!(%error, "passthrough upstream stopped");
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// One Anthropic-protocol provider, no model alias, routed under both
+/// dialect names so the cross-format companion can reach it too.
+fn passthrough_bridge_config(base_url: &str) -> Value {
+    json!({
+        "providers": [
+            {
+                "name": "acme",
+                "api_key": "operator-key",
+                "auth_style": "bearer",
+                "adapters": {
+                    "messages": {
+                        "protocol": "anthropic_messages",
+                        "endpoint": format!("{base_url}/v1/messages")
+                    }
+                },
+                "routes": { "messages": "messages", "chat_completions": "messages" }
+            }
+        ]
+    })
+}
+
+/// Same-format `execute` passthrough: an `anthropic_messages` caller
+/// reaching the Anthropic protocol gets the upstream body verbatim, so
+/// unknown top-level fields and unknown fields inside content blocks
+/// survive — the same guarantee the HTTP route gives.
+#[tokio::test]
+async fn a_same_format_response_is_returned_verbatim_including_unknown_fields() {
+    let base_url = spawn_passthrough_upstream().await;
+    let bridge = Bridge::from_json(&passthrough_bridge_config(&base_url)).expect("bridge builds");
+
+    let response = bridge
+        .execute(
+            "acme",
+            "anthropic_messages",
+            &anthropic_body(),
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect("execute succeeds");
+
+    let served: Value =
+        serde_json::from_str(PASSTHROUGH_UPSTREAM_BODY).expect("the served body parses");
+    assert_eq!(
+        response, served,
+        "the client sees the upstream body verbatim, unknown fields included"
+    );
+}
+
+/// Cross-format companion: the same upstream body through a
+/// `chat_completions` caller drops the unknown fields, which is what proves
+/// the verbatim test really rides the passthrough branch rather than an
+/// encoder that happens to keep them.
+#[tokio::test]
+async fn a_cross_format_response_drops_unknown_fields() {
+    let base_url = spawn_passthrough_upstream().await;
+    let bridge = Bridge::from_json(&passthrough_bridge_config(&base_url)).expect("bridge builds");
+
+    let response = bridge
+        .execute(
+            "acme",
+            "openai_chat_completions",
+            &openai_body(),
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect("cross-format execute succeeds");
+
+    assert_eq!(
+        response["choices"][0]["message"]["content"],
+        "hello from the fake"
+    );
+    let encoded = serde_json::to_string(&response).expect("response serializes");
+    assert!(
+        !encoded.contains("upstream_custom_field"),
+        "the unknown top-level field must not survive the re-encode"
+    );
+    assert!(
+        !encoded.contains("novel_block_meta"),
+        "the unknown content-block field must not survive the re-encode"
+    );
+}
+
 #[tokio::test]
 async fn an_ollama_request_that_does_not_say_stream_follows_the_method_called() {
     // Ollama streams unless the body says otherwise. Over the bridge the
@@ -294,6 +406,115 @@ async fn forwarded_headers_reach_the_upstream_and_credentials_do_not() {
     assert!(headers.get("origin").is_none());
 }
 
+/// Serves one fixed JSON error status on both chat families, with the given
+/// `retry-after` header, so a bare single-attempt route surfaces the raw
+/// upstream failure with its policy fields.
+async fn spawn_status_upstream(status: u16, retry_after: Option<&str>) -> String {
+    let body = r#"{"error":{"message":"upstream refused the request","type":"api_error"}}"#;
+    let retry_after = retry_after.map(str::to_owned);
+    let app = Router::new().route(
+        "/{*path}",
+        post(move || async move {
+            let code = StatusCode::from_u16(status).expect("a valid status for the fake");
+            let mut response = (
+                code,
+                [(header::CONTENT_TYPE, "application/json")],
+                body.to_owned(),
+            )
+                .into_response();
+            if let Some(advised) = retry_after
+                && let Ok(value) = axum::http::HeaderValue::from_str(&advised)
+            {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            response
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            tracing::trace!(%error, "status upstream stopped");
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// The retry-policy fields must survive the bridge boundary on the errors
+/// the engine maps from upstream statuses (fix brief 10-8): a 429 keeps its
+/// `Retry-After` as `retry_after` and its policy row's `should_retry: true`,
+/// and a bare 502 keeps its row's `true` with no advised wait. Both
+/// providers here are single-attempt routes, so no ladder wraps the error
+/// into `RetryExhausted` (`false`), which is what a dropped or mis-copied
+/// field would degrade to.
+#[tokio::test]
+async fn retryable_upstream_failures_carry_should_retry_and_retry_after() {
+    let rate_limited = spawn_status_upstream(429, Some("7")).await;
+    let gateway_fault = spawn_status_upstream(502, None).await;
+    let config = json!({
+        "providers": [
+            {
+                "name": "acme",
+                "api_key": "operator-key",
+                "auth_style": "bearer",
+                "adapters": {
+                    "messages": {
+                        "protocol": "anthropic_messages",
+                        "endpoint": format!("{rate_limited}/v1/messages")
+                    }
+                },
+                "routes": { "messages": "messages" }
+            },
+            {
+                "name": "openai-co",
+                "api_key": "operator-key",
+                "auth_style": "bearer",
+                "adapters": {
+                    "chat": {
+                        "protocol": "openai_chat_completions",
+                        "endpoint": format!("{gateway_fault}/v1/chat/completions")
+                    }
+                },
+                "routes": { "chat_completions": "chat" }
+            }
+        ]
+    });
+    let bridge = Bridge::from_json(&config).expect("bridge builds");
+
+    let limited = bridge
+        .execute(
+            "acme",
+            "anthropic_messages",
+            &anthropic_body(),
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect_err("a 429 upstream fails the request");
+    assert_eq!(limited.status, 429);
+    assert_eq!(limited.kind, "Upstream");
+    assert!(limited.should_retry, "the 429 policy row says retry");
+    assert_eq!(
+        limited.retry_after,
+        Some(Duration::from_secs(7)),
+        "the upstream Retry-After crosses the bridge"
+    );
+
+    let gateway = bridge
+        .execute(
+            "openai-co",
+            "openai_chat_completions",
+            &openai_body(),
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect_err("a 502 upstream fails the request");
+    assert_eq!(gateway.status, 502);
+    assert!(gateway.should_retry, "the 502 policy row says retry");
+    assert_eq!(gateway.retry_after, None, "no header, no advised wait");
+}
+
 #[tokio::test]
 async fn failures_carry_kind_status_and_retry_policy() {
     let upstream = spawn_fake_upstream().await;
@@ -357,10 +578,114 @@ fn invalid_configuration_is_rejected_with_names() {
     assert_eq!(error.kind, "InvalidConfig");
 }
 
+#[test]
+fn request_timeout_secs_zero_is_a_config_error() {
+    let mut config = offline_bridge_config();
+    config["request_timeout_secs"] = json!(0);
+    let error = Bridge::from_json(&config).expect_err("a zero request timeout is a config error");
+    assert_eq!(error.kind, "InvalidConfig");
+    assert!(
+        error
+            .message
+            .contains("request_timeout_secs must be at least 1")
+    );
+}
+
+/// Serves nothing for 30 s, then a JSON body: a non-streaming execute parks
+/// on it, the shape a whole-request deadline has to cut short.
+async fn spawn_stalling_json_upstream() -> String {
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"id":"msg_stall","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-5","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"#,
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            tracing::trace!(%error, "stalling json upstream stopped");
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn request_timeout_secs_bounds_a_stalled_execute() {
+    let base_url = spawn_stalling_json_upstream().await;
+    let config = json!({
+        "request_timeout_secs": 1,
+        "providers": [{
+            "name": "stallco",
+            "api_key": "operator-key",
+            "auth_style": "bearer",
+            "adapters": {
+                "messages": {
+                    "protocol": "anthropic_messages",
+                    "endpoint": format!("{base_url}/v1/messages")
+                }
+            },
+            "routes": { "messages": "messages" }
+        }]
+    });
+    let bridge = Bridge::from_json(&config).expect("bridge builds");
+
+    let started = std::time::Instant::now();
+    let attempt = tokio::time::timeout(
+        Duration::from_secs(5),
+        bridge.execute(
+            "stallco",
+            "anthropic_messages",
+            &anthropic_body(),
+            &ExecuteOptions::default(),
+        ),
+    )
+    .await
+    .expect("the whole-request deadline must end a stalled execute within 5s");
+    let error = attempt.expect_err("a stalled upstream must fail the execute");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the deadline fired while the request was still parked"
+    );
+
+    // A bare single-provider route has no retry ladder, so the deadline
+    // surfaces raw: kind UpstreamTimeout, status 504, and the 504 policy row
+    // says a client retry may fit the window.
+    assert_eq!(error.kind, "UpstreamTimeout");
+    assert_eq!(error.status, 504);
+    assert!(error.should_retry);
+    assert_eq!(error.retry_after, None);
+}
+
+#[tokio::test]
+async fn an_unset_request_timeout_leaves_the_engine_defaults() {
+    let upstream = spawn_fake_upstream().await;
+    let bridge = Bridge::from_json(&bridge_config(&upstream, false)).expect("bridge builds");
+
+    let response = bridge
+        .execute(
+            "acme",
+            "anthropic_messages",
+            &anthropic_body(),
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect("a fast request still succeeds with no whole-request deadline");
+    assert_eq!(response["id"], "msg_bridge_1");
+}
+
 /// Translation does no I/O: the provider endpoints point at an unroutable
 /// address and nothing fails.
-fn offline_bridge() -> Bridge {
-    let config = json!({
+fn offline_bridge_config() -> Value {
+    json!({
         "providers": [{
             "name": "offline",
             "api_key": "k",
@@ -370,8 +695,11 @@ fn offline_bridge() -> Bridge {
             },
             "routes": { "messages": "a" }
         }]
-    });
-    Bridge::from_json(&config).expect("bridge builds")
+    })
+}
+
+fn offline_bridge() -> Bridge {
+    Bridge::from_json(&offline_bridge_config()).expect("bridge builds")
 }
 
 #[test]
@@ -919,4 +1247,208 @@ async fn cancel_unblocks_a_blocked_next_blocking_reader_thread() {
         .expect("the reader thread exits cleanly after cancel");
 
     assert_settles_client_cancelled(&bridge).await;
+}
+
+/// Polls the recorded usage rows until the request settled as a completion,
+/// then asserts no client-cancellation failure row was recorded at all: a
+/// stream the consumer read to its end (or past its terminal event) must
+/// stay `Completed`, never become `ClientCancelled` by a drop.
+async fn assert_completed_without_client_cancel(bridge: &Bridge) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = bridge.usage_events();
+        let completed = events
+            .iter()
+            .any(|event| event.get("kind").and_then(Value::as_str) == Some("response_completed"));
+        if completed {
+            assert!(
+                !events.iter().any(|event| {
+                    event.get("kind").and_then(Value::as_str) == Some("response_failed")
+                        && event.get("error_kind").and_then(Value::as_str)
+                            == Some("ClientCancelled")
+                }),
+                "a consumed stream must not settle as ClientCancelled: {events:?}"
+            );
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the completion row must land after the stream ends, got: {:?}",
+            bridge.usage_events()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Dropping the stream without an explicit `cancel()` must still cancel the
+/// upstream request: the engine settles `ClientCancelled` promptly, well
+/// under the 60 s idle default, instead of letting a stalled upstream keep
+/// the request running.
+#[tokio::test]
+async fn dropping_a_stream_settles_client_cancelled_without_waiting_for_the_upstream() {
+    let bridge = streaming_bridge(&spawn_stalling_sse_upstream().await);
+
+    let stream = bridge
+        .execute_stream(
+            "streamco",
+            "anthropic_messages",
+            &stream_body(),
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect("stream starts");
+    let first = stream.next().await.expect("first event arrives");
+    assert!(first.get("MessageStart").is_some(), "got: {first}");
+
+    drop(stream);
+    let started = tokio::time::Instant::now();
+    assert_settles_client_cancelled(&bridge).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the drop must settle promptly (the idle default is 60 s), took {elapsed:?}"
+    );
+}
+
+/// The same settlement must hold when the consumer never reads a single
+/// event: dropping the stream right after `execute_stream` cancels too.
+#[tokio::test]
+async fn a_stream_dropped_before_the_first_read_is_cancelled() {
+    let bridge = streaming_bridge(&spawn_stalling_sse_upstream().await);
+
+    let stream = bridge
+        .execute_stream(
+            "streamco",
+            "anthropic_messages",
+            &stream_body(),
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect("stream starts");
+    drop(stream);
+
+    assert_settles_client_cancelled(&bridge).await;
+}
+
+/// A stream the consumer read to the end must stay `Completed` when dropped:
+/// both the fully drained form (polled to `None`) and the drop right after
+/// the terminal event (before the pump observed the end itself).
+#[tokio::test]
+async fn a_fully_consumed_stream_that_is_dropped_stays_completed() {
+    // Drained to `None`, then dropped.
+    let bridge = streaming_bridge(&spawn_slow_sse_upstream().await);
+    let stream = bridge
+        .execute_stream(
+            "streamco",
+            "anthropic_messages",
+            &stream_body(),
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect("stream starts");
+    while stream.next().await.is_some() {}
+    drop(stream);
+    assert_completed_without_client_cancel(&bridge).await;
+
+    // Dropped right after the terminal event, without polling to `None`.
+    let bridge = streaming_bridge(&spawn_slow_sse_upstream().await);
+    let stream = bridge
+        .execute_stream(
+            "streamco",
+            "anthropic_messages",
+            &stream_body(),
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect("stream starts");
+    loop {
+        let Some(event) = stream.next().await else {
+            panic!("the stream ended before the terminal event");
+        };
+        if event.get("MessageStop").is_some() {
+            break;
+        }
+    }
+    drop(stream);
+    assert_completed_without_client_cancel(&bridge).await;
+}
+
+/// Every bridge in the process shares one async runtime, and that one
+/// runtime serves them all: two differently-configured bridges each run a
+/// request through `runtime().block_on` — the exact pattern the Python
+/// binding uses — from two plain interpreter-like threads at the same time,
+/// against the same runtime. The multi-thread test flavor keeps the fake
+/// upstream serving while the test thread waits on those threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_bridges_in_a_process_share_one_runtime() {
+    let upstream = spawn_fake_upstream().await;
+    let chat_only = json!({
+        "providers": [{
+            "name": "chatco",
+            "api_key": "operator-key",
+            "auth_style": "bearer",
+            "adapters": {
+                "chat": {
+                    "protocol": "openai_chat_completions",
+                    "endpoint": format!("{}/v1/chat/completions", upstream.base_url)
+                }
+            },
+            "routes": { "chat_completions": "chat" }
+        }]
+    });
+    let a = Bridge::from_json(&bridge_config(&upstream, false)).expect("bridge builds");
+    let b = Bridge::from_json(&chat_only).expect("second bridge builds");
+
+    let a_runtime = a.runtime();
+    let b_runtime = b.runtime();
+    assert!(
+        std::ptr::eq(a_runtime, b_runtime),
+        "both bridges must hand out the same process-wide runtime"
+    );
+
+    let (first, second) = std::thread::scope(|scope| {
+        let left = scope.spawn(move || {
+            a.runtime().block_on(a.execute(
+                "acme",
+                "anthropic_messages",
+                &anthropic_body(),
+                &ExecuteOptions::default(),
+            ))
+        });
+        let right = scope.spawn(move || {
+            b.runtime().block_on(b.execute(
+                "chatco",
+                "openai_chat_completions",
+                &openai_body(),
+                &ExecuteOptions::default(),
+            ))
+        });
+        (left.join(), right.join())
+    });
+    let first = first
+        .expect("the first thread joins")
+        .expect("the request on the first bridge succeeds");
+    let second = second
+        .expect("the second thread joins")
+        .expect("the request on the second bridge succeeds");
+    assert_eq!(first["id"], "msg_bridge_1");
+    assert_eq!(second["object"], "chat.completion");
+}
+
+/// Dropping the last bridge from inside an async context must not panic:
+/// the runtime the bridge hands out is process-wide and never dropped. A
+/// per-bridge runtime dropped here would panic ("cannot drop a runtime in a
+/// context where blocking is not allowed") — the exact failure mode the
+/// shared runtime exists to prevent, since language embedders cannot control
+/// which of their threads drops the last bridge.
+#[tokio::test]
+async fn a_bridge_can_be_dropped_inside_an_async_context() {
+    // Acquire the bridge off the async worker, the way a language runtime's
+    // setup thread would, then drop it on the async path.
+    let bridge = tokio::task::spawn_blocking(|| {
+        Bridge::from_json(&offline_bridge_config()).expect("bridge builds")
+    })
+    .await
+    .expect("the building thread joins");
+    drop(bridge);
 }

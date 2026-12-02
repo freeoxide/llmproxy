@@ -26,6 +26,10 @@ llm-proxy              facade crate with cargo features
 apps/llm-proxy         daemon and CLI
 ```
 
+As built: `store-sqlite` is the `sqlite` feature of `llm-proxy-storage`;
+`llm-proxy-core`, `-storage`, `-api`, `-bridge`, `-guardrails` and
+`-semantic-cache` exist beyond this table; the facade is `llm-proxy-sdk`.
+
 The facade name is taken by the binary's package today. Rename that package and
 keep the binary named `llm-proxy`. Confirm each new name is free on crates.io.
 
@@ -71,8 +75,8 @@ Every feature takes one of these places, in this order:
    `TimeoutLayer` become per-family settings.
 9. **Add cargo features.** The server builds without `rusqlite`, the core without
    `tiktoken-rs`, and `reqwest` uses one TLS stack (BUG-23).
-10. **Make it publishable.** Remove the exact `time` pin from `Cargo.toml` and add
-    versions to the 14 path dependencies.
+10. **Make it publishable.** Remove the exact `time` pin from `Cargo.toml` and make
+    every path dependency carry `version = "0.1.0"`.
 
 ## Done when
 
@@ -80,14 +84,16 @@ Every feature takes one of these places, in this order:
   port.
 - An axum app mounts the proxy router in a test.
 - `llm-proxy-protocol` and `llm-proxy-adapters` build with no network dependencies.
-- The contract tests from plan 02 pass unchanged through the binary.
+- The contract tests from plan 02 pass unchanged through the real router
+  in-process; two fixtures additionally through the spawned binary.
 - `cargo publish --dry-run` passes for every published crate.
 
 ## Done
 
 - **Crate split (steps 1, 10).** `llm-proxy-provider` is gone:
   `llm-proxy-adapters` (provider codecs, pure encoding) and
-  `llm-proxy-transport` (HTTP egress, credentials, discovery) replace it;
+  `llm-proxy-transport` (HTTP egress and model discovery;
+  credential selection lives in the engine's `CredentialSource`) replace it;
   `llm-proxy-engine` holds the extracted lifecycle; `llm-proxy-sdk` is the
   facade (published as `llm-proxy-sdk`, not `llm-proxy`, because crates.io
   `llm-proxy` is an unrelated third-party placeholder from 2023 —
@@ -108,12 +114,17 @@ Every feature takes one of these places, in this order:
   (`crates/llm-proxy-engine/tests/open_provider_set.rs`).
 - **Config from code (step 5).** `EngineBuilder` and
   `llm_proxy_sdk::ProxyBuilder` assemble the stack without TOML; a loaded
-  TOML `AppConfig` is one `ConfigSource` (`StaticConfigSource`).
-- **Server (step 6).** `llm-proxy-server` keeps routes, middleware and
-  error mapping; `build_router(AppState)` is unchanged. `AppState`
-  materializes the engine on first use.
-- **Boundaries (step 7).** Admin reads go through
-  `llm-proxy-storage::UsageReader` (the api crate no longer opens SQLite);
+  TOML `AppConfig` is one `ConfigSource`: `StaticConfigSource` serves
+  `EngineBuilder::new`, the SDK and the bridge, and the daemon/server uses
+  a `SwappingConfigSource` (`crates/llm-proxy-server/src/state.rs`).
+- **Server (step 6).** `llm-proxy-server` keeps routes, middleware, error
+  mapping, client codecs and bare-model resolution; `build_router(AppState)`
+  is unchanged. `AppState` materializes the engine on first use.
+- **Boundaries (step 7).** Admin usage reads moved out of
+  `llm-proxy-api` into `llm-proxy-storage::UsageReader`: the `api` crate
+  contains no SQL, but the process still reads the SQLite ledger through
+  storage's `sqlite` feature (the admin surface's managed-key store keeps
+  its own SQLite table). A backend-neutral reader trait is not built.
   `PidManager` moved to the app (`apps/llm-proxy/src/pid/`).
 - **Endpoint families (step 8).** `[server.endpoint_families.<name>]`
   sets `max_body_bytes` and `request_timeout` per family; the router layers
@@ -122,7 +133,12 @@ Every feature takes one of these places, in this order:
   (`--no-default-features`; the admin API is behind `admin`), the core
   without `tiktoken-rs` (`--no-default-features`), and reqwest uses
   rustls only — no native-tls/openssl anywhere in the transport tree
-  (BUG-23).
+  (BUG-23). `tiktoken-rs` is consumer-visible opt-in: the workspace
+  `llm-proxy-core` dependency keeps its defaults off, and
+  `llm-proxy-engine`'s default `tiktoken` feature (forwarded by
+  `llm-proxy-server`, `llm-proxy-sdk` and the app) is the only thing
+  enabling it, so `llm-proxy-adapters`, `-transport` and `-protocol`
+  never compile it.
 - **Publishable (step 10).** The `time = "=0.3.44"` pin is gone; all path
   dependencies carry `version = "0.1.0"`. Every crate passes
   `cargo publish --dry-run` (full package + verification build + upload
@@ -140,14 +156,28 @@ Every feature takes one of these places, in this order:
   the leaves are actually uploaded — a release action, not a code change.
 
 **Done-when verification:** a Rust program runs the full pipeline against a
-loopback fake upstream with the proxy binding no port
+loopback fake upstream with the proxy binding no port (the fake upstream
+itself is a loopback listener)
 (`crates/llm-proxy-engine/tests/fake_upstream.rs`); an axum app mounts
 `build_router` next to its own routes in a test
 (`crates/llm-proxy-sdk/tests/mount_and_build.rs`); `cargo tree` shows no
 network dependency for `llm-proxy-protocol` or `llm-proxy-adapters`; the
 plan-02 contract fixtures replay unchanged (their assertions and fixtures
 untouched; import paths updated from `llm_proxy_provider` to the split
-crate names, which the split itself forces).
+crate names, which the split itself forces). Additionally, one
+non-streaming and one streaming contract fixture replay through the
+spawned binary against a loopback fake upstream
+(`apps/llm-proxy/tests/cli_contract.rs`:
+`contract_fixture_replays_through_the_spawned_binary` and
+`contract_fixture_replays_streaming_through_the_spawned_binary`).
+
+**Follow-up decisions (plan-03 items 03-8, 03-9):** the publish done-when
+is re-proven by CI — the `publish-dry-run` job in
+`.github/workflows/ci.yml` runs `cargo publish --workspace --dry-run
+--locked` on every push (only the standalone `bindings/*` packages carry
+`publish = false`) — and the contract-replay wording was decided as the
+in-process router for every fixture plus the two spawned-binary replays
+named above.
 
 **Known behavior deltas** (in paths unreachable before the refactor):
 client re-encode failure after a completed non-streaming response

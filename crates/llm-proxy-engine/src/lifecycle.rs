@@ -17,7 +17,8 @@ use llm_proxy_adapters::sse::SseFramer;
 use llm_proxy_adapters::{ProtocolName, ProviderStreamDecoder};
 use llm_proxy_core::{AffinityConfig, AffinityConflictPolicy, ModelPricing, ProviderRouteKind};
 use llm_proxy_protocol::core::{
-    CoreEvent, CoreRequest, CoreStreamErrorKind, Cost, ModelRef, StopReason, Usage, UsageProvenance,
+    CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, CoreStreamErrorKind, Cost,
+    ModelRef, StopReason, Usage, UsageProvenance,
 };
 use llm_proxy_storage::{
     AttemptOutcome, ProxyEvent, RequestReceived, ResponseCompleted, ResponseFailed,
@@ -37,9 +38,9 @@ use crate::error::{AuthOwner, EngineError, map_provider_error, sanitize_upstream
 use crate::headers::select_forwarded_headers;
 use crate::health::CooldownReason;
 use crate::traits::{
-    AdmissionOutcome, AdmissionTicket, CacheEntry, CacheKey, CredentialFeedback, CredentialPick,
-    CredentialQuery, GuardDecision, ResolvedTarget, RoutePlan, RouteQuery, UnsettledLeaseGuard,
-    UsageSink,
+    AdmissionClaim, AdmissionOutcome, AdmissionTicket, CacheEntry, CacheKey, CredentialFeedback,
+    CredentialPick, CredentialQuery, GuardDecision, ResolvedTarget, RoutePlan, RouteQuery,
+    UnsettledLeaseGuard,
 };
 use crate::types::{ClientDialect, EngineRequest, EngineResponse, EngineStream};
 use crate::{EngineInner, ProviderAdapterTarget};
@@ -250,16 +251,15 @@ pub(crate) fn emit_response_failed(
     }
     inner
         .usage
-        .record(&ProxyEvent::ResponseFailed(ResponseFailed {
-            request_id: request_id.to_owned(),
-            timestamp: time::OffsetDateTime::now_utc(),
-            provider: provider.map(str::to_owned),
-            model: model.cloned(),
-            error_kind: error.kind_name().to_owned(),
-            message: error.client_message(),
-            http_status: error.status_code(),
-            latency_ms: start.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-        }));
+        .record(&ProxyEvent::ResponseFailed(ResponseFailed::new(
+            request_id,
+            provider,
+            model,
+            error.kind_name(),
+            error.client_message(),
+            error.status_code(),
+            Some(start),
+        )));
 }
 
 /// Emits one [`ProxyEvent::AttemptCompleted`] row (plan 04 step 1): the
@@ -422,28 +422,107 @@ pub fn billed_cost(usage: &Usage, pricing: Option<&ModelPricing>) -> Option<Cost
     pricing.map(|p| compute_cost(usage, p))
 }
 
-/// Slots 6 and 8 for one request: the token estimate, the context-window
+/// The member and upstream model of the candidate at `head`, or of the
+/// plan's first when `head` is `None` or out of range.
+fn member_and_model(plan: &RoutePlan, head: Option<usize>) -> (&str, &str) {
+    let first = head
+        .and_then(|index| plan.candidates.get(index))
+        .or_else(|| plan.candidates.first());
+    (
+        first.map_or("", |candidate| candidate.target.provider_name.as_str()),
+        first.map_or("", |candidate| candidate.target.upstream_model.as_str()),
+    )
+}
+
+/// The member and upstream model the plan starts on, cooldown reorder
+/// included (plan 05 step 4): the first candidate past its cooldown, in the
+/// plan's order. A pool's strategy is not consulted here: it takes a turn,
+/// and a replay, a cache hit or a joined flight must take none (plan 04 step
+/// 4). [`admit`] asks the verdict again for the member the strategy does
+/// start on.
+async fn first_member_and_model<'a>(
+    inner: &EngineInner,
+    plan: &'a RoutePlan,
+) -> (&'a str, &'a str) {
+    let now = OffsetDateTime::now_utc();
+    let mut head = None;
+    for (index, candidate) in plan.candidates.iter().enumerate() {
+        if inner
+            .health
+            .provider_available(&candidate.target.provider_name, now)
+            .await
+        {
+            head = Some(index);
+            break;
+        }
+    }
+    member_and_model(plan, head)
+}
+
+/// The admission claim for one request against the member the ladder starts
+/// on: what [`authorize_step`] and [`admit`] both hand to the admission
+/// step.
+fn admission_claim<'a>(
+    req: &'a EngineRequest,
+    member: &'a str,
+    model: &'a str,
+    estimated_input_tokens: u64,
+) -> AdmissionClaim<'a> {
+    AdmissionClaim {
+        caller: &req.caller,
+        provider: &req.provider_name,
+        member,
+        model,
+        requested_model: &req.core.model.requested,
+        body_hash: &req.body_hash,
+        estimated_input_tokens,
+        max_output_tokens: max_output_tokens(&req.core),
+    }
+}
+
+/// Slot 2 for one request: the per-key allowlist verdict
+/// ([`Admission::authorize`](crate::traits::Admission::authorize)) for the
+/// member and model [`first_member_and_model`] names. It runs once the route
+/// plan (slot 3) names them, and before the idempotency claim (slot 4), the
+/// cache lookup and single-flight (slot 5): a replay, a cached answer or a
+/// joined flight must never answer a key that may no longer run the request.
+/// Nothing is estimated or reserved here.
+async fn authorize_step(
+    inner: &EngineInner,
+    req: &EngineRequest,
+    judged: (&str, &str),
+) -> Result<(), EngineError> {
+    let (member, model) = judged;
+    inner
+        .admission
+        .authorize(&admission_claim(req, member, model, 0))
+        .await
+}
+
+/// Slot 6 for one request: the token estimate, the context-window
 /// preflight (plan 05 step 8) and the admission reservation against the
 /// member the ladder will try first — cooldown reorder and pool strategy
 /// included, so the pricing and the concurrency slot start on the member
 /// that will actually serve (plan 05 step 4). `order` is the ladder's
-/// candidate order, settled once per request before this, and
-/// `estimated_input_tokens` the count it was settled with. Cache hits never
-/// reach here, so they are neither preflighted nor charged.
+/// candidate order, settled once per request before this,
+/// `estimated_input_tokens` the count it was settled with and `judged` the
+/// pair slot 2 authorized. Cache hits never reach here, so they are neither
+/// preflighted nor charged.
 async fn admit(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
     plan: &RoutePlan,
     order: &[usize],
     estimated_input_tokens: u64,
+    judged: (&str, &str),
 ) -> Result<AdmissionTicket, EngineError> {
-    let first = order
-        .first()
-        .and_then(|index| plan.candidates.get(*index))
-        .or_else(|| plan.candidates.first());
-    let member = first.map_or("", |candidate| candidate.target.provider_name.as_str());
-    let model = first.map_or("", |candidate| candidate.target.upstream_model.as_str());
-    let max_output_tokens = max_output_tokens(&req.core);
+    let (member, model) = member_and_model(plan, order.first().copied());
+    // The strategy started the ladder elsewhere than the member slot 2
+    // judged: the verdict is asked again for the one that will serve.
+    if (member, model) != judged {
+        authorize_step(inner, req, (member, model)).await?;
+    }
+    let claim = admission_claim(req, member, model, estimated_input_tokens);
     let preflight_config = inner
         .config
         .load()
@@ -458,20 +537,10 @@ async fn admit(
         crate::preflight::PreflightInput {
             model,
             estimated_input_tokens,
-            max_output_tokens,
+            max_output_tokens: claim.max_output_tokens,
             context_length,
         },
     )?;
-    let claim = crate::traits::AdmissionClaim {
-        caller: &req.caller,
-        provider: &req.provider_name,
-        member,
-        model,
-        requested_model: &req.core.model.requested,
-        body_hash: &req.body_hash,
-        estimated_input_tokens,
-        max_output_tokens,
-    };
     inner.admission.reserve(&claim).await
 }
 
@@ -481,12 +550,52 @@ fn max_output_tokens(core: &CoreRequest) -> Option<u64> {
     core.sampling.max_tokens.and_then(|n| u64::try_from(n).ok())
 }
 
+/// The result of [`strip_provider_bound_state`]: the core request to encode
+/// for the failover member, and whether any provider-bound state was removed
+/// (which forces the adapter to re-encode from the stripped core instead of
+/// passing the client's raw body through).
+struct StripOutcome {
+    core: CoreRequest,
+    changed: bool,
+}
+
 /// Strips provider-bound request state for a failover target (plan 04 step
-/// 10, conflict 6): everything in `provider_hints` except the dialect-neutral
-/// keys the ladder keeps. The client's own words never change.
-fn strip_provider_bound_state(core: &CoreRequest) -> CoreRequest {
+/// 10, conflict 6, fix brief 04-1): everything in `provider_hints` except the
+/// dialect-neutral keys the ladder keeps, tool-call signatures, and thinking
+/// blocks from earlier assistant turns. Pool members are always distinct
+/// providers, so a provider-issued signature or file id is foreign to the
+/// next member. Refuses the switch when the request carries state no other
+/// provider can honour: a media block referencing a provider file, or signed
+/// thinking in an open tool loop (the provider requires that block back
+/// unmodified while thinking is on, so it can be neither stripped nor sent
+/// elsewhere). The client's own words never change.
+fn strip_provider_bound_state(core: &CoreRequest) -> Result<StripOutcome, EngineError> {
+    for content in std::iter::once(core.system.as_slice())
+        .chain(core.messages.iter().map(|m| m.content.as_slice()))
+    {
+        refuse_provider_file_references(content)?;
+    }
+    let loop_turn = open_tool_loop_turn(&core.messages);
+    if let Some(index) = loop_turn {
+        let open_loop_thinks = core.messages.get(index).is_some_and(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    CoreContent::Thinking { .. } | CoreContent::RedactedThinking { .. }
+                )
+            })
+        });
+        if open_loop_thinks {
+            return Err(EngineError::FailoverRefused {
+                reason: "signed thinking in an open tool loop cannot move between providers"
+                    .to_owned(),
+            });
+        }
+    }
+
     let mut stripped = core.clone();
-    stripped.provider_hints.raw = stripped
+    let mut changed = false;
+    let kept_hints = stripped
         .provider_hints
         .raw
         .iter()
@@ -496,8 +605,124 @@ fn strip_provider_bound_state(core: &CoreRequest) -> CoreRequest {
                 .any(|kept| key.eq_ignore_ascii_case(kept))
         })
         .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<serde_json::Map<_, _>>();
+    changed |= kept_hints.len() != stripped.provider_hints.raw.len();
+    stripped.provider_hints.raw = kept_hints;
+
+    for (index, message) in stripped.messages.iter_mut().enumerate() {
+        if message.role == CoreRole::Assistant
+            && Some(index) != loop_turn
+            && remove_thinking_blocks(&mut message.content)
+        {
+            changed = true;
+        }
+        changed |= clear_tool_signatures(&mut message.content);
+    }
+
+    Ok(StripOutcome {
+        core: stripped,
+        changed,
+    })
+}
+
+/// Refuses media blocks whose `source` references a provider file, recursing
+/// into `ToolResult` content (a tool result can embed images).
+fn refuse_provider_file_references(content: &[CoreContent]) -> Result<(), EngineError> {
+    for block in content {
+        match block {
+            CoreContent::Image { source }
+            | CoreContent::Document { source }
+            | CoreContent::Audio { source }
+            | CoreContent::Video { source } => {
+                if source_references_provider_file(source) {
+                    return Err(EngineError::FailoverRefused {
+                        reason: "file reference cannot move between providers".to_owned(),
+                    });
+                }
+            }
+            CoreContent::ToolResult {
+                content: nested, ..
+            } => refuse_provider_file_references(nested)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether a JSON `source` value references a provider file at any depth: a
+/// `file_id` key, a `file_uri` key, or a `"type": "file"` marker (the Files
+/// API source shape). A provider-issued id cannot be resolved by another
+/// provider.
+fn source_references_provider_file(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, inner)| {
+            if key == "file_id" || key == "file_uri" {
+                return true;
+            }
+            if key == "type" && inner.as_str() == Some("file") {
+                return true;
+            }
+            source_references_provider_file(inner)
+        }),
+        serde_json::Value::Array(items) => items.iter().any(source_references_provider_file),
+        _ => false,
+    }
+}
+
+/// The assistant turn an open tool loop continues: the last assistant message
+/// whose `ToolUse` is answered by a `ToolResult` in the final user message.
+/// `None` when no tool loop is open.
+fn open_tool_loop_turn(messages: &[CoreMessage]) -> Option<usize> {
+    let final_user = messages.iter().rposition(|m| m.role == CoreRole::User)?;
+    let answered_ids: Vec<&str> = messages
+        .get(final_user)?
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            CoreContent::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
         .collect();
-    stripped
+    if answered_ids.is_empty() {
+        return None;
+    }
+    messages.iter().rposition(|message| {
+        message.role == CoreRole::Assistant
+            && message.content.iter().any(|block| {
+                matches!(block, CoreContent::ToolUse { id, .. } if answered_ids.contains(&id.as_str()))
+            })
+    })
+}
+
+/// Removes `Thinking` and `RedactedThinking` blocks; true when it removed any.
+fn remove_thinking_blocks(content: &mut Vec<CoreContent>) -> bool {
+    let before = content.len();
+    content.retain(|block| {
+        !matches!(
+            block,
+            CoreContent::Thinking { .. } | CoreContent::RedactedThinking { .. }
+        )
+    });
+    content.len() != before
+}
+
+/// Clears tool-call signatures (a provider-issued token replayed for another
+/// provider), recursing into tool results; true when it cleared any.
+fn clear_tool_signatures(content: &mut [CoreContent]) -> bool {
+    let mut changed = false;
+    for block in content {
+        match block {
+            CoreContent::ToolUse { signature, .. } if signature.is_some() => {
+                *signature = None;
+                changed = true;
+            }
+            CoreContent::ToolResult {
+                content: nested, ..
+            } => changed |= clear_tool_signatures(nested),
+            _ => {}
+        }
+    }
+    changed
 }
 
 /// A failed non-streaming ladder: the error, plus the usage and cost the
@@ -570,12 +795,18 @@ impl Ladder {
             .is_some_and(|candidate| candidate.target.provider_name == member)
     }
 
-    /// The core request to encode for this member: stripped when the ladder
-    /// switched providers (plan 04 step 10).
-    fn core_for(&self, req: &EngineRequest, member: &str) -> CoreRequest {
+    /// The strip outcome for this member: the first member is the provider
+    /// that issued the request's provider-bound state, so it is never
+    /// stripped or refused; every failover target is a distinct provider
+    /// (pool members reject duplicates), so it gets the stripped core — or a
+    /// refusal naming the state that cannot move (plan 04 step 10).
+    fn strip_for(&self, req: &EngineRequest, member: &str) -> Result<StripOutcome, EngineError> {
         match &self.first_member {
             Some(first) if first != member => strip_provider_bound_state(&req.core),
-            _ => req.core.clone(),
+            _ => Ok(StripOutcome {
+                core: req.core.clone(),
+                changed: false,
+            }),
         }
     }
 }
@@ -594,6 +825,46 @@ fn ladder_deadline(inner: &EngineInner, plan: &RoutePlan, start: Instant) -> Opt
     match (route_deadline, config_deadline) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (some, None) | (None, some) => some,
+    }
+}
+
+/// Bounds one in-flight attempt by the ladder's total deadline (plan 04
+/// step 3, fix brief 04-2): the transport's per-attempt `first_byte`/`idle`
+/// budgets do not know the ladder, so a slow upstream could otherwise run
+/// one attempt past `total_timeout`. The elapsed deadline is a transient
+/// [`EngineError::UpstreamTimeout`] that flows through the ladder's failure
+/// path; without a deadline the future runs unbounded.
+async fn within_deadline<T>(
+    deadline: Option<Instant>,
+    fut: impl Future<Output = T>,
+) -> Result<T, EngineError> {
+    // Boxed so the attempt's transport future stays off the ladder's own
+    // future, which the `large_futures` lint and the spawned task stack both
+    // hold to a modest size.
+    let fut = Box::pin(fut);
+    match deadline {
+        Some(deadline) => {
+            let outcome =
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), fut).await;
+            match outcome {
+                Ok(output) => Ok(output),
+                // `Elapsed` carries no cause: the deadline itself is the fact
+                // the client needs.
+                Err(_) => Err(EngineError::UpstreamTimeout(
+                    "retry ladder deadline exceeded during the attempt".to_owned(),
+                )),
+            }
+        }
+        None => Ok(fut.await),
+    }
+}
+
+/// Resolves when the ladder's total deadline passes; never resolves without
+/// one (plan 04 step 3).
+async fn ladder_deadline_elapsed(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+        None => std::future::pending::<()>().await,
     }
 }
 
@@ -837,9 +1108,11 @@ async fn record_attempt_failure(
     error: &EngineError,
     attempt_start: Instant,
 ) {
+    let upstream_model = ladder.member_model(member);
     tracing::debug!(
         route = %ladder.plan.route,
         member = %member,
+        upstream_model = %upstream_model,
         error = %error,
         "upstream attempt failed"
     );
@@ -852,7 +1125,7 @@ async fn record_attempt_failure(
             seq: ladder.seq - 1,
             route: &ladder.plan.route,
             provider: member,
-            model: &ladder.member_model(member),
+            model: &upstream_model,
             credential_id: ladder.current_credential.as_deref(),
             outcome: AttemptOutcome::Failed,
             error: Some(error),
@@ -910,7 +1183,7 @@ pub(crate) async fn execute(
     let mut req = req;
     let outcome = match run_request_guards(&inner, &mut req).await {
         Ok(()) => run_once(&inner, &req).await,
-        Err(error) => Err(error),
+        Err(refusal) => Err(refuse_after_reservation(&inner, &req, refusal, false).await),
     };
     match outcome {
         Ok(response) => Ok(response),
@@ -929,10 +1202,10 @@ pub(crate) async fn execute(
     }
 }
 
-/// The pre-call guards for non-streaming and streaming alike, once per
-/// request and before anything is answered or reserved: guard by guard in
-/// order, each inspecting what the guards before it left, then rewriting.
-/// With no guards configured this is a no-op.
+/// The pre-call guards (slot 7 by number, run before slot 3), once per
+/// request and before anything is replayed, looked up, joined or reserved:
+/// guard by guard in order, each inspecting the request as those before it
+/// left it and then rewriting it. With no guards configured this is a no-op.
 async fn run_request_guards(
     inner: &Arc<EngineInner>,
     req: &mut EngineRequest,
@@ -946,27 +1219,65 @@ async fn run_request_guards(
         .guards
         .iter()
         .any(|guard| guard.may_transform_request());
-    let before = if rewrites {
-        serde_json::to_vec(&req.core).ok()
-    } else {
-        None
-    };
+    let rendered = |core: &CoreRequest| serde_json::to_vec(core).ok();
+    let before = rewrites.then(|| rendered(&req.core));
     for guard in &inner.guards {
         if let GuardDecision::Reject(message) = guard.inspect_request(&req.core).await? {
             return Err(EngineError::InvalidRequest(message));
         }
         guard.transform_request(&mut req.core).await?;
     }
-    if rewrites {
-        let after = serde_json::to_vec(&req.core).ok();
-        match (before, after) {
-            (Some(before), Some(after)) if before == after => {}
-            // Rewritten, or it does not render: the client's raw bytes are no
-            // longer the truth, so the same-format passthrough must not go on.
-            _ => req.inbound.wire.force_core_encode = true,
-        }
+    let after = rewrites.then(|| rendered(&req.core));
+    match (before, after) {
+        (None, None) => {}
+        (Some(before), Some(after)) if before == after => {}
+        // Rewritten, or it does not render: the client's raw bytes are no
+        // longer the truth, so the same-format passthrough must not go on.
+        _ => req.inbound.wire.force_core_encode = true,
     }
     Ok(())
+}
+
+/// A pre-call guard's `refusal` of `req` goes through slot 6 first, so it
+/// counts toward rpm/rpd, streaming and non-streaming alike (fix brief
+/// 03-2). An admission refusal is the answer instead when the allowlist, the
+/// preflight or the budget refuses too; a granted reservation is settled as
+/// failed with nothing charged. Nothing is replayed, looked up or joined on
+/// the way, and the caller records the failure row.
+async fn refuse_after_reservation(
+    inner: &Arc<EngineInner>,
+    req: &EngineRequest,
+    refusal: EngineError,
+    streaming: bool,
+) -> EngineError {
+    let reserved = async {
+        let plan = resolve_plan(inner, req).await?;
+        let judged = first_member_and_model(inner, &plan).await;
+        authorize_step(inner, req, judged).await?;
+        let estimated_input_tokens =
+            crate::preflight::estimate_input_tokens(&inner.counter, &req.core);
+        let order = crate::ordering::candidate_order(
+            inner,
+            session_id_of(req).as_deref(),
+            &plan,
+            crate::ordering::TokenEstimate::new(
+                estimated_input_tokens,
+                max_output_tokens(&req.core),
+            ),
+            OffsetDateTime::now_utc(),
+            streaming,
+        )
+        .await;
+        admit(inner, req, &plan, &order, estimated_input_tokens, judged).await
+    }
+    .await;
+    match reserved {
+        Ok(ticket) => {
+            settle(inner, &ticket, false, None, None);
+            refusal
+        }
+        Err(error) => error,
+    }
 }
 
 async fn resolve_plan(
@@ -1070,7 +1381,7 @@ fn record_served_copy(
         }));
 }
 
-/// One non-streaming request pass (slots 3-13). A single-flight follower
+/// One non-streaming request pass (slots 2-13). A single-flight follower
 /// whose leader vanished without publishing (its handler future dropped on a
 /// client disconnect, or a panic) re-executes the request itself once: the
 /// leader's disappearance must not answer the follower with an internal
@@ -1107,6 +1418,12 @@ async fn run_once_attempt(
 ) -> Result<EngineResponse, EngineError> {
     // Slot 3: resolve the route to a plan (one candidate, or a pool's).
     let plan = resolve_plan(inner, req).await?;
+    // Slot 2: the per-key allowlist verdict. It needs the plan's first
+    // member, so it follows slot 3 — and precedes slots 4 and 5, so a key
+    // restricted since an answer was stored for it is refused, not served
+    // that answer. `execute` records the failure row for this error.
+    let judged = first_member_and_model(inner, &plan).await;
+    authorize_step(inner, req, judged).await?;
     let first_model = plan
         .candidates
         .first()
@@ -1223,7 +1540,7 @@ async fn run_once_attempt(
         }
     }
 
-    // Slots 6 and 8: preflight, then one reservation for the whole ladder;
+    // Slot 6: preflight, then one reservation for the whole ladder;
     // settlement happens exactly once at the end. A failure that the
     // provider still billed (a guard-rejected response) charges its usage.
     // An admission refusal reaches the followers as itself (402/429/…), not
@@ -1243,7 +1560,7 @@ async fn run_once_attempt(
         false,
     )
     .await;
-    let ticket = match admit(inner, req, &plan, &order, estimated_input_tokens).await {
+    let ticket = match admit(inner, req, &plan, &order, estimated_input_tokens, judged).await {
         Ok(ticket) => ticket,
         Err(error) => {
             if let Some(lead) = lead {
@@ -1293,7 +1610,7 @@ async fn run_once_attempt(
     }
 }
 
-/// Slots 7-13 of the non-streaming lifecycle against a reserved ticket: the
+/// The non-streaming lifecycle from slot 9, against a reserved ticket: the
 /// attempt loop (plan 04 steps 1-5), walking `order` — the candidate order
 /// the reservation was made against. The success path settles the ticket;
 /// every failure propagates to [`run_once`], which settles it as failed
@@ -1346,6 +1663,16 @@ async fn run_ladder_once(
         if ladder.first_member.is_none() {
             ladder.first_member = Some(member.clone());
         }
+        // Provider-bound state this member cannot honour: skip the candidate
+        // and keep the ladder going; the refusal becomes the ladder's last
+        // error when no member remains (plan 04 step 10, fix brief 04-1).
+        let strip = match ladder.strip_for(req, &member) {
+            Ok(strip) => strip,
+            Err(refusal) => {
+                last_error = Some(refusal);
+                continue 'ladder;
+            }
+        };
         // Pool credential ids are positional (`key-<i>`): an id that failed
         // against the previous member names a different secret here, so the
         // avoid hint lives and dies with one member's attempts.
@@ -1368,25 +1695,43 @@ async fn run_ladder_once(
                 req.inbound.auth.as_ref(),
             )
             .await?;
+            tracing::debug!(
+                request_id = %req.request_id,
+                provider = %attempt.target.provider_name,
+                requested_model = %attempt.target.requested_model,
+                upstream_model = %attempt.target.upstream_model,
+                "dispatching upstream attempt"
+            );
             ladder.current_credential = attempt.credential_id.clone();
             avoid_credential = attempt.credential_id.clone();
 
-            let core_for_member = ladder.core_for(req, &member);
             let mut wire: ClientWireRequest = req.inbound.wire.clone();
             wire.forwarded_headers = select_forwarded_headers(
                 &req.inbound.headers,
                 &attempt.target.forward_inbound_headers,
             );
+            // The strip removed provider-bound state: the client's raw bytes
+            // are no longer the truth for this member, so the adapter must
+            // re-encode from the stripped core instead of passing the raw
+            // body through. When nothing was stripped, keep the passthrough
+            // (byte-for-byte fidelity on the happy path).
+            if strip.changed {
+                wire.force_core_encode = true;
+            }
             let proxy_req: ProxyRequest = attempt
                 .adapter
-                .encode_request(&core_for_member, &attempt.target, &wire)
+                .encode_request(&strip.core, &attempt.target, &wire)
                 .map_err(map_encode_error)?;
 
-            let sent = inner.transport.client_for(&member).send(proxy_req).await;
+            let sent = within_deadline(
+                ladder.deadline,
+                inner.transport.client_for(&member).send(proxy_req),
+            )
+            .await;
 
             let response_bytes = match sent {
-                Ok(bytes) => bytes,
-                Err(error) => {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(error)) => {
                     let engine_error = map_provider_error(&error, attempt.passthrough);
                     last_error = Some(engine_error.clone());
                     record_attempt_failure(inner, &ladder, &member, &engine_error, attempt_start)
@@ -1417,6 +1762,16 @@ async fn run_ladder_once(
                         tokio::time::sleep(wait).await;
                         continue;
                     }
+                    continue 'ladder;
+                }
+                Err(engine_error) => {
+                    // The ladder deadline consumed the attempt mid-flight:
+                    // the row is written through the same failure path, then
+                    // the loop's deadline check ends the ladder — no further
+                    // attempt can fit (fix brief 04-2).
+                    last_error = Some(engine_error.clone());
+                    record_attempt_failure(inner, &ladder, &member, &engine_error, attempt_start)
+                        .await;
                     continue 'ladder;
                 }
             };
@@ -1450,15 +1805,31 @@ async fn run_ladder_once(
             let cost = billed_cost(&core_resp.usage, pricing.as_ref());
 
             // Slot 11: post-call guards. A guard rejection is proxy policy,
-            // not an upstream fault: no retry, no failover — but the
-            // provider billed this attempt, so its usage still reaches
-            // settlement (plan 05 step 6).
+            // not an upstream fault: no retry, no failover, no cooldown and
+            // no credential penalty — but the provider called and billed
+            // this attempt, so its row is a Failed one (plan 04 step 1, fix
+            // brief 04-6) and its usage still reaches settlement (plan 05
+            // step 6).
             for guard in &inner.guards {
                 let error = match guard.inspect_response(&core_resp).await {
                     Ok(GuardDecision::Allow) => continue,
                     Ok(GuardDecision::Reject(message)) => EngineError::InvalidRequest(message),
                     Err(error) => error,
                 };
+                emit_attempt(
+                    inner,
+                    &AttemptRecord {
+                        request_id: &req.request_id,
+                        seq: ladder.seq - 1,
+                        route: &ladder.plan.route,
+                        provider: &member,
+                        model: &attempt.target.upstream_model,
+                        credential_id: attempt.credential_id.as_deref(),
+                        outcome: AttemptOutcome::Failed,
+                        error: Some(&error),
+                        latency: attempt_start.elapsed(),
+                    },
+                );
                 return Err(LadderFailure {
                     error,
                     usage: Some(core_resp.usage.clone()),
@@ -1471,7 +1842,25 @@ async fn run_ladder_once(
             let content_before_guards =
                 (!inner.guards.is_empty()).then(|| core_resp.content.clone());
             for guard in &inner.guards {
-                guard.transform_response(&mut core_resp).await?;
+                if let Err(error) = guard.transform_response(&mut core_resp).await {
+                    // Same billed-attempt rule as the `inspect_response`
+                    // rejection above (fix brief 04-6).
+                    emit_attempt(
+                        inner,
+                        &AttemptRecord {
+                            request_id: &req.request_id,
+                            seq: ladder.seq - 1,
+                            route: &ladder.plan.route,
+                            provider: &member,
+                            model: &attempt.target.upstream_model,
+                            credential_id: attempt.credential_id.as_deref(),
+                            outcome: AttemptOutcome::Failed,
+                            error: Some(&error),
+                            latency: attempt_start.elapsed(),
+                        },
+                    );
+                    return Err(error.into());
+                }
             }
             let guards_rewrote_response =
                 content_before_guards.is_some_and(|before| before != core_resp.content);
@@ -1609,14 +1998,20 @@ type ByteStream = std::pin::Pin<
 /// internal error for a request it never ran.
 pub(crate) async fn execute_stream(
     inner: Arc<EngineInner>,
-    mut req: EngineRequest,
+    req: EngineRequest,
 ) -> Result<EngineStream, EngineError> {
     let start = req.start;
     crate::validate_provider_name(&req.provider_name)?;
     inner.metrics.record_request(true);
 
     emit_request_received(&inner, &req, true);
-    if let Err(error) = run_request_guards(&inner, &mut req).await {
+
+    // The pre-call guards run here, once per request and before any share
+    // is joined: a joiner is refused by its own guard, so a refused request
+    // never starts or follows a flight.
+    let mut req = req;
+    if let Err(refusal) = run_request_guards(&inner, &mut req).await {
+        let error = refuse_after_reservation(&inner, &req, refusal, true).await;
         emit_response_failed(
             &inner,
             &req.request_id,
@@ -1669,6 +2064,21 @@ async fn execute_stream_attempt(
 ) -> Result<EngineStream, EngineError> {
     // Slot 3: the route plan.
     let plan = resolve_plan(&inner, &req).await?;
+    // Slot 2: the per-key allowlist verdict, ahead of the idempotency
+    // replay and the stream shares — the same rule the non-streaming path
+    // follows. No lead exists yet, so there is nothing to publish.
+    let judged = first_member_and_model(&inner, &plan).await;
+    if let Err(error) = authorize_step(&inner, &req, judged).await {
+        emit_response_failed(
+            &inner,
+            &req.request_id,
+            Some(&req.provider_name),
+            Some(&req.core.model),
+            &error,
+            start,
+        );
+        return Err(error);
+    }
     let first_model = plan
         .candidates
         .first()
@@ -1734,10 +2144,10 @@ async fn execute_stream_attempt(
                     "stream single-flight join"
                 );
                 // The joiner waits for the leader's first-byte outcome before
-                // it answers: a leader that fails before committing (guards,
-                // admission, a pre-stream upstream error) fails the joiner
-                // with that same error, not with a 200 whose stream then ends
-                // in a generic in-band failure.
+                // it answers: a leader that fails before committing (admission,
+                // a pre-stream upstream error) fails the joiner with that same
+                // error, not with a 200 whose stream then ends in a generic
+                // in-band failure.
                 if let Err(error) = share.committed().await {
                     if !is_stream_leader_lost(&error) {
                         emit_response_failed(
@@ -1769,7 +2179,7 @@ async fn execute_stream_attempt(
         }
     }
 
-    // Slots 6 and 8: preflight, then one reservation for the whole ladder.
+    // Slot 6: preflight, then one reservation for the whole ladder.
     // An admission refusal reaches the joiners as itself (402/429/…), not
     // through the lead drop backstop's internal error — same rule as the
     // non-streaming path.
@@ -1786,7 +2196,7 @@ async fn execute_stream_attempt(
         true,
     )
     .await;
-    let ticket = match admit(&inner, &req, &plan, &order, estimated_input_tokens).await {
+    let ticket = match admit(&inner, &req, &plan, &order, estimated_input_tokens, judged).await {
         Ok(ticket) => ticket,
         Err(error) => {
             emit_response_failed(
@@ -2069,37 +2479,30 @@ fn record_stream_success(inner: &EngineInner, ctx: &StreamContext) {
 fn record_client_cancelled(inner: &EngineInner, ctx: &StreamContext) {
     inner
         .usage
-        .record(&ProxyEvent::ResponseFailed(ResponseFailed {
-            request_id: ctx.request_id.clone(),
-            timestamp: time::OffsetDateTime::now_utc(),
-            provider: Some(ctx.provider_name.clone()),
-            model: Some(ctx.ledger_model()),
-            error_kind: "ClientCancelled".to_owned(),
-            message: "client disconnected before the stream completed".to_owned(),
-            http_status: 200,
-            latency_ms: ctx
-                .start
-                .elapsed()
-                .as_millis()
-                .try_into()
-                .unwrap_or(u64::MAX),
-        }));
+        .record(&ProxyEvent::ResponseFailed(ResponseFailed::new(
+            &ctx.request_id,
+            Some(&ctx.provider_name),
+            Some(&ctx.ledger_model()),
+            "ClientCancelled",
+            "client disconnected before the stream completed",
+            200,
+            Some(ctx.start),
+        )));
 }
 
 fn record_client_cancelled_no_ctx(inner: &EngineInner, request_id: &str) {
     inner.metrics.record_client_cancel();
     inner
         .usage
-        .record(&ProxyEvent::ResponseFailed(ResponseFailed {
-            request_id: request_id.to_owned(),
-            timestamp: time::OffsetDateTime::now_utc(),
-            provider: None,
-            model: None,
-            error_kind: "ClientCancelled".to_owned(),
-            message: "client disconnected before the stream completed".to_owned(),
-            http_status: 200,
-            latency_ms: 0,
-        }));
+        .record(&ProxyEvent::ResponseFailed(ResponseFailed::new(
+            request_id,
+            None,
+            None,
+            "ClientCancelled",
+            "client disconnected before the stream completed",
+            200,
+            None,
+        )));
 }
 
 /// The sanitized message of a `CoreEvent::Error`, for ledger rows.
@@ -2183,7 +2586,7 @@ fn build_core_event_stream(
                 last_error: None,
                 lead,
                 idempotency,
-                last_usage: None,
+                last_billed: None,
             };
             let order = stream.ladder.order.clone();
             let io = StreamIo {
@@ -2296,6 +2699,21 @@ async fn commit_and_stream(
         capture_lifecycle(&mut committed.ctx, core_event);
     }
     if let Some(error) = vet_prefix(inner, &head).await {
+        // A guard rejection is proxy policy, not an upstream fault: no
+        // failover, no cooldown, no credential penalty — but the upstream
+        // streamed a billed prefix, so the attempt's failed row exists even
+        // though it never committed as `Streaming` (fix brief 04-6).
+        record_failed_attempt(
+            inner,
+            &req.request_id,
+            ladder.seq - 1,
+            &ladder.plan.route,
+            &member,
+            &committed.ctx.upstream_model,
+            ladder.current_credential.as_deref(),
+            &error,
+            attempt_start.elapsed(),
+        );
         inner.metrics.record_failure();
         signal_pre_stream_error(inner, stream, error.clone());
         committed.ctx.settle(inner, false);
@@ -2408,6 +2826,16 @@ async fn stream_attempt(
     if stream.ladder.first_member.is_none() {
         stream.ladder.first_member = Some(member.clone());
     }
+    // Provider-bound state this member cannot honour: keep the ladder going;
+    // when no member remains the refusal surfaces through `stop_with` (plan
+    // 04 step 10, fix brief 04-1).
+    let strip = match stream.ladder.strip_for(req, &member) {
+        Ok(strip) => strip,
+        Err(refusal) => {
+            stream.last_error = Some(refusal);
+            return true;
+        }
+    };
     // Same boundary rule as the non-streaming ladder: `current_credential`
     // doubles as the avoid hint, and a positional id from another member
     // must not skip this member's key at the same index. It is re-set right
@@ -2441,48 +2869,59 @@ async fn stream_attempt(
                 return false;
             }
         };
+        tracing::debug!(
+            request_id = %req.request_id,
+            provider = %attempt.target.provider_name,
+            requested_model = %attempt.target.requested_model,
+            upstream_model = %attempt.target.upstream_model,
+            "dispatching upstream attempt"
+        );
         stream.ladder.current_credential = attempt.credential_id.clone();
 
-        let core_for_member = stream.ladder.core_for(req, &member);
         let mut wire: ClientWireRequest = req.inbound.wire.clone();
         wire.forwarded_headers = select_forwarded_headers(
             &req.inbound.headers,
             &attempt.target.forward_inbound_headers,
         );
-        let proxy_req =
-            match attempt
-                .adapter
-                .encode_request(&core_for_member, &attempt.target, &wire)
-            {
-                Ok(proxy_req) => proxy_req,
-                Err(error) => {
-                    let engine_error = map_encode_error(error);
-                    record_failed_attempt(
-                        inner,
-                        &stream.ladder.request_id,
-                        stream.ladder.seq - 1,
-                        &stream.ladder.plan.route,
-                        &member,
-                        &stream.ladder.member_model(&member),
-                        stream.ladder.current_credential.as_deref(),
-                        &engine_error,
-                        attempt_start.elapsed(),
-                    );
-                    stop_with(inner, stream, engine_error, false).await;
-                    return false;
-                }
-            };
-
-        let sent = inner
-            .transport
-            .client_for(&member)
-            .send_stream(proxy_req)
-            .await;
-        let byte_stream = match sent {
-            Ok(byte_stream) => byte_stream,
+        // Same rule as the non-streaming ladder: a strip that removed
+        // provider-bound state forces the adapter to re-encode from the
+        // stripped core; an unchanged strip keeps the raw-body passthrough.
+        if strip.changed {
+            wire.force_core_encode = true;
+        }
+        let proxy_req = match attempt
+            .adapter
+            .encode_request(&strip.core, &attempt.target, &wire)
+        {
+            Ok(proxy_req) => proxy_req,
             Err(error) => {
+                let engine_error = map_encode_error(error);
+                record_failed_attempt(
+                    inner,
+                    &stream.ladder.request_id,
+                    stream.ladder.seq - 1,
+                    &stream.ladder.plan.route,
+                    &member,
+                    &stream.ladder.member_model(&member),
+                    stream.ladder.current_credential.as_deref(),
+                    &engine_error,
+                    attempt_start.elapsed(),
+                );
+                stop_with(inner, stream, engine_error, false).await;
+                return false;
+            }
+        };
+
+        let sent = within_deadline(
+            stream.ladder.deadline,
+            inner.transport.client_for(&member).send_stream(proxy_req),
+        )
+        .await;
+        let byte_stream = match sent {
+            Ok(Ok(byte_stream)) => byte_stream,
+            Ok(Err(error)) => {
                 let engine_error = map_provider_error(&error, attempt.passthrough);
-                let next = pre_commit_failure(
+                match pre_commit_failure(
                     inner,
                     stream,
                     &member,
@@ -2490,12 +2929,33 @@ async fn stream_attempt(
                     attempt_start,
                     attempt_in_member,
                 )
-                .await;
-                match next {
+                .await
+                {
                     FailureMove::Retry => continue,
                     FailureMove::Stop => return false,
                     FailureMove::NextMember => break,
                 }
+            }
+            Err(engine_error) => {
+                // Same rule as the non-streaming ladder (fix brief 04-2): the
+                // deadline that ran out mid-attempt still writes its row
+                // through the failure path, then the loop's deadline check
+                // ends the ladder.
+                if matches!(
+                    pre_commit_failure(
+                        inner,
+                        stream,
+                        &member,
+                        &engine_error,
+                        attempt_start,
+                        attempt_in_member,
+                    )
+                    .await,
+                    FailureMove::Stop
+                ) {
+                    return false;
+                }
+                continue;
             }
         };
 
@@ -2548,10 +3008,14 @@ struct StreamLadder {
     /// The idempotency claim (plan 06 step 3): completed with the collected
     /// events on a clean end.
     idempotency: Option<IdempotencyClaim>,
-    /// The last provider-reported usage a failed pre-commit prefix carried:
-    /// what settlement charges when every attempt fails and the task stops
-    /// (the provider billed those tokens; settlement must not drop them).
-    last_usage: Option<Usage>,
+    /// The last provider-reported usage a failed pre-commit prefix carried,
+    /// with the cost it was billed at the reporting attempt's pricing: what
+    /// settlement charges when every attempt fails and the task stops (the
+    /// provider billed those tokens; settlement must not drop them). The
+    /// latest report wins and a report-less attempt never erases one that
+    /// had it; an earlier failed attempt's billed prefix is superseded and
+    /// not charged — the serving attempt's usage is charged at success.
+    last_billed: Option<(Usage, Option<Cost>)>,
 }
 
 /// How a committed or abandoned stream attempt ended, for the single-flight
@@ -2679,13 +3143,20 @@ fn prefix_usage(pending: &[CoreEvent]) -> Option<Usage> {
     })
 }
 
-/// Stashes a failing prefix's reported usage on the ladder, so the failure
-/// funnel's settles (and `stop_with`, when every attempt fails) charge what
-/// the provider billed. A later attempt's report supersedes an earlier
-/// one's; a report-less attempt never erases one that had it.
-fn stash_prefix_usage(stream_ladder: &mut StreamLadder, pending: &[CoreEvent]) {
+/// Stashes a failing prefix's reported usage and its billed cost on the
+/// ladder, so the failure funnel's settles (and `stop_with`, when every
+/// attempt fails) charge what the provider billed. The cost is priced at the
+/// reporting attempt's own pricing (`ctx.pricing`), not whichever member the
+/// ladder is on when it settles. A later attempt's report supersedes an
+/// earlier one's; a report-less attempt never erases one that had it.
+fn stash_prefix_usage(
+    stream_ladder: &mut StreamLadder,
+    pending: &[CoreEvent],
+    pricing: Option<&ModelPricing>,
+) {
     if let Some(usage) = prefix_usage(pending) {
-        stream_ladder.last_usage = Some(usage);
+        let cost = billed_cost(&usage, pricing);
+        stream_ladder.last_billed = Some((usage, cost));
     }
 }
 
@@ -2718,8 +3189,14 @@ async fn stop_with(
     };
     inner.metrics.record_failure();
     signal_pre_stream_error(inner, stream, final_error.clone());
-    let usage = stream.last_usage.take();
-    settle(inner, &stream.ticket, false, usage.as_ref(), None);
+    let last_billed = stream.last_billed.take();
+    settle(
+        inner,
+        &stream.ticket,
+        false,
+        last_billed.as_ref().map(|(usage, _)| usage),
+        last_billed.as_ref().and_then(|(_, cost)| cost.as_ref()),
+    );
     // Joiners receive the same failure — a pre-commit failure reaches them
     // as their own first-byte error; the idempotency claim drops with the
     // task, releasing the key (failures are not stored).
@@ -2784,6 +3261,7 @@ async fn buffer_pre_commit(
     ctx.share = stream_ladder.lead.as_ref().map(StreamLead::share);
     ctx.affinity = ladder.plan.affinity.clone();
     ctx.session_id = ladder.session_id.clone();
+    let ladder_deadline = ladder.deadline;
     let hold_deadline =
         (!hold.is_zero()).then(|| tokio::time::Instant::from_std(Instant::now() + hold));
     let mut pending: Vec<CoreEvent> = Vec::new();
@@ -2816,12 +3294,31 @@ async fn buffer_pre_commit(
                 // upstream stays silent; errors from here on are in-band.
                 return PreCommit::Committed(Box::new(CommittedStream { ctx, stream, head: pending }));
             }
+            _ = ladder_deadline_elapsed(ladder_deadline), if pending.is_empty() => {
+                // The ladder's total deadline ran out while the attempt sat
+                // waiting for its first event (fix brief 04-2): the same
+                // pre-commit failure path records the row, and the attempt
+                // loop's deadline check ends the ladder. After commit the
+                // stream is bounded by `idle`, not `total`.
+                let error = EngineError::UpstreamTimeout(
+                    "retry ladder deadline exceeded during the attempt".to_owned(),
+                );
+                return failure_or_retry(
+                    inner,
+                    stream_ladder,
+                    member,
+                    &error,
+                    attempt_start,
+                    attempt_in_member,
+                )
+                .await;
+            }
             chunk = stream.next() => match chunk {
                 Some(Ok(bytes)) => {
                     if decode_chunk(&mut ctx, &bytes, &mut pending).is_err() {
                         // Framing/decode garbage: the ladder classifies it.
                         // The frames decoded before the garbage still billed.
-                        stash_prefix_usage(stream_ladder, &pending);
+                        stash_prefix_usage(stream_ladder, &pending, ctx.pricing.as_ref());
                         let error = EngineError::ProviderDecode(
                             "provider decode error before the first event".to_owned(),
                         );
@@ -2831,14 +3328,14 @@ async fn buffer_pre_commit(
                         continue;
                     }
                     if let Some(error) = leading_stream_error(&pending) {
-                        stash_prefix_usage(stream_ladder, &pending);
+                        stash_prefix_usage(stream_ladder, &pending, ctx.pricing.as_ref());
                         return failure_or_retry(inner, stream_ladder, member, &error, attempt_start, attempt_in_member).await;
                     }
                     return PreCommit::Committed(Box::new(CommittedStream { ctx, stream, head: pending }));
                 }
                 Some(Err(e)) => {
                     let error = map_provider_error(&e, ctx.passthrough_auth);
-                    stash_prefix_usage(stream_ladder, &pending);
+                    stash_prefix_usage(stream_ladder, &pending, ctx.pricing.as_ref());
                     return failure_or_retry(inner, stream_ladder, member, &error, attempt_start, attempt_in_member).await;
                 }
                 None => {
@@ -2885,8 +3382,9 @@ async fn failure_or_retry(
 /// record it (row, cooldowns, feedback) and decide the next move. `Stop`
 /// when the task must return — the terminal and exhausted cases signal the
 /// caller and settle here. The settles charge the prefix usage the caller
-/// stashed on the ladder (a retried attempt may report its own; the last
-/// reported one is what settlement charges).
+/// stashed on the ladder, at the pricing of the attempt that reported it (a
+/// retried attempt may report its own; the last reported one is what
+/// settlement charges).
 async fn pre_commit_failure(
     inner: &Arc<EngineInner>,
     stream: &mut StreamLadder,
@@ -2909,8 +3407,11 @@ async fn pre_commit_failure(
                 inner,
                 &stream.ticket,
                 false,
-                stream.last_usage.as_ref(),
-                None,
+                stream.last_billed.as_ref().map(|(usage, _)| usage),
+                stream
+                    .last_billed
+                    .as_ref()
+                    .and_then(|(_, cost)| cost.as_ref()),
             );
             stream.finish_stream(StreamEnd::Failed(final_error));
             FailureMove::Stop
@@ -2953,8 +3454,11 @@ async fn pre_commit_failure(
                         inner,
                         &stream.ticket,
                         false,
-                        stream.last_usage.as_ref(),
-                        None,
+                        stream.last_billed.as_ref().map(|(usage, _)| usage),
+                        stream
+                            .last_billed
+                            .as_ref()
+                            .and_then(|(_, cost)| cost.as_ref()),
                     );
                     stream.finish_stream(StreamEnd::Failed(final_error));
                     FailureMove::Stop
@@ -3334,21 +3838,15 @@ impl StreamReplay {
         self.inner.metrics.record_failure();
         self.inner
             .usage
-            .record(&ProxyEvent::ResponseFailed(ResponseFailed {
-                request_id: self.request_id.clone(),
-                timestamp: time::OffsetDateTime::now_utc(),
-                provider: Some(self.provider.clone()),
-                model: Some(self.model.clone()),
-                error_kind: kind.to_owned(),
-                message: message.to_owned(),
-                http_status: 200,
-                latency_ms: self
-                    .start
-                    .elapsed()
-                    .as_millis()
-                    .try_into()
-                    .unwrap_or(u64::MAX),
-            }));
+            .record(&ProxyEvent::ResponseFailed(ResponseFailed::new(
+                &self.request_id,
+                Some(&self.provider),
+                Some(&self.model),
+                kind,
+                message,
+                200,
+                Some(self.start),
+            )));
     }
 
     fn record_cancelled(&mut self) {
@@ -3359,21 +3857,15 @@ impl StreamReplay {
         self.inner.metrics.record_client_cancel();
         self.inner
             .usage
-            .record(&ProxyEvent::ResponseFailed(ResponseFailed {
-                request_id: self.request_id.clone(),
-                timestamp: time::OffsetDateTime::now_utc(),
-                provider: Some(self.provider.clone()),
-                model: Some(self.model.clone()),
-                error_kind: "ClientCancelled".to_owned(),
-                message: "client disconnected before the stream completed".to_owned(),
-                http_status: 200,
-                latency_ms: self
-                    .start
-                    .elapsed()
-                    .as_millis()
-                    .try_into()
-                    .unwrap_or(u64::MAX),
-            }));
+            .record(&ProxyEvent::ResponseFailed(ResponseFailed::new(
+                &self.request_id,
+                Some(&self.provider),
+                Some(&self.model),
+                "ClientCancelled",
+                "client disconnected before the stream completed",
+                200,
+                Some(self.start),
+            )));
     }
 }
 
@@ -3714,5 +4206,49 @@ mod tests {
                 "a report with no split is priced whole, whatever the 1-hour price"
             );
         }
+    }
+
+    #[test]
+    fn strip_removes_provider_hints_but_keeps_stream_options() {
+        use llm_proxy_protocol::core::{ProviderHints, SamplingOptions};
+        let mut raw = serde_json::Map::new();
+        raw.insert(
+            "stream_options".to_owned(),
+            serde_json::json!({"include_usage": true}),
+        );
+        raw.insert(
+            "anthropic_beta".to_owned(),
+            serde_json::json!("prompt-caching-2024"),
+        );
+        let core = CoreRequest {
+            model: ModelRef {
+                requested: "m".to_owned(),
+                upstream: None,
+            },
+            system: Vec::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            sampling: SamplingOptions::default(),
+            stream: false,
+            metadata: Default::default(),
+            provider_hints: ProviderHints { raw },
+        };
+
+        let outcome = strip_provider_bound_state(&core).expect("a hints-only strip never refuses");
+        assert!(outcome.changed, "dropping provider-bound hints is a change");
+        assert_eq!(
+            outcome.core.provider_hints.raw.get("stream_options"),
+            Some(&serde_json::json!({"include_usage": true})),
+            "the dialect-neutral hint survives the failover"
+        );
+        assert!(
+            !outcome
+                .core
+                .provider_hints
+                .raw
+                .contains_key("anthropic_beta"),
+            "provider-bound hints do not cross the failover"
+        );
     }
 }

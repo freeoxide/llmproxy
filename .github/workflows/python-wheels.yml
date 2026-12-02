@@ -1,0 +1,250 @@
+name: Python wheels
+
+# Plan 10 item 10-10: every Python binding wheel and the sdist are built in
+# CI (the local dist/ artifacts are gitignored), then each OS wheel is
+# installed into a fresh venv and the full binding contract suite runs
+# against the installed package with no Rust toolchain in the job. The
+# release workflow (10-13) reuses this file through workflow_call.
+on:
+  pull_request:
+    paths:
+      - "bindings/python/**"
+      - "bindings/shared/**"
+      - "crates/**"
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: wheel (${{ matrix.os }} ${{ matrix.target }} ${{ matrix.manylinux }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # aarch64 Windows is deliberately absent: the plan marks it
+          # optional and it has not been built or install-tested. Add a
+          # windows-11-arm (or cross-compiled) leg only with that evidence.
+          - os: ubuntu-22.04
+            target: x86_64
+            manylinux: auto
+            artifact: wheels-ubuntu-22.04-x86_64-gnu
+          - os: ubuntu-22.04
+            target: aarch64
+            manylinux: auto # cross-compiled in the rust-cross manylinux container; no QEMU
+            artifact: wheels-ubuntu-22.04-aarch64-gnu
+          - os: ubuntu-22.04
+            target: x86_64
+            manylinux: musllinux_1_2
+            artifact: wheels-ubuntu-22.04-x86_64-musllinux_1_2
+          - os: windows-latest
+            target: x64
+            manylinux: auto # ignored off Linux
+            artifact: wheels-windows-latest-x64
+          - os: macos-15
+            target: universal2-apple-darwin
+            manylinux: auto # ignored off Linux
+            artifact: wheels-macos-15-universal2
+    steps:
+      - uses: actions/checkout@v4
+      # Serves only the wheel-tag check below; Linux builds run inside the
+      # manylinux container and never see this interpreter.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
+        env:
+          # ring's pregenerated aarch64 asm needs the arch macro during the
+          # manylinux cross build (briansmith/ring#1728); the container's
+          # assembler does not define it on its own.
+          CFLAGS_aarch64_unknown_linux_gnu: "-D__ARM_ARCH=8"
+        with:
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          args: --release --locked -o dist
+          manylinux: ${{ matrix.manylinux }}
+          rust-toolchain: "1.96.1"
+      - name: Fail unless every built wheel is an abi3 wheel
+        working-directory: bindings/python
+        shell: bash
+        run: |
+          python - <<'EOF'
+          import glob
+          import sys
+
+          wheels = sorted(glob.glob("dist/*.whl"))
+          if not wheels:
+              sys.exit("no wheel was built into dist/")
+          for wheel in wheels:
+              print(wheel)
+              if "abi3" not in wheel:
+                  sys.exit(f"wheel is not abi3: {wheel}")
+          EOF
+      - name: List the artifact names in the run summary
+        working-directory: bindings/python
+        shell: bash
+        run: |
+          {
+            echo "### wheels (${{ matrix.os }} / ${{ matrix.target }} / ${{ matrix.manylinux }})"
+            for f in dist/*; do
+              echo "- \`$(basename "$f")\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: bindings/python/dist
+          if-no-files-found: error
+
+  sdist:
+    name: sdist
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build the sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          command: sdist
+          args: --out dist
+          rust-toolchain: "1.96.1"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: bindings/python/dist
+          if-no-files-found: error
+
+  # The install matrix is the plan's acceptance proof: `import llm_proxy`
+  # from the wheel and the whole contract suite on Linux, Windows and macOS
+  # for Python 3.9 and 3.13. Nothing in this job installs Rust; the
+  # clean-install job below enforces that with an explicit no-cargo guard.
+  test-install:
+    name: install (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      # os has to be an original matrix key: an include entry made only of
+      # added keys merges into every combination, and each later entry
+      # overwrites the os the previous one added, leaving macOS-only legs.
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-15]
+        python-version: ["3.9", "3.13"]
+        include:
+          - os: ubuntu-22.04
+            artifact: wheels-ubuntu-22.04-x86_64-gnu
+          - os: windows-latest
+            artifact: wheels-windows-latest-x64
+          - os: macos-15
+            artifact: wheels-macos-15-universal2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+      - name: Install the wheel (no Rust toolchain) and run the contract suite
+        shell: bash
+        run: |
+          python -m venv .venv-install
+          if [ -x .venv-install/bin/python ]; then
+            PY=.venv-install/bin/python
+          else
+            PY=.venv-install/Scripts/python.exe
+          fi
+          # --no-index: llm-proxy can only come from the wheel built above.
+          # pytest is test-only tooling and comes from the package index; a
+          # single --no-index install of both would have nothing to resolve
+          # pytest from.
+          "$PY" -m pip install --no-index --find-links dist llm-proxy
+          "$PY" -m pip install pytest
+          "$PY" -m pytest bindings/python/tests -q
+
+  # Plan 10 item 10-12: the done-when "pip install works on each platform
+  # with no Rust toolchain" is enforced, not assumed. This job has no
+  # setup-rust step, removes every Rust toolchain the runner image ships,
+  # and fails if cargo/rustc/rustup stay resolvable, so a wheel that only
+  # works because Rust was in reach cannot pass here. --only-binary=:all:
+  # makes an sdist build (which would need Rust) fail the job instead of
+  # silently compiling, and --no-index keeps llm-proxy pinned to the wheel
+  # downloaded from the build job.
+  clean-install:
+    name: clean install, no Rust toolchain (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-15]
+        include:
+          - os: ubuntu-22.04
+            artifact: wheels-ubuntu-22.04-x86_64-gnu
+          - os: windows-latest
+            artifact: wheels-windows-latest-x64
+          - os: macos-15
+            artifact: wheels-macos-15-universal2
+    steps:
+      - name: Remove every Rust toolchain and fail if one stays resolvable
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          rm -rf "$HOME/.cargo" "$HOME/.rustup"
+          sudo rm -rf /usr/local/cargo /usr/local/rustup 2>/dev/null || true
+          sudo rm -f /usr/local/bin/rustc /usr/local/bin/cargo /usr/local/bin/rustup 2>/dev/null || true
+          # macos-15 images ship rustup through Homebrew
+          sudo rm -rf /opt/homebrew/opt/rustup 2>/dev/null || true
+          sudo rm -f /opt/homebrew/bin/cargo /opt/homebrew/bin/rustc /opt/homebrew/bin/rustup /opt/homebrew/bin/rustup-init 2>/dev/null || true
+          command -v cargo rustc rustup || true
+          ! command -v cargo && ! command -v rustc && ! command -v rustup
+      - name: Remove every Rust toolchain and fail if one stays resolvable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item -Recurse -Force "$env:USERPROFILE\.cargo","$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
+          if (Get-Command cargo,rustc -ErrorAction SilentlyContinue) { throw "cargo is still on PATH" }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist
+      - name: Install the wheel and run one no-network translate_request
+        shell: bash
+        run: |
+          python -m venv .venv-clean
+          if [ -x .venv-clean/bin/python ]; then
+            PY=.venv-clean/bin/python
+          else
+            PY=.venv-clean/Scripts/python.exe
+          fi
+          "$PY" -m pip install --no-index --only-binary=:all: --find-links dist llm-proxy
+          "$PY" -c "
+          import llm_proxy
+          proxy = llm_proxy.Proxy({'providers': [{
+              'name': 'x', 'api_key': 'k', 'auth_style': 'bearer',
+              'adapters': {'a': {'protocol': 'anthropic_messages',
+                                 'endpoint': 'http://127.0.0.1:9/v1/messages'}},
+              'routes': {'messages': 'a'},
+          }]})
+          out = proxy.translate_request(
+              {'model': 'claude-sonnet-4-5', 'max_tokens': 8,
+               'messages': [{'role': 'user', 'content': 'hi'}]},
+              'anthropic_messages', 'openai_chat_completions')
+          assert out and out['model'] == 'claude-sonnet-4-5', out
+          assert llm_proxy.__version__, 'empty llm_proxy.__version__'
+          print('llm_proxy', llm_proxy.__version__, '- installed from the wheel with no Rust toolchain')
+          "

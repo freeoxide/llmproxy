@@ -23,10 +23,36 @@
 //! direction is fail-closed — a concurrent admission may see a fuller
 //! window than it truly has and refuse — and no two admitted requests can
 //! both fit a budget that only fits one, because the check runs after the
-//! increments of both are visible. Leases that are never settled (a
-//! crashed replica) expire on a TTL, so the budget they held is released
-//! without operator action; a budget window takes a dead lease's hold back
-//! at its next check.
+//! increments of both are visible. A lease is a record plus one entry in
+//! a deadline sorted set (`{prefix}:leases`, score = deadline unix-ms).
+//! A replica that dies before settling never releases its own counters,
+//! so [`spawn_reaper`] runs on every replica: past the lease's deadline
+//! it releases exactly what settlement releases — once, claimed by the
+//! record's `DEL` reply count. The admit writes the index entry first and
+//! the record second, both before any counter moves: the hold a budget
+//! window takes is listed under its lease as it is taken, and a listed
+//! hold with no record reads as a dead lease's, which the next check
+//! gives back. A replica that dies mid-admission leaves a lease for the
+//! reaper at its deadline, and a refusal deletes its own. A replica on an
+//! older build writes TTL records with no index entry, which this reaper
+//! never sees; a budget window gives such a lease's holds back at the
+//! next check once its record has expired.
+//!
+//! Settlement is ordered, not transactional. An admission reads the
+//! reserved counter (the `INCR` reply) strictly before it reads `spent`,
+//! so a settle charges spend first and releases the reservation second:
+//! no interleaving of a settle and an admission can observe the
+//! reservation released while the charge is still missing — the one
+//! state that would let an admission under-count a request that is
+//! about to be billed. The other direction, a brief double count of
+//! `spent + reserved`, only makes the budget briefly stricter for the
+//! settle window, which is fail-closed. The token window makes its
+//! release and charge in one net `INCRBY`, so no dipped value exists at
+//! all, and so does a budget window's tokens counter when both land in
+//! the bucket the hold was taken in. Settle-vs-admit is covered by this
+//! ordering, not by a transaction. A settle claims its lease by the `DEL`
+//! reply count, so two concurrent settles of one lease release its
+//! counters exactly once.
 //!
 //! Money moves as integer micro-USD (`INCRBY`), never a float, matching
 //! the engine's money rule.
@@ -118,12 +144,12 @@ impl RedisStore {
     }
 }
 
-/// The persisted form of one reservation: everything settlement needs to
-/// release exactly what was reserved, stored under the lease id with a
-/// TTL so a crashed replica's reservation cannot hold a budget forever.
-/// A budget window's hold is also listed under the lease beside its
-/// counter, because the list outlives the record and is what tells a later
-/// check how much to give back.
+/// The persisted form of one reservation: everything settlement and the
+/// reaper need to release exactly what was reserved, stored under the
+/// lease id (no TTL — the deadline lives in the lease index and
+/// [`spawn_reaper`] enforces it). A budget window's hold is also listed
+/// under the lease beside its counter, because the list outlives the
+/// record and is what tells a later check how much to give back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LeaseRecord {
     caller: String,
@@ -185,8 +211,13 @@ mod window_name {
     }
 }
 
-/// How long an unsettled lease holds its reservation before expiring.
+/// How long an unsettled lease keeps its reservation before the reaper
+/// releases it (the crash bound).
 const LEASE_TTL: Duration = Duration::from_secs(3600);
+/// How often the reaper timer looks for leases past their deadline.
+const REAP_INTERVAL: Duration = Duration::from_secs(60);
+/// How many deadline-index entries one reaper pass takes at most.
+const REAP_BATCH: isize = 100;
 /// Counters for a calendar minute outlive the minute itself by this much.
 const MINUTE_TTL: Duration = Duration::from_secs(120);
 /// Day counters outlive the day so late settlements still land.
@@ -205,6 +236,12 @@ fn day_stamp(now: OffsetDateTime) -> String {
 
 fn unix_minute(now: OffsetDateTime) -> i64 {
     now.unix_timestamp().div_euclid(60)
+}
+
+/// The instant as whole milliseconds since the Unix epoch (the lease
+/// deadline index's score).
+fn unix_ms(now: OffsetDateTime) -> i64 {
+    i64::try_from(now.unix_timestamp_nanos().div_euclid(1_000_000)).unwrap_or(i64::MAX)
 }
 
 fn until_next_minute(now: OffsetDateTime) -> Duration {
@@ -314,17 +351,31 @@ async fn undo_unlisted(conn: &mut ConnectionManager, counter: &str, amount: i64)
 }
 
 /// The Redis-backed [`AdmissionBackend`]: windows, budgets, concurrency
-/// caps and leases held in the shared store.
+/// caps and leases held in the shared store. Every lease is indexed under
+/// its release deadline; [`spawn_reaper`] is the crash bound that
+/// releases what an unsettled lease holds.
 #[derive(Debug, Clone)]
 pub struct RedisAdmissionBackend {
     store: RedisStore,
+    lease_ttl: Duration,
 }
 
 impl RedisAdmissionBackend {
-    /// Over a connected store.
+    /// Over a connected store, with the default lease deadline.
     #[must_use]
     pub fn new(store: RedisStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            lease_ttl: LEASE_TTL,
+        }
+    }
+
+    /// Sets how long an unsettled lease keeps its reservation before the
+    /// reaper releases it (the crash bound).
+    #[must_use]
+    pub fn with_lease_ttl(mut self, ttl: Duration) -> Self {
+        self.lease_ttl = ttl;
+        self
     }
 
     /// The settlement write, as an async operation: the sync
@@ -335,7 +386,7 @@ impl RedisAdmissionBackend {
     ///
     /// [`RedisStoreError`] when Redis fails; the lease is deleted before
     /// any counter moves, so a failure here leaks nothing but may leave
-    /// the reservation in flight until its TTL.
+    /// the reservation in flight until the reaper releases it.
     pub async fn settle_async(
         &self,
         lease: &LeaseId,
@@ -347,88 +398,236 @@ impl RedisAdmissionBackend {
         let Some(raw) = raw else {
             tracing::warn!(
                 lease = lease.as_str(),
-                "admission settle for an unknown or expired lease; ignoring"
+                "admission settle for an unknown, already settled or reaped lease; ignoring"
             );
             return Ok(());
         };
         let record: LeaseRecord = serde_json::from_str(&raw)?;
-        let _: () = conn.del(&record_key).await?;
-
-        // Token window: release the estimate and charge the reported total
-        // into the minute the reservation was made in. The key may have
-        // expired with the minute; releasing a gone window is a no-op.
-        let token_key = self.token_key(&record.caller, record.minute);
-        if record.reserved_tokens > 0 && conn.exists(&token_key).await? {
-            let _: i64 = conn.decr(&token_key, record.reserved_tokens as i64).await?;
+        // Claim the lease by the delete count: exactly one concurrent
+        // settle of this lease gets past this line, so its counters are
+        // released once, never twice.
+        let removed: i64 = conn.del(&record_key).await?;
+        if removed == 0 {
+            return Ok(());
         }
-        if let Some(tokens) = settlement.usage_tokens {
-            let _: i64 = conn.incr(&token_key, tokens as i64).await?;
-            let _: bool = conn.expire(&token_key, MINUTE_TTL.as_secs() as i64).await?;
-        }
+        self.release_lease(&mut conn, lease.as_str(), &record, Some(settlement))
+            .await?;
+        // Off the deadline index too: a settled lease is no longer a
+        // crash candidate for the reaper.
+        let _: usize = conn.zrem(self.leases_index_key(), lease.as_str()).await?;
+        Ok(())
+    }
 
-        // Money: release from the day it was reserved on, charge to today
-        // (spend is never dropped at a midnight boundary).
+    /// The lease whose deadline every replica's reaper checks: a sorted
+    /// set of lease ids scored by their release deadline in unix-ms.
+    fn leases_index_key(&self) -> String {
+        format!("{}:leases", self.store.prefix)
+    }
+
+    /// The release half of settlement: charge what was billed to today,
+    /// release the reserved USD from its day, replace the reserved tokens
+    /// with the reported usage in their minute, do the same for every
+    /// budget window, and release both in-flight slots. The reaper passes
+    /// no settlement — no usage, no charge, only what the lease holds.
+    async fn release_lease(
+        &self,
+        conn: &mut ConnectionManager,
+        lease: &str,
+        record: &LeaseRecord,
+        settlement: Option<&Settlement>,
+    ) -> Result<(), RedisStoreError> {
+        // Money: charge to today first, release from the day it was
+        // reserved on second (spend is never dropped at a midnight
+        // boundary). Spent is charged before the reservation is released
+        // so a concurrent admission — which reads `reserved` strictly
+        // before `spent` — can only over-count the exposure, never see
+        // the reservation gone while the charge is missing (see the
+        // atomicity model above).
+        if let Some(settlement) = settlement
+            && let Some(charged) = settlement.charged_usd
+        {
+            let today = self.spent_key(&record.caller, &day_stamp(settlement.now));
+            let _: i64 = conn.incr(&today, charged).await?;
+            let _: bool = conn.expire(&today, DAY_TTL.as_secs() as i64).await?;
+        }
         if record.reserved_usd != 0 {
             let key = self.reserved_key(&record.caller, &record.day);
             if conn.exists(&key).await? {
                 let _: i64 = conn.decr(&key, record.reserved_usd).await?;
             }
         }
-        if let Some(charged) = settlement.charged_usd {
-            let today = self.spent_key(&record.caller, &day_stamp(settlement.now));
-            let _: i64 = conn.incr(&today, charged).await?;
-            let _: bool = conn.expire(&today, DAY_TTL.as_secs() as i64).await?;
+
+        // Token window: release the estimate and charge the reported
+        // total as one net `INCRBY` into the minute the reservation was
+        // made in, so a concurrent admission never observes a dipped
+        // window between the release and the charge. The key may have
+        // expired with the minute; a nonzero net move recreates it, and
+        // charging into a gone window is how the usage lands.
+        let token_key = self.token_key(&record.caller, record.minute);
+        let key_existed = record.reserved_tokens > 0 && conn.exists(&token_key).await?;
+        let delta = settlement
+            .and_then(|settlement| settlement.usage_tokens)
+            .map_or(0, |tokens| tokens as i64)
+            - if key_existed {
+                record.reserved_tokens as i64
+            } else {
+                0
+            };
+        if delta != 0 || key_existed {
+            let _: i64 = conn.incr(&token_key, delta).await?;
+        }
+        if settlement.is_some_and(|settlement| settlement.usage_tokens.is_some()) {
+            let _: bool = conn.expire(&token_key, MINUTE_TTL.as_secs() as i64).await?;
         }
 
-        // Budget windows: each hold is released into the bucket it was made
-        // in, and what the request used is charged to the bucket current
-        // now, so nothing is dropped at a boundary.
-        let now = settlement.now.unix_timestamp();
+        self.release_window_holds(conn, lease, record, settlement)
+            .await?;
+        self.release_slots(conn, record).await
+    }
+
+    /// Every budget window's hold goes back to the bucket it was taken in,
+    /// and what a settlement says the request used is charged to the
+    /// bucket current at settlement, so nothing is dropped at a boundary.
+    /// A cost window is charged before its hold is released, as the day
+    /// budget is; a tokens window charged where its hold was taken makes
+    /// the release and the charge one net `INCRBY`, claimed by the hold's
+    /// `HDEL` reply count like every release of a hold.
+    async fn release_window_holds(
+        &self,
+        conn: &mut ConnectionManager,
+        lease: &str,
+        record: &LeaseRecord,
+        settlement: Option<&Settlement>,
+    ) -> Result<(), RedisStoreError> {
         for held in &record.windows {
-            let Some(bucket) = held.window.bucket_containing(now) else {
-                tracing::warn!(
-                    window = %held.window,
-                    lease = lease.as_str(),
-                    "admission settle: the bucket current now cannot be placed on the calendar; \
-                     the hold stays until its counters expire"
-                );
+            let name = held.window.to_string();
+            let taken_in = self.window_key(
+                &record.caller,
+                &name,
+                &held.scope,
+                held.bucket_start,
+                held_in(held.metric),
+            );
+            // What is charged, the counter it lands in and the bucket.
+            let charge = match settlement {
+                None => None,
+                Some(settlement) => {
+                    let Some(bucket) = held
+                        .window
+                        .bucket_containing(settlement.now.unix_timestamp())
+                    else {
+                        tracing::warn!(
+                            window = %held.window,
+                            lease,
+                            "admission settle: the bucket current now cannot be placed on the \
+                             calendar; the hold stays until its counters expire"
+                        );
+                        continue;
+                    };
+                    match held.metric {
+                        WindowMetric::Tokens => settlement
+                            .usage_tokens
+                            .map(|tokens| (bucket, "tok", reserved_i64(tokens))),
+                        WindowMetric::Cost => {
+                            settlement.charged_usd.map(|usd| (bucket, "spent", usd))
+                        }
+                        WindowMetric::Requests => None,
+                    }
+                }
+            };
+            let listed = holds_key(&taken_in);
+            match charge {
+                // A tokens window charged where its hold was taken: one net move.
+                Some((bucket, "tok", used)) if bucket.start == held.bucket_start => {
+                    let key_existed = conn.exists(&taken_in).await?;
+                    let removed: i64 = conn.hdel(&listed, lease).await?;
+                    let given_back = if removed == 1 { held.reserved } else { 0 };
+                    let delta = used
+                        - if key_existed {
+                            reserved_i64(given_back)
+                        } else {
+                            0
+                        };
+                    if delta != 0 || key_existed {
+                        let _: i64 = conn.incr(&taken_in, delta).await?;
+                    }
+                    let _: bool = conn.expire(&taken_in, window_ttl(bucket)).await?;
+                }
+                // Charged first, so no admission sees the charge missing while
+                // the hold is already gone.
+                Some((bucket, counter, amount)) => {
+                    let key =
+                        self.window_key(&record.caller, &name, &held.scope, bucket.start, counter);
+                    let _: i64 = conn.incr(&key, amount).await?;
+                    let _: bool = conn.expire(&key, window_ttl(bucket)).await?;
+                    self.release_hold(conn, &listed, &taken_in, lease, held.reserved)
+                        .await?;
+                }
+                None => {
+                    self.release_hold(conn, &listed, &taken_in, lease, held.reserved)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases every lease whose deadline has passed: the reservation a
+    /// replica that died before settling still holds — its reserved tokens
+    /// in their minute, its reserved USD in its day, its budget windows'
+    /// holds, and both in-flight slots — with no usage and no charge.
+    /// Exactly one reaper wins each lease: the record is claimed by the
+    /// `DEL` reply count, the same claim settlement uses, so several
+    /// replicas reaping concurrently release each lease once. Returns the
+    /// number of leases released.
+    ///
+    /// # Errors
+    ///
+    /// [`RedisStoreError`] when Redis fails or a lease record is corrupt.
+    pub async fn reap_expired(&self, now: OffsetDateTime) -> Result<u64, RedisStoreError> {
+        let index_key = self.leases_index_key();
+        let mut conn = self.store.conn.clone();
+        let ids: Vec<String> = conn
+            .zrangebyscore_limit(
+                &index_key,
+                f64::NEG_INFINITY,
+                unix_ms(now) as f64,
+                0,
+                REAP_BATCH,
+            )
+            .await?;
+        let mut reaped = 0_u64;
+        for id in ids {
+            let record_key = self.lease_key(&LeaseId::new(id.clone()));
+            let raw: Option<String> = conn.get(&record_key).await?;
+            let Some(raw) = raw else {
+                // An index entry without a record: an admit that died
+                // between the ZADD and the SET, a refusal or a release
+                // whose record went but whose entry stayed, or a record an
+                // older build already let expire. Nothing is held that a
+                // record could describe — drop the stale entry.
+                let _: usize = conn.zrem(&index_key, &id).await?;
                 continue;
             };
-            let name = held.window.to_string();
-            if held.reserved > 0 {
-                let counter = self.window_key(
-                    &record.caller,
-                    &name,
-                    &held.scope,
-                    held.bucket_start,
-                    held_in(held.metric),
-                );
-                self.release_hold(
-                    &mut conn,
-                    &holds_key(&counter),
-                    &counter,
-                    lease.as_str(),
-                    held.reserved,
-                )
-                .await?;
+            let record: LeaseRecord = serde_json::from_str(&raw)?;
+            // Claim the lease by the delete count, exactly like
+            // settlement: a concurrent settle or a second reaper that
+            // loses this race releases nothing.
+            let removed: i64 = conn.del(&record_key).await?;
+            if removed == 0 {
+                continue;
             }
-            let charge: Option<(&str, i64)> = match held.metric {
-                WindowMetric::Tokens => settlement
-                    .usage_tokens
-                    .map(|tokens| ("tok", i64::try_from(tokens).unwrap_or(i64::MAX))),
-                WindowMetric::Cost => settlement.charged_usd.map(|usd| ("spent", usd)),
-                WindowMetric::Requests => None,
-            };
-            if let Some((counter, amount)) = charge {
-                let key =
-                    self.window_key(&record.caller, &name, &held.scope, bucket.start, counter);
-                let _: i64 = conn.incr(&key, amount).await?;
-                let _: bool = conn.expire(&key, window_ttl(bucket)).await?;
-            }
+            self.release_lease(&mut conn, &id, &record, None).await?;
+            let _: usize = conn.zrem(&index_key, &id).await?;
+            reaped = reaped.saturating_add(1);
+            tracing::warn!(
+                lease = %id,
+                caller = %record.caller,
+                "unsettled admission lease past its deadline was reaped; its reservation and \
+                 slots are released"
+            );
         }
-
-        self.release_slots(&mut conn, &record).await?;
-        Ok(())
+        Ok(reaped)
     }
 
     fn lease_key(&self, lease: &LeaseId) -> String {
@@ -505,9 +704,10 @@ impl RedisAdmissionBackend {
     }
 
     /// Releases what dead leases still hold in one counter of a budget
-    /// window's bucket: a lease whose record is gone was settled elsewhere
-    /// or expired an hour after it was made. A lease whose record exists is
-    /// in flight and keeps its hold.
+    /// window's bucket: a lease whose record is gone was refused here or
+    /// elsewhere, settled or reaped elsewhere, or has expired, and holds
+    /// nothing. A lease whose record exists is in flight, or mid-admission,
+    /// and keeps its hold.
     async fn release_dead_holds(
         &self,
         conn: &mut ConnectionManager,
@@ -594,6 +794,120 @@ impl RedisAdmissionBackend {
             let key = self.model_slot_key(&record.member, &record.model);
             if conn.exists(&key).await? {
                 let _: i64 = conn.decr(&key, 1).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Acquires the new member/model in-flight slots for a rekey; on
+    /// saturation the slots taken so far roll back, so a refusal leaves
+    /// nothing behind.
+    async fn acquire_rekey_slots(
+        &self,
+        conn: &mut ConnectionManager,
+        member: &str,
+        model: &str,
+        member_cap: Option<u32>,
+        model_cap: Option<u32>,
+    ) -> Result<(), EngineError> {
+        if let Some(cap) = member_cap {
+            let key = self.member_slot_key(member);
+            let count: i64 = conn
+                .incr(&key, 1)
+                .await
+                .map_err(|error| store_error(&error))?;
+            if count > i64::from(cap) {
+                let _: i64 = conn
+                    .decr(&key, 1)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                return Err(EngineError::Overloaded {
+                    message: format!("provider \"{member}\" is at its in-flight cap of {cap}"),
+                    retry_after: Some(Duration::from_secs(1)),
+                });
+            }
+        }
+        if let Some(cap) = model_cap {
+            let key = self.model_slot_key(member, model);
+            let count: i64 = conn
+                .incr(&key, 1)
+                .await
+                .map_err(|error| store_error(&error))?;
+            if count > i64::from(cap) {
+                let _: i64 = conn
+                    .decr(&key, 1)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                if member_cap.is_some() {
+                    let member_key = self.member_slot_key(member);
+                    let _: i64 = conn
+                        .decr(&member_key, 1)
+                        .await
+                        .map_err(|error| store_error(&error))?;
+                }
+                return Err(EngineError::Overloaded {
+                    message: format!(
+                        "model \"{model}\" on \"{member}\" is at its in-flight cap of {cap}"
+                    ),
+                    retry_after: Some(Duration::from_secs(1)),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Undoes the slots `acquire_rekey_slots` took for `member`/`model` —
+    /// the budget-refusal half of a rekey.
+    async fn release_acquired_slots(
+        &self,
+        conn: &mut ConnectionManager,
+        member: &str,
+        model: &str,
+        member_cap: Option<u32>,
+        model_cap: Option<u32>,
+    ) -> Result<(), EngineError> {
+        if member_cap.is_some() {
+            let key = self.member_slot_key(member);
+            let _: i64 = conn
+                .decr(&key, 1)
+                .await
+                .map_err(|error| store_error(&error))?;
+        }
+        if model_cap.is_some() {
+            let key = self.model_slot_key(member, model);
+            let _: i64 = conn
+                .decr(&key, 1)
+                .await
+                .map_err(|error| store_error(&error))?;
+        }
+        Ok(())
+    }
+
+    /// Moves a rekey's day reservation by `new - record.reserved_usd` on
+    /// the lease's own day key, so settle and the reaper release exactly
+    /// what the lease now holds.
+    async fn move_day_reservation(
+        &self,
+        conn: &mut ConnectionManager,
+        record: &LeaseRecord,
+        new: MicroUsd,
+    ) -> Result<(), EngineError> {
+        let delta = new - record.reserved_usd;
+        if delta != 0 {
+            let key = self.reserved_key(&record.caller, &record.day);
+            if conn
+                .exists(&key)
+                .await
+                .map_err(|error| store_error(&error))?
+            {
+                let _: i64 = conn
+                    .incr(&key, delta)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                let _: bool = conn
+                    .expire(&key, DAY_TTL.as_secs() as i64)
+                    .await
+                    .map_err(|error| store_error(&error))?;
             }
         }
         Ok(())
@@ -1092,14 +1406,20 @@ impl AdmissionBackend for RedisAdmissionBackend {
         let payload = serde_json::to_string(&record).map_err(|error| {
             EngineError::Internal(format!("serializing admission lease: {error}"))
         })?;
-        // The record goes in before any counter moves: a hold is listed
+        // The lease goes in before any counter moves: a hold is listed
         // under its lease as it is taken, and a listed hold with no record
         // is a dead lease's, which the next check gives back. Written last,
-        // that check could release a hold mid-admission. The TTL is the
-        // crash bound: a replica that dies mid-request releases its budget
-        // within the hour.
+        // that check could release a hold mid-admission. The record carries
+        // no TTL — the crash bound is the deadline index, written first so
+        // the reaper never meets a record it cannot find — and a replica
+        // that dies mid-admission has its lease reaped at the deadline.
+        let deadline = demand.now + self.lease_ttl;
+        let _: usize = conn
+            .zadd(self.leases_index_key(), lease.as_str(), unix_ms(deadline))
+            .await
+            .map_err(|error| store_error(&error))?;
         let _: () = conn
-            .set_ex(&record_key, payload, LEASE_TTL.as_secs().max(1))
+            .set(&record_key, payload)
             .await
             .map_err(|error| store_error(&error))?;
         let checks = async {
@@ -1110,13 +1430,25 @@ impl AdmissionBackend for RedisAdmissionBackend {
         .await;
         if let Err(error) = checks {
             // Gone now, whatever a failed rollback left listed is released
-            // at the next check instead of after the TTL.
+            // at the next check instead of by the reaper at the deadline.
             if let Err(failure) = conn.del::<&String, ()>(&record_key).await {
                 tracing::warn!(
                     %failure,
                     lease = lease.as_str(),
-                    "a refused admission's lease record was not deleted; it expires within the hour"
+                    "a refused admission's lease record was not deleted; the reaper releases \
+                     what it lists at its deadline"
                 );
+            } else {
+                let unlisted: Result<usize, _> =
+                    conn.zrem(self.leases_index_key(), lease.as_str()).await;
+                if let Err(failure) = unlisted {
+                    tracing::warn!(
+                        %failure,
+                        lease = lease.as_str(),
+                        "a refused admission's lease entry was not removed; the reaper drops an \
+                         entry with no record"
+                    );
+                }
             }
             return Err(error);
         }
@@ -1126,7 +1458,7 @@ impl AdmissionBackend for RedisAdmissionBackend {
     fn settle(&self, lease: &LeaseId, settlement: &Settlement) {
         // Fire-and-forget, mirroring the trait contract: never block the
         // calling task. Without a runtime (settlement outside async
-        // context) the write is dropped; the lease TTL bounds the leak.
+        // context) the write is dropped; the reaper bounds the leak.
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let backend = self.clone();
@@ -1137,7 +1469,8 @@ impl AdmissionBackend for RedisAdmissionBackend {
                         tracing::warn!(
                             %error,
                             lease = lease.as_str(),
-                            "admission settlement write failed; reservation expires with its TTL"
+                            "admission settlement write failed; the reaper releases the \
+                             reservation past its deadline"
                         );
                     }
                 });
@@ -1145,7 +1478,8 @@ impl AdmissionBackend for RedisAdmissionBackend {
             Err(_) => {
                 tracing::warn!(
                     lease = lease.as_str(),
-                    "admission settlement outside a runtime was dropped; reservation expires with its TTL"
+                    "admission settlement outside a runtime was dropped; the reaper releases the \
+                     reservation past its deadline"
                 );
             }
         }
@@ -1158,6 +1492,8 @@ impl AdmissionBackend for RedisAdmissionBackend {
         model: &str,
         member_cap: Option<u32>,
         model_cap: Option<u32>,
+        new_estimate_usd: Option<MicroUsd>,
+        budget_usd_per_day: Option<MicroUsd>,
     ) -> Result<(), EngineError> {
         let mut conn = self.store.conn.clone();
         let record_key = self.lease_key(lease);
@@ -1180,52 +1516,57 @@ impl AdmissionBackend for RedisAdmissionBackend {
         }
 
         // Acquire the new slots first; on saturation nothing has moved.
-        if let Some(cap) = member_cap {
-            let key = self.member_slot_key(member);
-            let count: i64 = conn
-                .incr(&key, 1)
+        self.acquire_rekey_slots(&mut conn, member, model, member_cap, model_cap)
+            .await?;
+
+        // Re-price the day reservation before anything else moves (fix
+        // 05-7): on a budget refusal the slots acquired above roll back and
+        // the old reservation stands. The lease's reservation counts
+        // against the day it was made on — the day settlement releases it
+        // from.
+        if let Some(new) = new_estimate_usd {
+            let now = OffsetDateTime::now_utc();
+            let today = day_stamp(now);
+            let held = if record.day == today {
+                record.reserved_usd
+            } else {
+                0
+            };
+            let reserved_today: Option<i64> = conn
+                .get(self.reserved_key(&record.caller, &today))
                 .await
                 .map_err(|error| store_error(&error))?;
-            if count > i64::from(cap) {
-                let _: i64 = conn
-                    .decr(&key, 1)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                return Err(EngineError::Overloaded {
-                    message: format!("provider \"{member}\" is at its in-flight cap of {cap}"),
-                    retry_after: Some(Duration::from_secs(1)),
-                });
-            }
-        }
-        if let Some(cap) = model_cap {
-            let key = self.model_slot_key(member, model);
-            let count: i64 = conn
-                .incr(&key, 1)
+            let spent: Option<i64> = conn
+                .get(self.spent_key(&record.caller, &today))
                 .await
                 .map_err(|error| store_error(&error))?;
-            if count > i64::from(cap) {
-                let _: i64 = conn
-                    .decr(&key, 1)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                if member_cap.is_some() {
-                    let member_key = self.member_slot_key(member);
-                    let _: i64 = conn
-                        .decr(&member_key, 1)
-                        .await
-                        .map_err(|error| store_error(&error))?;
-                }
-                return Err(EngineError::Overloaded {
+            let without = reserved_today.unwrap_or(0).saturating_sub(held);
+            let projected = without.saturating_add(new);
+            if let Some(budget) = budget_usd_per_day
+                && new > held
+                && spent.unwrap_or(0).saturating_add(projected) > budget
+            {
+                self.release_acquired_slots(&mut conn, member, model, member_cap, model_cap)
+                    .await?;
+                return Err(EngineError::BudgetExhausted {
                     message: format!(
-                        "model \"{model}\" on \"{member}\" is at its in-flight cap of {cap}"
+                        "daily budget of {} USD would be exceeded for this key (spent {}, \
+                         reserved in flight {}, this request {})",
+                        llm_proxy_engine::from_micro_usd(budget).normalize(),
+                        llm_proxy_engine::from_micro_usd(spent.unwrap_or(0)).normalize(),
+                        llm_proxy_engine::from_micro_usd(without.max(0)).normalize(),
+                        llm_proxy_engine::from_micro_usd(new).normalize(),
                     ),
-                    retry_after: Some(Duration::from_secs(1)),
+                    retry_after: Some(until_next_day(now)),
                 });
             }
+            self.move_day_reservation(&mut conn, &record, new).await?;
+            record.reserved_usd = new;
         }
 
-        // Release the old slots and record the move, keeping the lease's
-        // TTL (a moving lease must not outlive its crash bound).
+        // Release the old slots and record the move. The record carries
+        // no TTL — the deadline lives in the index and is unchanged by a
+        // rekey, so a moving lease keeps its crash bound.
         self.release_slots(&mut conn, &record)
             .await
             .map_err(|error: RedisStoreError| EngineError::Internal(error.to_string()))?;
@@ -1236,9 +1577,8 @@ impl AdmissionBackend for RedisAdmissionBackend {
         let payload = serde_json::to_string(&record).map_err(|error| {
             EngineError::Internal(format!("serializing admission lease: {error}"))
         })?;
-        let options = redis::SetOptions::default().with_expiration(redis::SetExpiry::KEEPTTL);
         let _: Option<String> = conn
-            .set_options(record_key, payload, options)
+            .set(record_key, payload)
             .await
             .map_err(|error| store_error(&error))?;
         Ok(())
@@ -1277,4 +1617,30 @@ pub fn replica_admission_over_config(
         providers,
         Arc::new(RedisAdmissionBackend::new(store)),
     )
+}
+
+/// The lease crash bound: a timer that runs on every replica, releasing
+/// the reservation, budget share and slots of every lease whose deadline
+/// has passed (its replica died before settling). The `DEL` claim inside
+/// [`RedisAdmissionBackend::reap_expired`] makes the release happen
+/// exactly once across all the reapers; dropping the handle leaves the
+/// task running.
+pub fn spawn_reaper(store: RedisStore) -> tokio::task::JoinHandle<()> {
+    let backend = RedisAdmissionBackend::new(store);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(REAP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match backend.reap_expired(OffsetDateTime::now_utc()).await {
+                Ok(reaped) if reaped > 0 => {
+                    tracing::debug!(reaped, "released unsettled leases past their deadline");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "lease reaper pass failed");
+                }
+            }
+        }
+    })
 }

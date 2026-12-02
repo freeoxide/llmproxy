@@ -179,16 +179,15 @@ pub(crate) fn emit_response_failed(
     }
     let (status, _client_error_type, message) = extract_error_fields(error);
     let error_kind = route_error_variant_name(error);
-    event_bus.emit(&ProxyEvent::ResponseFailed(ResponseFailed {
-        request_id: request_id.to_owned(),
-        timestamp: time::OffsetDateTime::now_utc(),
-        provider: provider.map(str::to_owned),
-        model: model.cloned(),
-        error_kind: error_kind.to_owned(),
+    event_bus.emit(&ProxyEvent::ResponseFailed(ResponseFailed::new(
+        request_id,
+        provider,
+        model,
+        error_kind,
         message,
-        http_status: status.as_u16(),
-        latency_ms: start.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
-    }));
+        status.as_u16(),
+        Some(start),
+    )));
 }
 
 /// Bearer/x-api-key token from the client, if any (passthrough auth).
@@ -834,11 +833,34 @@ fn encode_one(
         return events;
     }
     let mut events = Vec::new();
+    // The encoder first: with an in-band error, Anthropic and Responses
+    // render it through their own event shapes, while Gemini and Ollama
+    // self-finish and render nothing — so their dialect error chunk follows
+    // here, the same framing `encode_terminal_error` adds when the error
+    // ends the stream. Without it the error would vanish whenever the stream
+    // carries any event past the error (the decoder's end-of-stream stop).
+    let in_band_error = if let CoreEvent::Error { error } = &core_event {
+        Some(error.clone())
+    } else {
+        None
+    };
     match encoder.encode_event(core_event) {
         Ok(mut encoded) => events.append(&mut encoded),
         Err(e) => {
-            warn!(error = %e, "failed to encode stream event; dropping");
+            if in_band_error.is_some() {
+                tracing::trace!(
+                    error = %e,
+                    "codec refused the in-band error event; error framing follows"
+                );
+            } else {
+                warn!(error = %e, "failed to encode stream event; dropping");
+            }
         }
+    }
+    if let Some(error) = in_band_error.as_ref()
+        && let Some(chunk) = dialect_error_chunk(protocol, error)
+    {
+        events.push(chunk);
     }
     events
 }

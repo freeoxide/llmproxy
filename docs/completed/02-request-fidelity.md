@@ -22,10 +22,11 @@ tested OpenAI fields with a 200 and rejects common Anthropic fields with a 400.
    without rewriting it.
 3. **Cross-format field policy.** Keep one table per format pair in which each
    field is carried, mapped or rejected, and reject unknown fields by naming them.
-   A per-route `lossy` opt-in turns a rejection into a drop with a logged warning.
+   A per-adapter `lossy` opt-in turns a rejection into a drop with a logged warning.
 4. **Missing fields.** Carry `response_format`, `parallel_tool_calls`, `seed`,
-   `image_url`, `stop_sequences`, `top_k`, `output_config` and server tools wherever
-   the provider supports them.
+   `image_url`, `stop_sequences`, `top_k`, `output_config` where the provider
+   supports them. Server tools reach same-format upstreams verbatim and are
+   rejected by name cross-format.
 5. **Reasoning translation (BUG-20, backlog 13).** Convert between `reasoning_effort`,
    `thinking.budget_tokens` and Gemini's `thinkingBudget` with per-model limits, at
    the provider edge rather than in `llm-proxy-protocol`. Stop forwarding these
@@ -34,9 +35,11 @@ tested OpenAI fields with a 200 and rejects common Anthropic fields with a 400.
    OpenAI `reasoning_content` across turns.
 7. **Header allowlist (row 12, backlog 10).** Add a per-provider list of inbound
    headers to forward, with `anthropic-beta` and session headers on by default for
-   Anthropic. Client auth, `Origin` and browser headers are never forwarded. Clean
-   client-supplied request ids before logging them. `ProxyRequest` in
-   `crates/llm-proxy-provider/src/transport.rs` has no inbound headers today.
+   Anthropic. Client auth, `Origin` and browser headers are never forwarded.
+   Client-supplied request ids are never adopted; logs use the proxy's own
+   ids. `ProxyRequest` lives in `crates/llm-proxy-adapters/src/request.rs`
+   and the upstream call in `crates/llm-proxy-transport/src/client.rs`; the
+   former has no inbound headers today.
 
 ## Done
 
@@ -61,16 +64,22 @@ tested OpenAI fields with a 200 and rejects common Anthropic fields with a 400.
     in the fixture README).
   The Claude Code capture surfaced one real fidelity gap, now fixed: the
   reasoning rewrite dropped auxiliary `thinking` subfields (Claude Code's
-  `display`), so `adapter/reasoning.rs` now rewrites only the reasoning knobs
-  (`type`, `budget_tokens`) and lets subfields it has no opinion about ride
-  along.
-  Codex traffic needs the Responses client route (plan 08) and is not
-  replayable yet.
+  `display`), so `crates/llm-proxy-adapters/src/reasoning.rs` now rewrites
+  only the reasoning knobs (`type`, `budget_tokens`) and lets subfields it has
+  no opinion about ride along.
+  Codex CLI traffic replays through the Responses route from the live
+  `captured/codex/` fixtures (`first-request.json`, `session-request.json`)
+  and the synthesized `codex/session-request.json`.
 - **Same-format passthrough (step 2, conflict 10).** The routes keep the raw
-  client body (`ClientWireRequest` in `crates/llm-proxy-provider`); when the
-  client dialect matches the provider protocol the adapters forward it with only
-  surgical edits: the model alias, reasoning translation, usage-on-streams
-  (`stream_options.include_usage`) and stripping foreign block fields.
+  client body (`ClientWireRequest` in
+  `crates/llm-proxy-adapters/src/client_wire.rs`); when the client dialect
+  matches the provider protocol the adapters forward it with only surgical
+  edits — the model alias everywhere, plus per-adapter edits: Anthropic
+  re-derives the reasoning knobs and strips the proxy-emitted
+  `tool_use.signature`; Chat removes a foreign `thinking` object, re-derives
+  `reasoning_effort` and forces `stream_options.include_usage` on streams;
+  Gemini clamps `thinkingConfig.thinkingBudget` to the model's limits; every
+  adapter applies operator `prompt_cache` hygiene when configured.
   `deny_unknown_fields` is gone from `MessageRequest`, `Tool` and
   `SystemContentBlock`; unknown fields decode and survive. Image and document
   `source` objects decode as opaque JSON, so `url`/`file` sources and
@@ -79,17 +88,29 @@ tested OpenAI fields with a 200 and rejects common Anthropic fields with a 400.
   `Opaque` blocks and reach the upstream verbatim. Non-streaming
   same-format responses are returned verbatim — usage and the stop reason are
   read for the ledger without rewriting the body.
-- **Cross-format field policy (step 3).** One disposition table per provider
-  protocol (`adapter/client_wire.rs`): each leftover client field is **carried**
-  verbatim (e.g. `service_tier`, `top_k` to Anthropic; `store`,
-  `prompt_cache_key`, `parallel_tool_calls` to Responses), **mapped**
-  (`parallel_tool_calls` → `tool_choice.disable_parallel_tool_use`;
-  `output_config.effort` → reasoning; images between neutral, OpenAI and
-  Anthropic shapes), or **rejected with a 400 naming every field**. The
-  per-adapter `lossy` TOML flag turns rejections into drops with logged
-  warnings. Server tools are rejected by name cross-format (dropped under
-  lossy), never mis-encoded as functions. `Opaque` blocks, document blocks and
-  images without a `base64`/`url` source are handled the same way.
+- **Cross-format field policy (step 3).** One disposition table keyed per
+  client format and provider protocol
+  (`crates/llm-proxy-adapters/src/client_wire.rs`): each leftover client
+  field is **carried**
+  verbatim (`service_tier`, `top_k`, `output_config` to Anthropic;
+  `service_tier`, `parallel_tool_calls`, `store`, `prompt_cache_key` to
+  Responses and Chat), **mapped**
+  (`parallel_tool_calls` → `tool_choice.disable_parallel_tool_use` on
+  Anthropic; `output_config.effort` → reasoning on Chat; `response_format` →
+  Responses `text.format` and Gemini `responseMimeType`/`responseJsonSchema`;
+  `seed` → Gemini `generationConfig.seed` from Chat clients only; `top_k` →
+  Gemini `generationConfig.topK`; images between neutral, OpenAI and
+  Anthropic shapes), or **rejected with a 400 naming every field**
+  (`response_format` stays rejected on Anthropic; `seed` on Responses and
+  Anthropic; server tools are rejected by name cross-format, dropped under
+  lossy, never mis-encoded as functions). The per-adapter `lossy` TOML flag
+  turns rejections into drops with logged warnings. `tool_choice` maps onto
+  Gemini `toolConfig.functionCallingConfig` (auto/any/none and named tools;
+  emitted only with tools present). `Opaque` blocks, document blocks and
+  images without a `base64`/`url` source are handled the same way. A failed
+  tool result (`tool_result.is_error`) crosses formats marked as failed: its
+  text is prefixed `[tool error] ` for Chat and Responses upstreams and sent
+  under `functionResponse.response.error` for Gemini.
 - **Missing fields (step 4).** `stop_sequences`/`top_k` decode into core
   sampling and re-encode on Anthropic and Gemini (`topK`); `image_url` parts
   decode into a neutral image source that maps onto Anthropic `base64`/`url`
@@ -98,19 +119,39 @@ tested OpenAI fields with a 200 and rejects common Anthropic fields with a 400.
   penalties, `service_tier`, `prompt_cache_key`, `store`,
   `parallel_tool_calls`) reach same-format upstreams verbatim via passthrough
   (audit row 8's eleven dropped fields: none dropped any more).
+  Cross-format, `response_format` maps onto Responses `text.format` and Gemini
+  `generationConfig.responseMimeType` (+ `responseJsonSchema` for a schema);
+  unknown types are rejected naming `response_format.type`, and Anthropic
+  keeps rejecting the field by name. Cross-format, `seed` maps onto Gemini
+  `generationConfig.seed` from Chat-dialect clients only (a non-integer seed
+  is rejected naming the field, dropped under lossy); other client dialects
+  and non-Gemini targets keep rejecting it by name. Cross-format
+  `stop_sequences` have no Responses equivalent: strict routes reject naming
+  the field, `lossy` routes drop with a warning. Non-text blocks inside a
+  `tool_result` are rejected by name the same way (dropped under lossy).
+  `metadata.user_id` carries onto the Responses `user` field; where a drop is
+  only attribution or a cache hint (Gemini `user_id`, non-Anthropic
+  cache-control markers) it is an exempt debug-level log.
 - **Reasoning translation (step 5, BUG-20, backlog 13).**
-  `adapter/reasoning.rs` converts between `reasoning_effort`,
-  `thinking.budget_tokens` and Gemini's `thinkingConfig.thinkingBudget` with a
-  per-model limit table and clamps (including Anthropic's budget <
-  max_tokens rule), entirely at the provider edge. `reasoning_effort` never
-  reaches Anthropic, `thinking` never reaches a chat API, unknown effort
-  values are 400s naming the value, and same-format passthrough re-derives
-  the fields through the same filter.
+  `crates/llm-proxy-adapters/src/reasoning.rs` converts between
+  `reasoning_effort`, `thinking.budget_tokens` and Gemini's
+  `thinkingConfig.thinkingBudget` with a per-model limit table and clamps
+  (including Anthropic's budget < max_tokens rule), entirely at the provider
+  edge. `reasoning_effort` never reaches Anthropic, `thinking` never reaches a
+  chat API, unknown effort values are 400s naming the value, a requested
+  thinking budget that cannot fit under `max_tokens` is a 400 naming the
+  limit (dropped with a warning under `lossy`), and same-format passthrough
+  re-derives the fields through the same filter on Anthropic, Chat and Gemini;
+  Responses same-format forwards the client's `reasoning` object untouched,
+  because its effort vocabulary is the provider's own.
 - **Tool-state replay (step 6, backlog 16).** `CoreContent::ToolUse` carries an
   opaque signature: Gemini `thoughtSignature` values are captured on
-  `functionCall` parts and re-emitted on both the replayed `functionCall` part
-  and the matching `functionResponse` part; they ride the Anthropic client
-  wire on `tool_use.signature`. An explicitly empty `reasoning_content`
+  `functionCall` parts, streaming included, and re-emitted on both the
+  replayed `functionCall` part and the matching `functionResponse` part; they
+  ride the Anthropic client
+  wire on `tool_use.signature`, for streamed tool calls too
+  (`CoreEvent::ToolCallStart.signature` → the streamed `content_block_start`
+  `tool_use` block). An explicitly empty `reasoning_content`
   round-trips as an empty thinking block instead of vanishing.
 - **Header allowlist (step 7, row 12, backlog 10).** `ProxyRequest` gained
   `forwarded_headers`; the pipeline selects inbound headers through the
@@ -120,12 +161,20 @@ tested OpenAI fields with a 200 and rejects common Anthropic fields with a 400.
   browser/hop-by-hop headers, `x-request-id`), enforced again at config
   validation. Client-supplied request ids are never adopted: the proxy keys
   logs, ledger and `x-request-id` responses on its own generated ids.
-- Verified with the audit probes
-  (`docs/research/audit-2026-11-05/evidence/probes/run.sh`): rows 8, 9 and 12
-  now behave as specified (eleven-field drop list empty; `stop_sequences`,
-  `top_k`, `service_tier`, `output_config`, tool `cache_control` and server
-  tools all forwarded with 200; `anthropic-beta` and the session header reach
-  the upstream while the client credential, `Origin` and `user-agent` do not).
+- CI equivalents of the audit probes (the probes print; these assert):
+  `contract_replay.rs` cases — `openai_sdk_fields_all_reach_the_upstream`
+  (row 8's eleven fields all reach the upstream),
+  `cross_format_rejection_names_the_fields_and_lossy_drops_them` (row 9:
+  rejections name every field, `service_tier` carries verbatim),
+  `claude_code_session_replays_byte_identical_modulo_model` (row 12:
+  `anthropic-beta` and the session header reach the upstream while the client
+  credential, `Origin`, `user-agent` and `x-request-id` do not;
+  `stop_sequences` and `top_k` survive),
+  `web_search_replay_reaches_a_same_format_upstream_unchanged` and
+  `cross_format_server_tool_replay_blocks_are_rejected_by_name_never_stripped`
+  (server tools); `cross_format_output_config_is_carried_to_anthropic` and
+  `message_level_and_tool_result_cache_markers_reach_upstream` (adapter
+  tests) cover the remaining cells.
 
 ## Done when
 

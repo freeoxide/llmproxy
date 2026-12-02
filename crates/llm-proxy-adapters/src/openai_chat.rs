@@ -14,7 +14,7 @@ use llm_proxy_protocol::openai::{
 
 use super::{
     ProviderAdapterTarget, ProviderStreamDecoder, build_proxy_request, build_usage_from_openai,
-    expand_url_template, map_openai_finish_reason, response_model_ref,
+    expand_url_template, map_openai_finish_reason, mark_tool_error, response_model_ref,
 };
 use crate::ProtocolName;
 use crate::error::ProviderError;
@@ -271,6 +271,7 @@ impl OpenAiChatStreamDecoder {
                     index: block_idx,
                     id: tool_id,
                     name: func_name.to_owned(),
+                    signature: None,
                 });
 
                 self.content_index += 1;
@@ -404,6 +405,7 @@ fn push_tool_result_messages(content: &[CoreContent], messages: &mut Vec<ChatMes
         let CoreContent::ToolResult {
             tool_use_id,
             content: result_content,
+            is_error,
             ..
         } = c
         else {
@@ -411,13 +413,18 @@ fn push_tool_result_messages(content: &[CoreContent], messages: &mut Vec<ChatMes
         };
         messages.push(ChatMessage {
             role: "tool".to_owned(),
-            content: serde_json::Value::String(collect_text(result_content)),
+            content: serde_json::Value::String(mark_tool_error(
+                collect_text(result_content),
+                *is_error,
+            )),
             reasoning_content: None,
             tool_calls: Vec::new(),
             name: None,
             tool_call_id: Some(tool_use_id.clone()),
             cache_control: None,
             refusal: None,
+            // Not a Chat Completions field: a failure rides the content as
+            // the tool-error marker instead.
             is_error: None,
         });
     }
@@ -486,24 +493,46 @@ fn edit_raw_chat_request(
     // Edit 3: the proxy needs real usage on streams for the ledger, whatever
     // the client asked to see (the client encoder decides what is exposed).
     if core.stream {
-        let include_usage = serde_json::json!({"include_usage": true});
+        let include_usage = serde_json::Value::Bool(true);
         match obj
             .get_mut("stream_options")
             .and_then(serde_json::Value::as_object_mut)
         {
             Some(options) => {
-                options.insert(
-                    "include_usage".to_owned(),
-                    include_usage["include_usage"].clone(),
-                );
+                options.insert("include_usage".to_owned(), include_usage);
             }
             None => {
-                obj.insert("stream_options".to_owned(), include_usage);
+                let mut stream_options = serde_json::Map::new();
+                stream_options.insert("include_usage".to_owned(), include_usage);
+                obj.insert(
+                    "stream_options".to_owned(),
+                    serde_json::Value::Object(stream_options),
+                );
             }
         }
     }
 
     Ok(serde_json::Value::Object(obj))
+}
+
+/// The Chat Completions API documents `tool_choice` as a string for the
+/// generic modes and an object only for naming a function; a client `Raw`
+/// choice forwards verbatim. A future core variant has no wired mapping yet
+/// (`CoreToolChoice` is `#[non_exhaustive]`); the shared
+/// `resolve_tool_choice` policy turns that missing mapping into a named
+/// rejection (or a lossy drop) instead of a silent omission.
+fn tool_choice_value(tc: &CoreToolChoice) -> Option<serde_json::Value> {
+    match tc {
+        CoreToolChoice::Auto => Some(serde_json::json!("auto")),
+        CoreToolChoice::Any => Some(serde_json::json!("required")),
+        CoreToolChoice::None => Some(serde_json::json!("none")),
+        CoreToolChoice::Tool { name } => Some(serde_json::json!({
+            "type": "function",
+            "function": {"name": name}
+        })),
+        CoreToolChoice::Raw(v) => Some(v.clone()),
+        _ => None,
+    }
 }
 
 #[expect(
@@ -537,7 +566,9 @@ fn encode_normalized_request(
         match sys_content {
             CoreContent::Text { text, cache } => {
                 if cache.is_some() {
-                    tracing::warn!(
+                    // A cache hint with no effect on the model output;
+                    // exempt rather than a rejected field.
+                    tracing::debug!(
                         "OpenAI Chat: cache_control is not supported, dropping cache marker on system message"
                     );
                 }
@@ -698,22 +729,15 @@ fn encode_normalized_request(
         })
         .collect();
 
-    let tool_choice = core.tool_choice.as_ref().and_then(|tc| match tc {
-        // The Chat Completions API documents tool_choice as a string for
-        // the generic modes and an object only for naming a function.
-        CoreToolChoice::Auto => Some(serde_json::json!("auto")),
-        CoreToolChoice::Any => Some(serde_json::json!("required")),
-        CoreToolChoice::None => Some(serde_json::json!("none")),
-        CoreToolChoice::Tool { name } => Some(serde_json::json!({
-            "type": "function",
-            "function": {"name": name}
-        })),
-        CoreToolChoice::Raw(v) => Some(v.clone()),
-        _ => {
-            tracing::warn!(?tc, "OpenAI Chat: unknown tool_choice variant, omitting");
-            None
-        }
-    });
+    let tool_choice = match core.tool_choice.as_ref() {
+        Some(tc) => super::client_wire::resolve_tool_choice(
+            tc,
+            target.lossy,
+            protocols::OPENAI_CHAT_COMPLETIONS,
+            tool_choice_value,
+        )?,
+        None => None,
+    };
 
     let mut req = ChatCompletionRequest {
         model: target.upstream_model.clone(),
@@ -909,7 +933,9 @@ fn collect_text(content: &[CoreContent]) -> String {
         match c {
             CoreContent::Text { text: t, cache } => {
                 if cache.is_some() {
-                    tracing::warn!(
+                    // A cache hint with no effect on the model output;
+                    // exempt rather than a rejected field.
+                    tracing::debug!(
                         "OpenAI Chat: cache_control is not supported, dropping cache marker"
                     );
                 }
@@ -1030,6 +1056,109 @@ mod tests {
         );
     }
 
+    // The Chat encoder reduces a tool result to its text, so an image inside
+    // `tool_result.content` would vanish silently; the cross-format walk must
+    // reject the request by name (surfaced as a 400) through `encode_request`,
+    // and the lossy twin keeps the old drop behaviour.
+    #[test]
+    fn image_inside_tool_result_is_rejected_by_encode_request() {
+        let core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::ToolResult {
+                tool_use_id: "call_1".into(),
+                content: vec![
+                    CoreContent::Text {
+                        text: "see attachment".into(),
+                        cache: None,
+                    },
+                    CoreContent::Image {
+                        source: serde_json::json!({
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "iVBOR"
+                        }),
+                    },
+                ],
+                is_error: false,
+                cache: None,
+            }],
+        }]);
+        let adapter = OpenAiChatAdapter;
+        let target = make_target();
+        let err = adapter
+            .encode_request(&core, &target, &client_wire(&core))
+            .expect_err(
+                "the 400 for an uncarriable tool_result image must surface through encode_request",
+            );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("messages[0].content[0].content[1] type=image"),
+            "error must locate the inner image block: {msg}"
+        );
+
+        let mut lossy_target = make_target();
+        lossy_target.lossy = true;
+        let proxy_req = adapter
+            .encode_request(&core, &lossy_target, &client_wire(&core))
+            .expect("a lossy route keeps the old drop behaviour");
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(body["messages"][0]["role"], "tool");
+        assert_eq!(
+            body["messages"][0]["content"],
+            serde_json::Value::String("see attachment".into()),
+            "a lossy route keeps the tool-result text and drops the image"
+        );
+    }
+
+    /// Encodes a user message carrying one image and returns its wire
+    /// content array, so the serialized `image_url` part shape is asserted.
+    fn encode_user_image_content(source: serde_json::Value) -> serde_json::Value {
+        let core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Image { source }],
+        }]);
+        let adapter = OpenAiChatAdapter;
+        let target = make_target();
+        let proxy_req = adapter
+            .encode_request(&core, &target, &client_wire(&core))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        body["messages"][0]["content"].clone()
+    }
+
+    #[test]
+    fn base64_image_encodes_as_data_url_image_part() {
+        let content = encode_user_image_content(serde_json::json!({
+            "type": "base64",
+            "media_type": "image/png",
+            "data": "AAAA"
+        }));
+        assert_eq!(
+            content,
+            serde_json::json!([{
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,AAAA"}
+            }]),
+            "a base64 image source must encode as a data:-URI image_url part: {content}"
+        );
+    }
+
+    #[test]
+    fn url_image_encodes_as_image_url_part() {
+        let content = encode_user_image_content(serde_json::json!({
+            "type": "url",
+            "url": "https://x/y.png"
+        }));
+        assert_eq!(
+            content,
+            serde_json::json!([{
+                "type": "image_url",
+                "image_url": {"url": "https://x/y.png"}
+            }]),
+            "a url image source must encode as an image_url part: {content}"
+        );
+    }
+
     #[test]
     fn encode_tool_declarations() {
         let mut core = make_core_request(vec![CoreMessage {
@@ -1124,6 +1253,201 @@ mod tests {
             body.messages[2].content,
             serde_json::Value::String("72F sunny".into())
         );
+    }
+
+    #[test]
+    fn assistant_thinking_is_replayed_as_reasoning_content() {
+        let core = make_core_request(vec![
+            CoreMessage {
+                role: CoreRole::User,
+                content: vec![CoreContent::Text {
+                    text: "q".into(),
+                    cache: None,
+                }],
+            },
+            CoreMessage {
+                role: CoreRole::Assistant,
+                content: vec![
+                    CoreContent::Thinking {
+                        text: "plan".into(),
+                        signature: None,
+                    },
+                    CoreContent::Text {
+                        text: "a".into(),
+                        cache: None,
+                    },
+                ],
+            },
+            CoreMessage {
+                role: CoreRole::User,
+                content: vec![CoreContent::Text {
+                    text: "next".into(),
+                    cache: None,
+                }],
+            },
+        ]);
+        let adapter = OpenAiChatAdapter;
+        let target = make_target();
+        let proxy_req = adapter
+            .encode_request(&core, &target, &client_wire(&core))
+            .unwrap();
+
+        let body: ChatCompletionRequest = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(body.messages.len(), 3);
+        assert_eq!(body.messages[1].role, "assistant");
+        assert_eq!(
+            body.messages[1].reasoning_content,
+            Some("plan".to_owned()),
+            "assistant thinking text must replay as reasoning_content"
+        );
+        assert_eq!(
+            body.messages[1].content,
+            serde_json::Value::String("a".into()),
+            "the assistant text block must not be absorbed into reasoning_content"
+        );
+    }
+
+    #[test]
+    fn empty_thinking_block_is_replayed_as_empty_reasoning_content() {
+        let core = make_core_request(vec![
+            CoreMessage {
+                role: CoreRole::User,
+                content: vec![CoreContent::Text {
+                    text: "q".into(),
+                    cache: None,
+                }],
+            },
+            CoreMessage {
+                role: CoreRole::Assistant,
+                content: vec![CoreContent::Thinking {
+                    text: String::new(),
+                    signature: None,
+                }],
+            },
+        ]);
+        let adapter = OpenAiChatAdapter;
+        let target = make_target();
+        let proxy_req = adapter
+            .encode_request(&core, &target, &client_wire(&core))
+            .unwrap();
+
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(
+            body["messages"][1]["reasoning_content"],
+            serde_json::json!(""),
+            "an explicitly empty reasoning_content must serialize as a present \
+             empty string, not be omitted: {body}"
+        );
+        let typed: ChatCompletionRequest = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(
+            typed.messages[1].reasoning_content,
+            Some(String::new()),
+            "an empty thinking block must decode as Some(\"\")"
+        );
+    }
+
+    #[test]
+    fn multiple_thinking_blocks_concatenate() {
+        let core = make_core_request(vec![CoreMessage {
+            role: CoreRole::Assistant,
+            content: vec![
+                CoreContent::Thinking {
+                    text: "one".into(),
+                    signature: None,
+                },
+                CoreContent::Thinking {
+                    text: "two".into(),
+                    signature: None,
+                },
+            ],
+        }]);
+        let adapter = OpenAiChatAdapter;
+        let target = make_target();
+        let proxy_req = adapter
+            .encode_request(&core, &target, &client_wire(&core))
+            .unwrap();
+
+        let body: ChatCompletionRequest = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(body.messages.len(), 1);
+        assert_eq!(
+            body.messages[0].reasoning_content,
+            Some("onetwo".to_owned()),
+            "consecutive thinking blocks must concatenate into one \
+             reasoning_content"
+        );
+    }
+
+    /// Encodes the tool replay turn an Anthropic-dialect client sends after a
+    /// tool ran: the assistant's `tool_use`, then a user turn carrying its
+    /// `tool_result`. Returns the encoded wire body.
+    fn encode_tool_result_turn(result_text: &str, is_error: bool) -> serde_json::Value {
+        let result_content = if result_text.is_empty() {
+            Vec::new()
+        } else {
+            vec![CoreContent::Text {
+                text: result_text.into(),
+                cache: None,
+            }]
+        };
+        let core = make_core_request(vec![
+            CoreMessage {
+                role: CoreRole::Assistant,
+                content: vec![CoreContent::ToolUse {
+                    id: "call_1".into(),
+                    name: "write_file".into(),
+                    input: serde_json::json!({"path": "/tmp/out"}),
+                    signature: None,
+                }],
+            },
+            CoreMessage {
+                role: CoreRole::User,
+                content: vec![CoreContent::ToolResult {
+                    tool_use_id: "call_1".into(),
+                    content: result_content,
+                    is_error,
+                    cache: None,
+                }],
+            },
+        ]);
+        let adapter = OpenAiChatAdapter;
+        let target = make_target();
+        let proxy_req = adapter
+            .encode_request(&core, &target, &client_wire(&core))
+            .unwrap();
+        serde_json::from_slice(&proxy_req.body).unwrap()
+    }
+
+    #[test]
+    fn encode_failed_tool_result_marks_the_tool_message() {
+        let body = encode_tool_result_turn("disk full", true);
+        let tool_message = &body["messages"][1];
+        assert_eq!(tool_message["role"], "tool");
+        assert_eq!(tool_message["tool_call_id"], "call_1");
+        let content = tool_message["content"].as_str().unwrap();
+        assert!(
+            content.starts_with("[tool error] "),
+            "a failed tool result must reach the model marked as failed: {content:?}"
+        );
+        assert!(
+            content.contains("disk full"),
+            "the tool's own output must survive: {content:?}"
+        );
+        assert!(
+            tool_message.get("is_error").is_none(),
+            "`is_error` is not a Chat Completions field and must not be invented on the wire: {tool_message}"
+        );
+    }
+
+    #[test]
+    fn encode_successful_tool_result_has_no_error_marker() {
+        let body = encode_tool_result_turn("disk full", false);
+        assert_eq!(body["messages"][1]["content"], "disk full");
+    }
+
+    #[test]
+    fn encode_failed_tool_result_without_output_still_says_it_failed() {
+        let body = encode_tool_result_turn("", true);
+        assert_eq!(body["messages"][1]["content"], "[tool error]");
     }
 
     #[test]
@@ -1286,9 +1610,9 @@ mod tests {
                 delta: None,
             }],
             usage: Some(UsageInfo {
-                prompt_tokens: 100,
+                prompt_tokens: 30,
                 completion_tokens: 50,
-                total_tokens: 150,
+                total_tokens: 80,
                 prompt_cache_hit_tokens: Some(10),
                 prompt_cache_miss_tokens: Some(20),
                 prompt_tokens_details: None,
@@ -1303,12 +1627,16 @@ mod tests {
         assert_eq!(core_resp.id, Some("chatcmpl-test".to_owned()));
         assert_eq!(core_resp.model.requested, "gpt-4o");
         assert_eq!(core_resp.stop_reason, StopReason::EndTurn);
-        assert_eq!(core_resp.usage.input_tokens, 90);
+        assert_eq!(core_resp.usage.input_tokens, 20);
         assert_eq!(core_resp.usage.output_tokens, 50);
         assert_eq!(
             core_resp.usage.cache_read_input_tokens,
             Some(10),
             "prompt_cache_hit_tokens must map to cache reads"
+        );
+        assert_eq!(
+            core_resp.usage.cache_creation_input_tokens, None,
+            "DeepSeek cache-miss tokens are plain input, never cache creation"
         );
         assert_eq!(core_resp.content.len(), 1);
         assert_eq!(
@@ -2016,6 +2344,39 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("output_config"), "must name the field: {msg}");
         assert!(msg.contains("format"), "must name the subfield: {msg}");
+    }
+
+    #[test]
+    fn responses_client_extras_reach_chat_upstream() {
+        // The Chat Completions API accepts `parallel_tool_calls`, `store` and
+        // `prompt_cache_key` with the same names and shapes the Responses API
+        // uses, so a Responses-dialect client's fields ride verbatim instead
+        // of being rejected by name.
+        let core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }]);
+        let client = ClientWireRequest::new(
+            ClientWireFormat::OpenAiResponses,
+            serde_json::json!({
+                "model": core.model.requested,
+                "input": [],
+                "parallel_tool_calls": false,
+                "store": true,
+                "prompt_cache_key": "k",
+            }),
+        );
+        let adapter = OpenAiChatAdapter;
+        let target = make_target();
+        let proxy_req = adapter.encode_request(&core, &target, &client).unwrap();
+
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(body["parallel_tool_calls"], serde_json::json!(false));
+        assert_eq!(body["store"], serde_json::json!(true));
+        assert_eq!(body["prompt_cache_key"], serde_json::json!("k"));
     }
 
     #[test]

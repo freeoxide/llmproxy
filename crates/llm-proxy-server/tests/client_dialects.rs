@@ -7,6 +7,7 @@
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -19,10 +20,14 @@ mod tests {
     };
     use llm_proxy_adapters::ProviderAdapterRegistry;
     use llm_proxy_core::{
-        AppConfig, AuthStyle, ProviderAdapterConfig, ProviderConfig, ProviderRegistry,
-        ProviderRouteKind, ProviderRoutesConfig, ServerConfig,
+        AppConfig, AuthStyle, PoolConfig, PoolFile, PromptCacheConfig, ProviderAdapterConfig,
+        ProviderCatalogConfig, ProviderCatalogMode, ProviderConfig, ProviderRegistry,
+        ProviderRouteKind, ProviderRoutesConfig, ServerConfig, StaticModelCatalogEntry,
     };
     use llm_proxy_server::{AppState, BuildInfo, build_router};
+    use llm_proxy_storage::{
+        EventBus, RequestFilter, RequestRow, RetentionPolicy, SqliteEventBus, UsageReader,
+    };
     use llm_proxy_transport::ProxyClient;
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -44,6 +49,10 @@ mod tests {
         GeminiNonStream,
         /// Gemini SSE stream.
         GeminiStream,
+        /// Anthropic SSE stream whose `event: error` arrives only after the
+        /// committed prefix, so the proxy has already answered 200 when it
+        /// decodes: the error must surface in-band, not as an HTTP status.
+        AnthropicStreamThenError,
         /// HTTP 400 with an Anthropic-shaped error body.
         Error400,
     }
@@ -51,6 +60,9 @@ mod tests {
     struct FakeUpstream {
         base_url: String,
         capture: Capture,
+        /// `path_and_query` of the most recent upstream request, so URL
+        /// selection (e.g. `:streamGenerateContent?alt=sse`) is observable.
+        uri: Arc<tokio::sync::Mutex<Option<String>>>,
     }
 
     fn anthropic_non_stream_body(tool_call: bool) -> Vec<u8> {
@@ -163,6 +175,37 @@ mod tests {
         Body::from_stream(stream)
     }
 
+    /// Like [`sse_body`], but the last event is withheld for `gap`: the
+    /// earlier events are decoded (and the proxy commits its first bytes)
+    /// before the trailing event is even written, so a trailing error cannot
+    /// fold into the same transport read as the committed prefix and read as
+    /// a leading error.
+    fn sse_body_with_trailing_gap(events: Vec<&'static str>, gap: Duration) -> Body {
+        use futures::StreamExt as _;
+        let mut events = events;
+        let last = events.pop().expect("at least one event").to_owned();
+        let prefix = futures::stream::iter(events.into_iter().map(|chunk| {
+            Ok::<bytes::Bytes, std::convert::Infallible>(bytes::Bytes::from(chunk.to_owned()))
+        }));
+        let tail = futures::stream::once(async move {
+            tokio::time::sleep(gap).await;
+            Ok::<bytes::Bytes, std::convert::Infallible>(bytes::Bytes::from(last))
+        });
+        Body::from_stream(prefix.chain(tail))
+    }
+
+    /// The committed prefix of the text stream followed by a mid-stream
+    /// `event: error`: `message_start`, a text `content_block_start`, one
+    /// `text_delta`, then the overloaded error.
+    fn anthropic_stream_then_error_events() -> Vec<&'static str> {
+        let mut events: Vec<&'static str> =
+            anthropic_stream_events(false).into_iter().take(3).collect();
+        events.push(
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+        );
+        events
+    }
+
     /// The canned response for one behavior.
     fn respond(behavior: Behavior) -> axum::response::Response {
         match behavior {
@@ -202,6 +245,15 @@ mod tests {
                 sse_body(gemini_stream_events()),
             )
                 .into_response(),
+            Behavior::AnthropicStreamThenError => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                sse_body_with_trailing_gap(
+                    anthropic_stream_then_error_events(),
+                    Duration::from_millis(50),
+                ),
+            )
+                .into_response(),
             Behavior::Error400 => (
                 StatusCode::BAD_REQUEST,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -218,44 +270,50 @@ mod tests {
     async fn spawn_fake_upstream(behavior: Behavior) -> FakeUpstream {
         let capture: Capture = Arc::new(tokio::sync::Mutex::new(None));
         let capture_for_handler = Arc::clone(&capture);
+        let uri: Arc<tokio::sync::Mutex<Option<String>>> = Arc::new(tokio::sync::Mutex::new(None));
+        let uri_for_handler = Arc::clone(&uri);
         let behavior_for_handler = behavior;
 
-        let handler = Arc::new(move |headers: axum::http::HeaderMap, body: bytes::Bytes| {
-            let capture = Arc::clone(&capture_for_handler);
-            let behavior = behavior_for_handler;
-            async move {
-                *capture.lock().await = Some((headers, body));
-                respond(behavior)
-            }
-        });
+        let handler = Arc::new(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: bytes::Bytes| {
+                let capture = Arc::clone(&capture_for_handler);
+                let uri_slot = Arc::clone(&uri_for_handler);
+                let behavior = behavior_for_handler;
+                async move {
+                    *uri_slot.lock().await = uri.path_and_query().map(|p| p.as_str().to_owned());
+                    *capture.lock().await = Some((headers, body));
+                    respond(behavior)
+                }
+            },
+        );
 
         let app = Router::new()
             .route(
                 "/v1/messages",
                 post({
                     let handler = Arc::clone(&handler);
-                    move |headers, body| handler(headers, body)
+                    move |uri, headers, body| handler(uri, headers, body)
                 }),
             )
             .route(
                 "/v1/responses",
                 post({
                     let handler = Arc::clone(&handler);
-                    move |headers, body| handler(headers, body)
+                    move |uri, headers, body| handler(uri, headers, body)
                 }),
             )
             .route(
                 "/v1beta/models/{model_method}",
                 post({
                     let handler = Arc::clone(&handler);
-                    move |headers, body| handler(headers, body)
+                    move |uri, headers, body| handler(uri, headers, body)
                 }),
             )
             .route(
                 "/v1/chat/completions",
                 post({
                     let handler = Arc::clone(&handler);
-                    move |headers, body| handler(headers, body)
+                    move |uri, headers, body| handler(uri, headers, body)
                 }),
             )
             .route("/health", get(|| async { StatusCode::OK }));
@@ -282,6 +340,7 @@ mod tests {
         FakeUpstream {
             base_url: format!("http://{addr}"),
             capture,
+            uri,
         }
     }
 
@@ -293,6 +352,28 @@ mod tests {
         route: ProviderRouteKind,
         chat_route: bool,
     ) -> AppState {
+        let provider = provider_config(
+            "dialect-provider",
+            upstream,
+            protocol,
+            route,
+            chat_route,
+            None,
+        );
+        state_from(vec![provider], Vec::new())
+    }
+
+    /// A `ProviderConfig` named `name`, serving `route` (and optionally the
+    /// chat-completions route) via `protocol` at the fake upstream, with an
+    /// optional model catalog.
+    fn provider_config(
+        name: &str,
+        upstream: &FakeUpstream,
+        protocol: &str,
+        route: ProviderRouteKind,
+        chat_route: bool,
+        catalog: Option<ProviderCatalogConfig>,
+    ) -> ProviderConfig {
         let adapter_name = "upstream";
         let endpoint = match protocol {
             "anthropic_messages" => format!("{}/v1/messages", upstream.base_url),
@@ -305,8 +386,8 @@ mod tests {
             }
             _ => format!("{}/v1/chat/completions", upstream.base_url),
         };
-        let provider = ProviderConfig {
-            name: "dialect-provider".to_owned(),
+        ProviderConfig {
+            name: name.to_owned(),
             api_key: secrecy::SecretString::from("operator-key"),
             auth_style: AuthStyle::Bearer,
             passthrough_auth: false,
@@ -342,13 +423,18 @@ mod tests {
             },
             model_aliases: HashMap::new(),
             discovery: None,
-            catalog: None,
+            catalog,
             pricing: Default::default(),
             concurrency: None,
             pricing_sync: None,
             prompt_cache: None,
-        };
-        let registry = ProviderRegistry::from_providers(vec![provider]).expect("registry");
+        }
+    }
+
+    /// App state over `providers` and `pools`, against the shared server
+    /// config every scenario in this file uses.
+    fn state_from(providers: Vec<ProviderConfig>, pools: Vec<PoolConfig>) -> AppState {
+        let registry = ProviderRegistry::from_parts(providers, pools).expect("registry");
         AppState::new(
             AppConfig {
                 server: ServerConfig {
@@ -383,7 +469,7 @@ mod tests {
             },
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -391,6 +477,17 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
+    }
+
+    /// A static catalog entry with only its id set.
+    fn catalog_entry(id: &str) -> StaticModelCatalogEntry {
+        StaticModelCatalogEntry {
+            id: id.to_owned(),
+            display_name: None,
+            supports: Vec::new(),
+            context_length: None,
+        }
     }
 
     async fn body_text(response: axum::http::Response<Body>) -> String {
@@ -404,6 +501,16 @@ mod tests {
         let guard = upstream.capture.lock().await;
         let (_, body) = guard.as_ref().expect("upstream received a request");
         serde_json::from_slice(body).expect("upstream body is JSON")
+    }
+
+    /// The `path_and_query` the proxy last requested from `upstream`.
+    async fn captured_uri(upstream: &FakeUpstream) -> String {
+        upstream
+            .uri
+            .lock()
+            .await
+            .clone()
+            .expect("upstream received a request")
     }
 
     fn post_json(uri: &str, body: &Value) -> Request<Body> {
@@ -571,7 +678,9 @@ mod tests {
         assert_eq!(text_out, "it is 72F");
         let terminal = chunks.last().expect("terminal chunk");
         assert_eq!(terminal["candidates"][0]["finishReason"], "STOP");
-        assert_eq!(terminal["usageMetadata"]["promptTokenCount"], 21);
+        // `promptTokenCount` includes the 8 cache-read tokens from the
+        // stream fixture's `message_start` (21 + 8).
+        assert_eq!(terminal["usageMetadata"]["promptTokenCount"], 29);
         assert_eq!(terminal["usageMetadata"]["candidatesTokenCount"], 6);
     }
 
@@ -985,11 +1094,54 @@ mod tests {
             "it is 72F"
         );
         assert_eq!(value["candidates"][0]["finishReason"], "STOP");
-        assert_eq!(value["usageMetadata"]["promptTokenCount"], 21);
+        // Google documents `promptTokenCount` as the total prompt size
+        // including cached content, with `cachedContentTokenCount` as the
+        // cached subset; the fake upstream reports 21 evaluated + 8 cache
+        // read, so the prompt total is 29.
+        assert_eq!(value["usageMetadata"]["promptTokenCount"], 29);
+        assert_eq!(value["usageMetadata"]["cachedContentTokenCount"], 8);
         assert_eq!(value["usageMetadata"]["candidatesTokenCount"], 6);
-        assert_eq!(value["usageMetadata"]["totalTokenCount"], 27);
+        assert_eq!(value["usageMetadata"]["totalTokenCount"], 35);
     }
 
+    /// The streamed terminal chunk carries the same cache-inclusive prompt
+    /// total: the Anthropic stream fixture's `message_start` reports
+    /// `cache_read_input_tokens: 8`.
+    #[tokio::test]
+    async fn gemini_stream_usage_includes_cache_reads() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicStream { tool_call: false }).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::GenerateContent,
+            false,
+        );
+        let app = build_router(state);
+        let response = app
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+                &gemini_request(),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        let chunks: Vec<Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).expect("valid json"))
+            .collect();
+        let terminal = chunks.last().expect("terminal chunk");
+        assert_eq!(terminal["usageMetadata"]["promptTokenCount"], 29);
+        assert_eq!(terminal["usageMetadata"]["cachedContentTokenCount"], 8);
+    }
+
+    /// `prompt_eval_count` deliberately excludes cache reads: Ollama's wire
+    /// has no cached-token field and it counts tokens actually evaluated
+    /// (KV-cache hits reduce it). The Anthropic fixture carries 8 cache-read
+    /// tokens on top of the 21 evaluated, so 21 — not 29 — is the pinned
+    /// expectation; changing this to a cache-inclusive total must be a
+    /// deliberate decision.
     #[tokio::test]
     async fn ollama_non_streaming_usage_fields() {
         let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
@@ -1082,6 +1234,249 @@ mod tests {
         assert!(value["error"].is_string(), "{value}");
     }
 
+    // ------------------------------------------------------------------
+    // Streaming x error: a request that asks for a stream but fails before
+    // any stream bytes are committed keeps the dialect's HTTP error shape
+    // (never a half-open stream), and an error after bytes were committed
+    // surfaces in-band, in the dialect's own stream framing, with no
+    // success terminal.
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn streaming_http_errors_use_the_dialect_error_shape() {
+        // Responses: the OpenAI error object. The failure happens before the
+        // stream is committed, so the answer is JSON, never
+        // text/event-stream.
+        let upstream = spawn_fake_upstream(Behavior::Error400).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::Responses,
+            false,
+        );
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1/responses",
+                &responses_request(true),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert_eq!(content_type, "application/json");
+        let value: Value = serde_json::from_str(&body_text(response).await).expect("json error");
+        assert!(value["error"]["message"].is_string(), "{value}");
+        assert!(value["error"]["type"].is_string(), "{value}");
+
+        // Gemini: the google error object.
+        let upstream = spawn_fake_upstream(Behavior::Error400).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::GenerateContent,
+            false,
+        );
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+                &gemini_request(),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value: Value = serde_json::from_str(&body_text(response).await).expect("json error");
+        assert_eq!(value["error"]["code"], 400, "{value}");
+        assert_eq!(value["error"]["status"], "INVALID_ARGUMENT");
+
+        // Ollama: the bare error string, and not an NDJSON stream of done
+        // objects.
+        let upstream = spawn_fake_upstream(Behavior::Error400).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::ChatCompletions,
+            true,
+        );
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/api/chat",
+                &ollama_chat_request(true),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert_ne!(
+            content_type, "application/x-ndjson",
+            "an uncommitted failure is an HTTP error, not a stream"
+        );
+        let value: Value = serde_json::from_str(&body_text(response).await).expect("json error");
+        assert!(value["error"].is_string(), "{value}");
+    }
+
+    // The upstream errors after the proxy committed its first bytes: the
+    // client already holds a 200 and an open stream, so the error surfaces
+    // in-band as the dialect's failure terminal and no success terminal is
+    // ever emitted.
+    #[tokio::test]
+    async fn responses_stream_error_renders_response_failed() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicStreamThenError).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::Responses,
+            false,
+        );
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1/responses",
+                &responses_request(true),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        assert!(
+            text.contains("event: response.failed"),
+            "the failure terminal is missing: {text}"
+        );
+        assert!(
+            !text.contains("response.completed"),
+            "a failed stream must not carry the success terminal: {text}"
+        );
+        let failed = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str::<Value>(data).expect("valid json"))
+            .find(|value| value["type"] == "response.failed")
+            .expect("response.failed event");
+        let message = failed["response"]["error"]["message"]
+            .as_str()
+            .expect("error message string");
+        assert!(
+            message.contains("Overloaded"),
+            "the upstream message must reach the client: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_stream_error_renders_an_error_chunk() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicStreamThenError).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::GenerateContent,
+            false,
+        );
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+                &gemini_request(),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        let chunks: Vec<Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).expect("valid json"))
+            .collect();
+        let errored = chunks
+            .iter()
+            .filter_map(|chunk| chunk["error"]["message"].as_str())
+            .any(|message| message.contains("Overloaded"));
+        assert!(errored, "no chunk carries the error message: {text}");
+        assert!(
+            chunks.iter().all(|chunk| chunk
+                .get("candidates")
+                .and_then(|candidates| candidates.get(0))
+                .and_then(|candidate| candidate.get("finishReason"))
+                .is_none()),
+            "a failed stream must not carry a finishReason: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_stream_error_renders_an_error_line() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicStreamThenError).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::ChatCompletions,
+            true,
+        );
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/api/chat",
+                &ollama_chat_request(true),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = body_text(response).await;
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("ndjson line"))
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .all(|line| line["done"].as_bool() != Some(true)),
+            "a failed stream must not carry a done object: {text}"
+        );
+        let last = lines.last().expect("terminal line");
+        let message = last["error"]
+            .as_str()
+            .expect("terminal line carries the error string");
+        assert!(
+            message.contains("Overloaded"),
+            "the upstream message must reach the client: {message}"
+        );
+    }
+
+    // Without `alt=sse` the stream is a JSON array, and the array framing
+    // must still close as valid JSON after an in-band error: its last
+    // element carries the error.
+    #[tokio::test]
+    async fn gemini_stream_without_alt_error_closes_the_json_array() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicStreamThenError).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::GenerateContent,
+            false,
+        );
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+                &gemini_request(),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        let array: Vec<Value> =
+            serde_json::from_str(&body_text(response).await).expect("a JSON array of chunks");
+        let last = array.last().expect("terminal element");
+        let message = last["error"]["message"]
+            .as_str()
+            .expect("error message string");
+        assert!(
+            message.contains("Overloaded"),
+            "the upstream message must reach the client: {message}"
+        );
+    }
+
     #[tokio::test]
     async fn unknown_methods_under_v1beta_models_are_not_found_in_gemini_shape() {
         let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
@@ -1119,6 +1514,13 @@ mod tests {
         let app = build_router(state);
         let mut body = responses_request(false);
         body["store"] = json!(false);
+        // Conversation continuity (`previous_response_id`) and the codex
+        // knobs (`prompt_cache_key`, `include`) have no typed decode: they
+        // are extras, and the same-format passthrough must still forward
+        // them untouched.
+        body["previous_response_id"] = json!("resp_prev_01");
+        body["prompt_cache_key"] = json!("k1");
+        body["include"] = json!(["reasoning.encrypted_content"]);
         let response = app
             .oneshot(post_json("/providers/dialect-provider/v1/responses", &body))
             .await
@@ -1135,6 +1537,53 @@ mod tests {
             upstream_body, body,
             "same-format Responses must forward byte-identical modulo nothing"
         );
+        assert_eq!(
+            upstream_body["previous_response_id"], "resp_prev_01",
+            "conversation continuity must survive passthrough"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_passthrough_applies_configured_prompt_hygiene() {
+        // Passthrough is JSON-value equal, not byte-for-byte: an operator's
+        // `[provider.prompt_cache].strip_volatile` pointers are also removed
+        // from the raw body on its way upstream (plan 06 phase 3 runs at the
+        // provider edge for same-format hops too).
+        let upstream = spawn_fake_upstream(Behavior::ResponsesNonStream).await;
+        let mut provider = provider_config(
+            "dialect-provider",
+            &upstream,
+            "openai_responses",
+            ProviderRouteKind::Responses,
+            false,
+            None,
+        );
+        provider.prompt_cache = Some(PromptCacheConfig {
+            strip_volatile: vec!["/instructions".to_owned()],
+            inject_markers: false,
+        });
+        let app = build_router(state_from(vec![provider], Vec::new()));
+        let body = responses_request(false);
+        let response = app
+            .oneshot(post_json("/providers/dialect-provider/v1/responses", &body))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let upstream_body = captured(&upstream).await;
+        assert!(
+            upstream_body.get("instructions").is_none(),
+            "the configured strip_volatile pointer must be stripped from the \
+             passthrough body, got {upstream_body}"
+        );
+        // Only the configured pointer is removed: every other field is
+        // intact and the model rewrite still applies (identity here, as no
+        // alias is configured).
+        assert_eq!(upstream_body["input"], body["input"]);
+        assert_eq!(upstream_body["tools"], body["tools"]);
+        assert_eq!(upstream_body["store"], body["store"]);
+        assert_eq!(upstream_body["stream"], body["stream"]);
+        assert_eq!(upstream_body["model"], body["model"]);
     }
 
     #[tokio::test]
@@ -1206,6 +1655,36 @@ mod tests {
             .filter_map(|part| part["text"].as_str().map(str::to_owned))
             .collect();
         assert_eq!(content, "it is 72F");
+        assert_eq!(
+            captured_uri(&upstream).await,
+            "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+            "streaming must select :streamGenerateContent?alt=sse on the upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_same_format_non_stream_keeps_generate_content_url() {
+        let upstream = spawn_fake_upstream(Behavior::GeminiNonStream).await;
+        let state = state_with_provider(
+            &upstream,
+            "gemini_generate_content",
+            ProviderRouteKind::GenerateContent,
+            false,
+        );
+        let app = build_router(state);
+        let response = app
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1beta/models/gemini-2.5-flash:generateContent",
+                &gemini_request(),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            captured_uri(&upstream).await,
+            "/v1beta/models/gemini-2.5-flash:generateContent",
+            "non-streaming must keep :generateContent with no alt query"
+        );
     }
 
     // A Responses knob with no Anthropic equivalent is rejected by name,
@@ -1230,6 +1709,170 @@ mod tests {
         assert!(
             text.contains("store"),
             "the rejection must name store: {text}"
+        );
+    }
+
+    // Conversation continuity lives in `previous_response_id`; the Anthropic
+    // API has no equivalent, so crossing formats must reject it by name,
+    // never silently break what the client thinks is a continuing thread.
+    #[tokio::test]
+    async fn responses_previous_response_id_is_rejected_by_name_cross_format() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::Responses,
+            false,
+        );
+        let mut body = responses_request(false);
+        body["previous_response_id"] = json!("resp_prev_01");
+        let response = build_router(state)
+            .oneshot(post_json("/providers/dialect-provider/v1/responses", &body))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(
+            text.contains("previous_response_id"),
+            "the rejection must name previous_response_id: {text}"
+        );
+    }
+
+    // A tool-level `strict: true` on a Responses function tool carries the
+    // client's structured-output guarantee; crossing to a protocol with no
+    // equivalent must reject it by name, never silently drop it.
+    #[tokio::test]
+    async fn responses_strict_tool_is_rejected_by_name_cross_format() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::Responses,
+            false,
+        );
+        let mut body = responses_request(false);
+        body["tools"][0]["strict"] = json!(true);
+        let response = build_router(state)
+            .oneshot(post_json("/providers/dialect-provider/v1/responses", &body))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(
+            text.contains("strict") && text.contains("get_weather"),
+            "the rejection must name strict and the tool: {text}"
+        );
+    }
+
+    // Same-format Responses passthrough forwards the raw body, so the
+    // tool-level `strict` flag survives untouched.
+    #[tokio::test]
+    async fn responses_strict_tool_survives_same_format() {
+        let upstream = spawn_fake_upstream(Behavior::ResponsesNonStream).await;
+        let state = state_with_provider(
+            &upstream,
+            "openai_responses",
+            ProviderRouteKind::Responses,
+            false,
+        );
+        let app = build_router(state);
+        let mut body = responses_request(false);
+        body["tools"][0]["strict"] = json!(true);
+        let response = app
+            .oneshot(post_json("/providers/dialect-provider/v1/responses", &body))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        let upstream_body = captured(&upstream).await;
+        assert_eq!(
+            upstream_body["tools"][0]["strict"],
+            json!(true),
+            "same-format passthrough must keep tools[0].strict"
+        );
+    }
+
+    // A Responses server tool (`{"type": "web_search"}`) has no Anthropic
+    // equivalent; crossing formats must reject it by name, never silently
+    // change what the model can do.
+    #[tokio::test]
+    async fn responses_web_search_is_rejected_by_name_cross_format() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::Responses,
+            false,
+        );
+        let mut body = responses_request(false);
+        let function_tool = body["tools"][0].clone();
+        body["tools"] = json!([function_tool, {"type": "web_search"}]);
+        let response = build_router(state)
+            .oneshot(post_json("/providers/dialect-provider/v1/responses", &body))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = body_text(response).await;
+        assert!(
+            text.contains("web_search"),
+            "the rejection must name web_search: {text}"
+        );
+    }
+
+    // The Gemini server tool (`{"googleSearch": {}}`) is rejected the same
+    // way, and the Gemini-dialect client gets the google error shape.
+    #[tokio::test]
+    async fn gemini_google_search_is_rejected_by_name_cross_format() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::GenerateContent,
+            false,
+        );
+        let mut body = gemini_request();
+        body["tools"] = json!([{"googleSearch": {}}]);
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1beta/models/gemini-2.5-flash:generateContent",
+                &body,
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let value: Value = serde_json::from_str(&body_text(response).await).expect("json error");
+        assert_eq!(value["error"]["code"], 400, "{value}");
+        let message = value["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("googleSearch"),
+            "the rejection must name googleSearch: {message}"
+        );
+    }
+
+    // Same-format Responses passthrough forwards the raw body, so a server
+    // tool the upstream itself supports survives untouched.
+    #[tokio::test]
+    async fn responses_web_search_survives_same_format() {
+        let upstream = spawn_fake_upstream(Behavior::ResponsesNonStream).await;
+        let state = state_with_provider(
+            &upstream,
+            "openai_responses",
+            ProviderRouteKind::Responses,
+            false,
+        );
+        let app = build_router(state);
+        let mut body = responses_request(false);
+        let function_tool = body["tools"][0].clone();
+        body["tools"] = json!([function_tool, {"type": "web_search"}]);
+        let response = app
+            .oneshot(post_json("/providers/dialect-provider/v1/responses", &body))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        let upstream_body = captured(&upstream).await;
+        assert_eq!(
+            upstream_body["tools"][1],
+            json!({"type": "web_search"}),
+            "same-format passthrough must keep the server tool verbatim"
         );
     }
 
@@ -1274,18 +1917,27 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // /api/tags lists the provider's models in the Ollama shape.
+    // /api/tags lists the provider's static catalog in the Ollama shape,
+    // the deduplicated union of a pool's member catalogs, and a 404 in
+    // Ollama error shape for an unknown provider.
     // ------------------------------------------------------------------
 
     #[tokio::test]
     async fn ollama_tags_lists_models_from_the_catalog() {
         let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
-        let state = state_with_provider(
+        let provider = provider_config(
+            "dialect-provider",
             &upstream,
             "anthropic_messages",
             ProviderRouteKind::ChatCompletions,
             true,
+            Some(ProviderCatalogConfig {
+                mode: ProviderCatalogMode::Static,
+                models: vec![catalog_entry("alpha-model"), catalog_entry("beta-model")],
+                ..Default::default()
+            }),
         );
+        let state = state_from(vec![provider], Vec::new());
         let response = build_router(state)
             .oneshot(
                 Request::builder()
@@ -1298,12 +1950,304 @@ mod tests {
             .expect("served");
         assert_eq!(response.status(), StatusCode::OK);
         let value: Value = serde_json::from_str(&body_text(response).await).expect("json response");
-        let models = value["models"].as_array().cloned().unwrap_or_default();
-        // The static catalog seeds a default model set; the shape is what the
-        // assertion pins (name + model per entry).
-        for model in &models {
-            assert!(model["name"].is_string(), "{model}");
-            assert!(model["model"].is_string(), "{model}");
-        }
+        // An entry carries more than its id (what an Ollama client requires of
+        // a listing); which models are listed is what this pins.
+        let listed = Value::Array(
+            value["models"]
+                .as_array()
+                .map(|models| {
+                    models
+                        .iter()
+                        .map(|model| json!({"name": model["name"], "model": model["model"]}))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        );
+        assert_eq!(
+            listed,
+            json!([
+                {"name": "alpha-model", "model": "alpha-model"},
+                {"name": "beta-model", "model": "beta-model"},
+            ]),
+            "the catalog must list exactly its two static entries, name == model"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_tags_for_a_pool_lists_the_deduplicated_union() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
+        let dialect_a = provider_config(
+            "dialect-a",
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::ChatCompletions,
+            true,
+            Some(ProviderCatalogConfig {
+                mode: ProviderCatalogMode::Static,
+                models: vec![catalog_entry("alpha"), catalog_entry("shared")],
+                ..Default::default()
+            }),
+        );
+        let dialect_b = provider_config(
+            "dialect-b",
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::ChatCompletions,
+            true,
+            Some(ProviderCatalogConfig {
+                mode: ProviderCatalogMode::Static,
+                models: vec![catalog_entry("shared"), catalog_entry("beta")],
+                ..Default::default()
+            }),
+        );
+        let pool = toml::from_str::<PoolFile>(
+            "[pool]\nname=\"duo\"\nmembers=[\"dialect-a\",\"dialect-b\"]\n",
+        )
+        .expect("pool file parses")
+        .pool;
+        let state = state_from(vec![dialect_a, dialect_b], vec![pool]);
+        let response = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/providers/duo/api/tags")
+                    .body(Body::empty())
+                    .expect("body"),
+            )
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value = serde_json::from_str(&body_text(response).await).expect("json response");
+        let names: Vec<&str> = value["models"]
+            .as_array()
+            .expect("models is an array")
+            .iter()
+            .map(|model| model["name"].as_str().expect("name is a string"))
+            .collect();
+        assert_eq!(
+            names,
+            ["alpha", "shared", "beta"],
+            "union of both members' catalogs, shared listed once"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_tags_for_an_unknown_provider_is_a_not_found_error_in_ollama_shape() {
+        let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::ChatCompletions,
+            true,
+        );
+        let response = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/providers/nope/api/tags")
+                    .body(Body::empty())
+                    .expect("body"),
+            )
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let value: Value = serde_json::from_str(&body_text(response).await).expect("json response");
+        let error = value["error"]
+            .as_str()
+            .expect("ollama error body: error is a string");
+        assert!(
+            error.contains("nope"),
+            "the message names the provider: {error}"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Usage ledger (08-2): each new dialect's request lands exactly one
+    // completed row carrying its dialect, route kind, provider, streaming
+    // flag and the upstream's usage numbers. The write path was already
+    // real when these were written (lifecycle.rs emits RequestReceived
+    // with client_dialect_str / route_kind_str and ResponseCompleted with
+    // usage), so they pass on current code; they would fail if
+    // `client_dialect_str` (crates/llm-proxy-engine/src/lifecycle.rs)
+    // returned "openai_chat" for the OpenAiResponses/Gemini/Ollama arms —
+    // every `client_protocol` assertion below pins one distinct string.
+    // ------------------------------------------------------------------
+
+    fn open_ledger(path: &Path) -> Arc<SqliteEventBus> {
+        Arc::new(
+            SqliteEventBus::open(
+                path,
+                RetentionPolicy {
+                    max_age: None,
+                    max_rows: None,
+                    prune_every: Duration::from_secs(3600),
+                },
+            )
+            .expect("ledger opens"),
+        )
+    }
+
+    async fn close_ledger(bus: Arc<SqliteEventBus>) {
+        tokio::task::spawn_blocking(move || bus.close())
+            .await
+            .expect("close joins");
+    }
+
+    async fn ledger_rows(db: &Path) -> Vec<RequestRow> {
+        UsageReader::new(db)
+            .requests(RequestFilter {
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .expect("rows")
+            .rows
+    }
+
+    /// The completed row every dialect request must produce, beyond its
+    /// dialect-specific strings.
+    fn assert_completed_row(row: &RequestRow, dialect: &str, route_kind: &str, streaming: bool) {
+        assert_eq!(row.client_protocol.as_deref(), Some(dialect), "{row:?}");
+        assert_eq!(row.route_kind.as_deref(), Some(route_kind), "{row:?}");
+        assert_eq!(row.provider.as_deref(), Some("dialect-provider"), "{row:?}");
+        assert_eq!(row.streaming, Some(streaming), "{row:?}");
+        assert_eq!(row.state, "completed", "{row:?}");
+    }
+
+    /// The Anthropic fake's usage: input 21 (cache reads excluded, core
+    /// semantics), output 6, cache_read 8, cache_creation 4, no reasoning.
+    fn assert_row_tokens(
+        row: &RequestRow,
+        input: i64,
+        output: i64,
+        cache_read: i64,
+        cache_creation: i64,
+    ) {
+        let tokens = row.tokens.as_ref().expect("usage is on the row");
+        assert_eq!(tokens.input, input, "{row:?}");
+        assert_eq!(tokens.output, output, "{row:?}");
+        assert_eq!(tokens.cache_read, cache_read, "{row:?}");
+        assert_eq!(tokens.cache_creation, cache_creation, "{row:?}");
+        assert_eq!(tokens.reasoning, 0, "{row:?}");
+    }
+
+    #[tokio::test]
+    async fn responses_request_is_recorded_with_its_dialect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("usage.db");
+        let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
+        let bus = open_ledger(&db);
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::Responses,
+            false,
+        )
+        .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1/responses",
+                &responses_request(false),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        close_ledger(bus).await;
+        let rows = ledger_rows(&db).await;
+        assert_eq!(rows.len(), 1, "exactly one ledger row: {rows:?}");
+        let row = rows.first().expect("the one row");
+        assert_completed_row(row, "openai_responses", "responses", false);
+        assert_row_tokens(row, 21, 6, 8, 4);
+    }
+
+    #[tokio::test]
+    async fn gemini_request_is_recorded_with_its_dialect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("usage.db");
+        let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
+        let bus = open_ledger(&db);
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::GenerateContent,
+            false,
+        )
+        .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1beta/models/gemini-2.5-flash:generateContent",
+                &gemini_request(),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        close_ledger(bus).await;
+        let rows = ledger_rows(&db).await;
+        assert_eq!(rows.len(), 1, "exactly one ledger row: {rows:?}");
+        let row = rows.first().expect("the one row");
+        assert_completed_row(row, "gemini", "generate_content", false);
+        assert_row_tokens(row, 21, 6, 8, 4);
+    }
+
+    #[tokio::test]
+    async fn ollama_request_is_recorded_with_its_dialect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("usage.db");
+        let upstream = spawn_fake_upstream(Behavior::AnthropicNonStream { tool_call: false }).await;
+        let bus = open_ledger(&db);
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::ChatCompletions,
+            true,
+        )
+        .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/api/chat",
+                &ollama_chat_request(false),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        close_ledger(bus).await;
+        let rows = ledger_rows(&db).await;
+        assert_eq!(rows.len(), 1, "exactly one ledger row: {rows:?}");
+        let row = rows.first().expect("the one row");
+        assert_completed_row(row, "ollama", "chat_completions", false);
+        assert_row_tokens(row, 21, 6, 8, 4);
+    }
+
+    #[tokio::test]
+    async fn streamed_dialect_request_is_recorded_after_the_stream_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("usage.db");
+        let upstream = spawn_fake_upstream(Behavior::AnthropicStream { tool_call: false }).await;
+        let bus = open_ledger(&db);
+        let state = state_with_provider(
+            &upstream,
+            "anthropic_messages",
+            ProviderRouteKind::Responses,
+            false,
+        )
+        .with_event_bus(Arc::clone(&bus) as Arc<dyn EventBus>);
+        let response = build_router(state)
+            .oneshot(post_json(
+                "/providers/dialect-provider/v1/responses",
+                &responses_request(true),
+            ))
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::OK);
+        // The completion row is written when the stream ends, so the SSE
+        // body must be drained before the ledger closes.
+        let text = body_text(response).await;
+        assert!(text.contains("event: response.completed"), "{text}");
+        close_ledger(bus).await;
+        let rows = ledger_rows(&db).await;
+        assert_eq!(rows.len(), 1, "exactly one ledger row: {rows:?}");
+        let row = rows.first().expect("the one row");
+        assert_completed_row(row, "openai_responses", "responses", true);
+        assert_eq!(row.tokens.as_ref().map(|tokens| tokens.input), Some(21));
     }
 }

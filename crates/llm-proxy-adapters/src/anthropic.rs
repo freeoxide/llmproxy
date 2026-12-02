@@ -1,8 +1,6 @@
 //! Anthropic Messages API provider adapter: translates core requests,
 //! responses, and event streams to and from the Anthropic wire format.
 
-use std::sync::LazyLock;
-
 use llm_proxy_protocol::anthropic::{MessageEvent, MessageResponse};
 use llm_proxy_protocol::core::{
     ContentKind, CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreResponse, CoreRole,
@@ -20,27 +18,7 @@ use crate::sse::SseFrame;
 
 const ANTHROPIC_DEFAULT_MAX_TOKENS: i32 = 4096;
 
-#[inline]
-#[expect(
-    clippy::expect_used,
-    reason = "every caller passes a json! {{...}} literal, which is always an object; the \
-              invariant is local to this module's call sites"
-)]
-fn json_object(val: &mut serde_json::Value) -> &mut serde_json::Map<String, serde_json::Value> {
-    val.as_object_mut()
-        .expect("json! macro with {{...}} always produces a JSON object")
-}
-
-#[expect(
-    clippy::expect_used,
-    reason = "the pattern is a compile-time-constant regex literal; a failure is a programming \
-              error caught the moment this static is first used, not a runtime input"
-)]
-static INVALID_TOOL_USE_ID_CHAR: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"[^A-Za-z0-9_]").expect("valid regex"));
-
 fn sanitize_tool_name(name: &str) -> (String, bool) {
-    use std::fmt::Write;
     let sentinel = "__llmp_";
     let max_len = 128;
     let mut result = String::with_capacity(name.len() * 3 + sentinel.len());
@@ -52,12 +30,8 @@ fn sanitize_tool_name(name: &str) -> (String, bool) {
         } else {
             let mut buf = [0u8; 4];
             let encoded = ch.encode_utf8(&mut buf);
-            #[expect(
-                clippy::expect_used,
-                reason = "writing into a String cannot fail (no formatter errors on a String)"
-            )]
             for &byte in encoded.as_bytes() {
-                write!(result, "_0x{:02x}_", byte).expect("write! to String is infallible");
+                result.push_str(&format!("_0x{byte:02x}_"));
             }
             changed = true;
         }
@@ -161,7 +135,16 @@ const fn hex_digit(b: u8) -> Option<u8> {
 }
 
 fn sanitize_tool_use_id(id: &str) -> String {
-    let sanitized: String = INVALID_TOOL_USE_ID_CHAR.replace_all(id, "_").into_owned();
+    let sanitized: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     if sanitized.len() > 256 {
         let mut end = 256;
         while !sanitized.is_char_boundary(end) && end > 0 {
@@ -302,6 +285,7 @@ impl AnthropicStreamDecoder {
                     index: idx,
                     id,
                     name: original_name,
+                    signature: None,
                 });
             }
             _ => {
@@ -643,6 +627,7 @@ fn edit_raw_anthropic_request(
         &sampling,
         &target.upstream_model,
         sampling.max_tokens,
+        target.lossy,
     )? {
         obj.insert("thinking".to_owned(), thinking);
     }
@@ -695,15 +680,22 @@ fn encode_normalized_request(
     let system = encode_system(&core.system, &core.messages);
     let messages = encode_messages(&core.messages);
     let tools = encode_tools_for_target(core, client, target);
-    let tool_choice = encode_tool_choice_for_target(core, client);
+    let tool_choice = encode_tool_choice_for_target(core, client, target)?;
 
-    let mut req = serde_json::json!({
-        "model": target.upstream_model,
-        "max_tokens": core.sampling.max_tokens.unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS),
-        "messages": messages,
-    });
-
-    let obj = json_object(&mut req);
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "model".to_owned(),
+        serde_json::Value::String(target.upstream_model.clone()),
+    );
+    obj.insert(
+        "max_tokens".to_owned(),
+        serde_json::Value::from(
+            core.sampling
+                .max_tokens
+                .unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS),
+        ),
+    );
+    obj.insert("messages".to_owned(), serde_json::Value::Array(messages));
 
     if let Some(sys) = system {
         obj.insert("system".to_owned(), sys);
@@ -749,6 +741,7 @@ fn encode_normalized_request(
                 .max_tokens
                 .unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS),
         ),
+        target.lossy,
     )? {
         obj.insert("thinking".to_owned(), thinking);
     }
@@ -759,7 +752,7 @@ fn encode_normalized_request(
         obj.insert(name, value);
     }
 
-    Ok(req)
+    Ok(serde_json::Value::Object(obj))
 }
 
 /// Tools for the cross-format path: plain function tools encode as usual;
@@ -803,18 +796,29 @@ fn encode_tools_for_target(
 
 /// `tool_choice` for the cross-format path, mapping the OpenAI Chat
 /// `parallel_tool_calls` knob onto Anthropic's `disable_parallel_tool_use`.
+/// An unmapped core variant rejects (or drops under `target.lossy`) through
+/// the shared `resolve_tool_choice` policy.
 fn encode_tool_choice_for_target(
     core: &CoreRequest,
     client: &super::client_wire::ClientWireRequest,
-) -> Option<serde_json::Value> {
-    let mut encoded = core.tool_choice.as_ref().and_then(encode_tool_choice);
+    target: &ProviderAdapterTarget,
+) -> Result<Option<serde_json::Value>, ProviderError> {
+    let mut encoded = match core.tool_choice.as_ref() {
+        Some(tc) => super::client_wire::resolve_tool_choice(
+            tc,
+            target.lossy,
+            protocols::ANTHROPIC_MESSAGES,
+            tool_choice_value,
+        )?,
+        None => None,
+    };
     let parallel = client
         .body
         .as_object()
         .and_then(|obj| obj.get("parallel_tool_calls"))
         .and_then(serde_json::Value::as_bool);
     let Some(parallel) = parallel else {
-        return encoded;
+        return Ok(encoded);
     };
     let disable = serde_json::json!(!parallel);
     match encoded.as_mut().and_then(serde_json::Value::as_object_mut) {
@@ -828,7 +832,7 @@ fn encode_tool_choice_for_target(
             }));
         }
     }
-    encoded
+    Ok(encoded)
 }
 
 fn map_anthropic_stop_reason(reason: &str) -> StopReason {
@@ -923,11 +927,15 @@ fn build_anthropic_usage(
 fn encode_cache_control_marker(
     cache: &llm_proxy_protocol::core::CacheControl,
 ) -> serde_json::Value {
-    let mut marker = serde_json::json!({"type": cache.r#type.as_str()});
+    let mut marker = serde_json::Map::new();
+    marker.insert(
+        "type".to_owned(),
+        serde_json::Value::String(cache.r#type.as_str().to_owned()),
+    );
     if let Some(ttl) = &cache.ttl {
-        json_object(&mut marker).insert("ttl".to_owned(), serde_json::Value::String(ttl.clone()));
+        marker.insert("ttl".to_owned(), serde_json::Value::String(ttl.clone()));
     }
-    marker
+    serde_json::Value::Object(marker)
 }
 
 fn encode_content_blocks(content: &[CoreContent]) -> serde_json::Value {
@@ -938,17 +946,19 @@ fn encode_content_blocks(content: &[CoreContent]) -> serde_json::Value {
                 if text.is_empty() {
                     return None;
                 }
-                let mut block = serde_json::json!({
-                    "type": "text",
-                    "text": text,
-                });
+                let mut block = serde_json::Map::new();
+                block.insert(
+                    "type".to_owned(),
+                    serde_json::Value::String("text".to_owned()),
+                );
+                block.insert("text".to_owned(), serde_json::Value::String(text.clone()));
                 if let Some(cache) = cache {
-                    json_object(&mut block).insert(
+                    block.insert(
                         "cache_control".to_owned(),
                         encode_cache_control_marker(cache),
                     );
                 }
-                Some(block)
+                Some(serde_json::Value::Object(block))
             }
             CoreContent::ToolResult {
                 tool_use_id,
@@ -971,21 +981,26 @@ fn encode_content_blocks(content: &[CoreContent]) -> serde_json::Value {
                     })
                     .collect::<String>();
                 let sanitized_id = sanitize_tool_use_id(tool_use_id);
-                let mut block = serde_json::json!({
-                    "type": "tool_result",
-                    "tool_use_id": sanitized_id,
-                    "content": result_text,
-                });
+                let mut block = serde_json::Map::new();
+                block.insert(
+                    "type".to_owned(),
+                    serde_json::Value::String("tool_result".to_owned()),
+                );
+                block.insert(
+                    "tool_use_id".to_owned(),
+                    serde_json::Value::String(sanitized_id),
+                );
+                block.insert("content".to_owned(), serde_json::Value::String(result_text));
                 if *is_error {
-                    json_object(&mut block).insert("is_error".to_owned(), serde_json::json!(true));
+                    block.insert("is_error".to_owned(), serde_json::Value::Bool(true));
                 }
                 if let Some(cache) = cache {
-                    json_object(&mut block).insert(
+                    block.insert(
                         "cache_control".to_owned(),
                         encode_cache_control_marker(cache),
                     );
                 }
-                Some(block)
+                Some(serde_json::Value::Object(block))
             }
             CoreContent::Image { source } => Some(serde_json::json!({
                 "type": "image",
@@ -1020,15 +1035,16 @@ fn encode_system(system: &[CoreContent], messages: &[CoreMessage]) -> Option<ser
                 if text.is_empty() {
                     return None;
                 }
-                let mut block = serde_json::json!({
-                    "type": "text",
-                    "text": text,
-                });
+                let mut block = serde_json::Map::new();
+                block.insert(
+                    "type".to_owned(),
+                    serde_json::Value::String("text".to_owned()),
+                );
+                block.insert("text".to_owned(), serde_json::Value::String(text.clone()));
                 if let Some(cc) = cache {
-                    json_object(&mut block)
-                        .insert("cache_control".to_owned(), encode_cache_control_marker(cc));
+                    block.insert("cache_control".to_owned(), encode_cache_control_marker(cc));
                 }
-                Some(block)
+                Some(serde_json::Value::Object(block))
             }
             other => {
                 tracing::warn!(
@@ -1095,22 +1111,27 @@ fn encode_tools(tools: &[CoreTool]) -> Vec<serde_json::Value> {
                 serde_json::json!({"type": "object", "properties": {}})
             };
             let (sanitized_name, _changed) = sanitize_tool_name(&t.name);
-            let mut tool = serde_json::json!({
-                "name": sanitized_name,
-                "input_schema": schema,
-            });
+            let mut tool = serde_json::Map::new();
+            tool.insert("name".to_owned(), serde_json::Value::String(sanitized_name));
+            tool.insert("input_schema".to_owned(), schema);
             if let Some(ref desc) = t.description {
-                json_object(&mut tool).insert(
+                tool.insert(
                     "description".to_owned(),
                     serde_json::Value::String(desc.clone()),
                 );
             }
-            tool
+            serde_json::Value::Object(tool)
         })
         .collect()
 }
 
-fn encode_tool_choice(tc: &CoreToolChoice) -> Option<serde_json::Value> {
+/// Anthropic takes the generic modes as `{"type": ...}` objects and a named
+/// function as `{"type": "tool", "name": ...}`; a client `Raw` choice
+/// forwards verbatim. A future core variant has no wired mapping yet
+/// (`CoreToolChoice` is `#[non_exhaustive]`); the shared
+/// `resolve_tool_choice` policy turns that missing mapping into a named
+/// rejection (or a lossy drop) instead of a silent omission.
+fn tool_choice_value(tc: &CoreToolChoice) -> Option<serde_json::Value> {
     match tc {
         CoreToolChoice::Auto => Some(serde_json::json!({"type": "auto"})),
         CoreToolChoice::Any => Some(serde_json::json!({"type": "any"})),
@@ -1135,33 +1156,40 @@ fn encode_assistant_content(content: &[CoreContent]) -> serde_json::Value {
                 if text.is_empty() {
                     return None;
                 }
-                let mut block = serde_json::json!({
-                    "type": "text",
-                    "text": text,
-                });
+                let mut block = serde_json::Map::new();
+                block.insert(
+                    "type".to_owned(),
+                    serde_json::Value::String("text".to_owned()),
+                );
+                block.insert("text".to_owned(), serde_json::Value::String(text.clone()));
                 if let Some(cache) = cache {
-                    json_object(&mut block).insert(
+                    block.insert(
                         "cache_control".to_owned(),
                         encode_cache_control_marker(cache),
                     );
                 }
-                Some(block)
+                Some(serde_json::Value::Object(block))
             }
             CoreContent::Thinking { text, signature } => {
                 if text.is_empty() {
                     return None;
                 }
-                let mut block = serde_json::json!({
-                    "type": "thinking",
-                    "thinking": text,
-                });
+                let mut block = serde_json::Map::new();
+                block.insert(
+                    "type".to_owned(),
+                    serde_json::Value::String("thinking".to_owned()),
+                );
+                block.insert(
+                    "thinking".to_owned(),
+                    serde_json::Value::String(text.clone()),
+                );
                 if let Some(sig) = signature {
-                    json_object(&mut block).insert(
+                    block.insert(
                         "signature".to_owned(),
                         serde_json::Value::String(sig.clone()),
                     );
                 }
-                Some(block)
+                Some(serde_json::Value::Object(block))
             }
             CoreContent::ToolUse {
                 id, name, input, ..
@@ -1302,6 +1330,13 @@ mod tests {
     #[test]
     fn sanitize_tool_use_id_empty_becomes_default() {
         assert_eq!(sanitize_tool_use_id(""), "tool_result");
+    }
+
+    #[test]
+    fn sanitised_tool_use_id_keeps_ascii_word_chars_and_replaces_the_rest() {
+        assert_eq!(sanitize_tool_use_id("call-1.x"), "call_1_x");
+        assert_eq!(sanitize_tool_use_id("é"), "_");
+        assert_eq!(sanitize_tool_use_id("ok_1"), "ok_1");
     }
 
     #[test]
@@ -2411,6 +2446,61 @@ mod tests {
     }
 
     #[test]
+    fn cross_format_thinking_that_cannot_fit_under_max_tokens_errors() {
+        // A Chat client asking for reasoning with a `max_tokens` below the
+        // model's minimum thinking budget gets a request error naming the
+        // limit instead of a silently non-thinking answer (02-4).
+        let mut core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }]);
+        core.sampling.reasoning_effort = Some("low".into());
+        core.sampling.max_tokens = Some(512);
+        let client = ClientWireRequest::new(
+            ClientWireFormat::OpenAiChatCompletions,
+            serde_json::json!({
+                "model": core.model.requested,
+                "max_tokens": 512,
+                "messages": [],
+                "reasoning_effort": "low",
+            }),
+        );
+        let adapter = AnthropicAdapter::new();
+        let target = make_target();
+        let err = adapter
+            .encode_request(&core, &target, &client)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot fit under max_tokens"), "{err}");
+        assert!(err.contains("1024"), "{err}");
+    }
+
+    #[test]
+    fn top_k_from_core_reaches_anthropic_body() {
+        let mut core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }]);
+        core.sampling.top_k = Some(5);
+        let adapter = AnthropicAdapter::new();
+        let target = make_target();
+        let proxy_req = adapter
+            .encode_request(&core, &target, &chat_client(&core))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(
+            body["top_k"], 5,
+            "core top_k must reach the Anthropic request body: {body}"
+        );
+    }
+
+    #[test]
     fn same_format_passthrough_translates_a_foreign_reasoning_effort() {
         // An Anthropic-dialect body carrying the OpenAI `reasoning_effort`
         // field: passthrough still strips it and translates it into a native
@@ -2444,6 +2534,68 @@ mod tests {
         assert_eq!(body["thinking"]["budget_tokens"], 2_048);
         // Unknown fields survive same-format passthrough untouched.
         assert_eq!(body["future_field"], "kept verbatim");
+    }
+
+    #[test]
+    fn same_format_passthrough_keeps_output_config() {
+        // An Anthropic-dialect body with the native `output_config` object:
+        // same-format passthrough forwards it unchanged, subkeys included
+        // (02-9 pins this in CI; only a manual probe named it before).
+        let core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }]);
+        let output_config =
+            serde_json::json!({"effort": "low", "format": {"type": "json_schema", "schema": {}}});
+        let client = ClientWireRequest::new(
+            ClientWireFormat::AnthropicMessages,
+            serde_json::json!({
+                "model": core.model.requested,
+                "max_tokens": 4096,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": output_config,
+            }),
+        );
+        let adapter = AnthropicAdapter::new();
+        let target = make_target();
+        let proxy_req = adapter.encode_request(&core, &target, &client).unwrap();
+
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(body["output_config"], output_config);
+    }
+
+    #[test]
+    fn cross_format_output_config_is_carried_to_anthropic() {
+        // A Chat-dialect client's `output_config` reaches the Anthropic
+        // upstream verbatim instead of being rejected by name: Anthropic
+        // accepts the field natively with the identical shape (02-9).
+        let core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }]);
+        let output_config =
+            serde_json::json!({"effort": "low", "format": {"type": "json_schema", "schema": {}}});
+        let client = ClientWireRequest::new(
+            ClientWireFormat::OpenAiChatCompletions,
+            serde_json::json!({
+                "model": core.model.requested,
+                "max_tokens": 4096,
+                "messages": [],
+                "output_config": output_config,
+            }),
+        );
+        let adapter = AnthropicAdapter::new();
+        let target = make_target();
+        let proxy_req = adapter.encode_request(&core, &target, &client).unwrap();
+
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(body["output_config"], output_config);
     }
 
     #[test]

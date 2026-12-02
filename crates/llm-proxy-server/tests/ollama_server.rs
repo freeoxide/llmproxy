@@ -295,10 +295,11 @@ mod tests {
             config,
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             build,
             catalog_dir,
         )
+        .expect("app state")
     }
 
     /// A state with `[server.ollama]` pointing at `target` (off when
@@ -339,6 +340,7 @@ mod tests {
             mode: llm_proxy_core::AuthMode::ClientKeys,
             clients,
             admin: None,
+            legacy_bare_tokens: false,
         })
         .expect("valid client auth")
     }
@@ -1312,7 +1314,7 @@ mod tests {
             let mut authorized = request(method.clone(), path, body.as_ref());
             authorized.headers_mut().insert(
                 header::AUTHORIZATION,
-                "Bearer sekrit-token".parse().expect("header"),
+                "Bearer laptop.sekrit-token".parse().expect("header"),
             );
             let response = app.clone().oneshot(authorized).await.expect("served");
             assert_eq!(response.status(), StatusCode::OK, "{method} {path}");

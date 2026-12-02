@@ -1,11 +1,13 @@
 //! Hot reload (plan 07 step 11, backlog 23): re-read the provider and pool
-//! files and swap them in, one provider at a time, without dropping
-//! in-flight requests — and refuse, whole and up front, any change that
-//! needs a restart.
+//! files and swap the provider and pool set atomically (a new engine over a
+//! new registry) — and refuse, whole and up front, any change that needs a
+//! restart. In-flight requests finish on the engine they hold; unchanged
+//! providers keep their pooled upstream connections.
 //!
 //! What reload may change: the provider and pool files under `providers/`.
-//! What it must refuse: anything under `[server]`, `[auth]` or `[storage]`
-//! — those are wired into listeners, middleware and the ledger, and
+//! What it must refuse: anything under `[server]`, `[auth]` (including the
+//! `[auth.admin] key_store`), `[storage]`, `[replica]` or `[mcp]` — those
+//! are wired into listeners, middleware, stores and the ledger, and
 //! applying half of them would be worse than refusing. The refusal names
 //! the exact fields and changes nothing.
 //!
@@ -132,15 +134,27 @@ pub async fn reload_registry(
     .map_err(|error| anyhow::anyhow!("the reload's config gates task failed: {error}"))??;
 
     let current = state.providers();
+    let current_egress = state.egress_clients();
     let report = diff_registries(&current, &registry);
 
-    // Egress clients are per-provider; rebuild them from the new registry.
-    let egress = crate::state::build_egress_clients(&next, &registry)?;
+    // Egress clients are per-provider; rebuild them from the new registry,
+    // reusing the previous client — and the pooled upstream connections in
+    // it — for providers whose egress proxy and upstream timeouts are
+    // unchanged. Changed and added providers get fresh pools.
+    let egress = crate::state::build_egress_clients(
+        &next,
+        &registry,
+        Some((state.app_config(), &current, &current_egress)),
+    )?;
 
     // Build and validate the replacement engine from the proposed config
     // before touching anything live — including the config snapshot the
     // serving engine reads, so a refused build really applies nothing. The
-    // snapshot and engine slot then advance together.
+    // snapshot swap and the engine swap are two statements. This is safe
+    // because the restart-required gate above guarantees the snapshots are
+    // equal in everything the engine reads per stage (`[server]`, `[auth]`,
+    // `[storage]`, `[replica]`, `[mcp]`); a request observing the pair
+    // mid-swap sees an indistinguishable config.
     let next_config = std::sync::Arc::new(next);
     let engine = state
         .build_engine_from_parts_with_config(&std::sync::Arc::new(registry), egress, &next_config)
@@ -316,6 +330,37 @@ messages = "messages"
         .expect("provider file");
     }
 
+    fn write_provider_with_egress(
+        dir: &Path,
+        name: &str,
+        endpoint: &str,
+        marker_port: u16,
+        proxy: &str,
+    ) {
+        std::fs::create_dir_all(dir.join("providers")).expect("providers dir");
+        std::fs::write(
+            dir.join(format!("providers/{name}.toml")),
+            format!(
+                r#"[provider]
+name = "{name}"
+api_key = "key-{name}"
+auth_style = "x-api-key"
+[provider.adapters.messages]
+protocol = "anthropic_messages"
+endpoint = "{endpoint}"
+[provider.egress]
+proxy = "{proxy}"
+[provider.routes]
+messages = "messages"
+
+[provider.model_aliases]
+"m" = "{marker_port}"
+"#
+            ),
+        )
+        .expect("provider file");
+    }
+
     fn write_config(dir: &Path, extra: &str) -> PathBuf {
         let path = dir.join("config.toml");
         std::fs::write(
@@ -334,17 +379,20 @@ server_name = "reload-test"
         path
     }
 
-    async fn spawn_echo_upstream(delay: Duration) -> (String, std::net::SocketAddr) {
+    async fn spawn_echo_upstream(delay: Duration, tokens: u32) -> (String, std::net::SocketAddr) {
         let app = Router::new().route(
             "/{*path}",
             axum::routing::post(move || async move {
                 if !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
+                let body = format!(
+                    r#"{{"id":"msg_1","type":"message","role":"assistant","content":[{{"type":"text","text":"upstream says hi"}}],"model":"m","stop_reason":"end_turn","stop_sequence":null,"usage":{{"input_tokens":{tokens},"output_tokens":2}}}}"#,
+                );
                 (
                     StatusCode::OK,
                     [("content-type", "application/json")],
-                    r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"upstream says hi"}],"model":"m","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":2}}"#,
+                    body,
                 )
             }),
         );
@@ -414,9 +462,11 @@ server_name = "reload-test"
     #[tokio::test]
     async fn a_provider_swap_leaves_in_flight_requests_on_other_providers_running() {
         let dir = tempfile::tempdir().expect("tempdir");
-        // slow upstream for provider "slow", fast for "quick".
-        let (slow_endpoint, _slow_addr) = spawn_echo_upstream(Duration::from_millis(800)).await;
-        let (quick_endpoint, _quick_addr) = spawn_echo_upstream(Duration::ZERO).await;
+        // slow upstream for provider "slow", fast for "quick". The usage
+        // values differ (3 / 5 / 7) so the assertions can tell which
+        // upstream actually served.
+        let (slow_endpoint, _slow_addr) = spawn_echo_upstream(Duration::from_millis(800), 3).await;
+        let (quick_endpoint, _quick_addr) = spawn_echo_upstream(Duration::ZERO, 5).await;
         write_provider(dir.path(), "slow", &slow_endpoint, 1);
         write_provider(dir.path(), "quick", &quick_endpoint, 2);
         let _config = write_config(dir.path(), "");
@@ -437,8 +487,15 @@ server_name = "reload-test"
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
 
+        // Sanity: the old quick upstream is distinguishable — it serves 5.
+        let before = engine
+            .execute(engine_request("quick"))
+            .await
+            .expect("the pre-reload request reaches the old quick upstream");
+        assert_eq!(before.core.usage.input_tokens, 5);
+
         // Change ONLY the quick provider: point it at a new upstream.
-        let (new_quick_endpoint, _new_addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (new_quick_endpoint, _new_addr) = spawn_echo_upstream(Duration::ZERO, 7).await;
         write_provider(dir.path(), "quick", &new_quick_endpoint, 3);
         let report = reload_registry(&state, &dir.path().join("config.toml"), None)
             .await
@@ -462,7 +519,7 @@ server_name = "reload-test"
             .execute(engine_request("quick"))
             .await
             .expect("the reloaded provider serves");
-        assert_eq!(response.core.usage.input_tokens, 3);
+        assert_eq!(response.core.usage.input_tokens, 7);
     }
 
     /// Restart-required refusal: a `[server]` change refuses the reload and
@@ -470,7 +527,7 @@ server_name = "reload-test"
     #[tokio::test]
     async fn a_server_change_refuses_the_reload_and_applies_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         let _initial = write_config(dir.path(), "");
 
@@ -540,7 +597,7 @@ server_name = "reload-test"
     #[tokio::test]
     async fn a_broken_provider_file_refuses_the_whole_reload() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "good", &endpoint, 1);
         write_provider(dir.path(), "also-good", &endpoint, 2);
         let path = write_config(dir.path(), "");
@@ -571,7 +628,7 @@ server_name = "reload-test"
     #[tokio::test]
     async fn a_refused_engine_build_leaves_the_serving_config_snapshot_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         write_config(dir.path(), "");
         let state = state_for(dir.path()).await;
@@ -609,7 +666,7 @@ server_name = "reload-test"
     #[tokio::test]
     async fn adding_and_removing_providers_is_reported() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "keep", &endpoint, 1);
         write_provider(dir.path(), "drop-me", &endpoint, 2);
         let path = write_config(dir.path(), "");
@@ -639,7 +696,7 @@ server_name = "reload-test"
     #[tokio::test]
     async fn a_bind_edit_is_refused_as_restart_required_not_masked() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         let _startup_config = write_config(dir.path(), "");
 
@@ -688,7 +745,7 @@ server_name = "reload-test"
     #[tokio::test]
     async fn an_ollama_section_edit_is_refused_as_restart_required() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         let _startup_config = write_config(dir.path(), "");
         let state = state_for(dir.path()).await;
@@ -723,7 +780,7 @@ server_name = "reload-test"
     #[tokio::test]
     async fn a_tls_section_edit_is_refused_as_restart_required() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         let _startup_config = write_config(dir.path(), "");
         let state = state_for(dir.path()).await;
@@ -758,7 +815,7 @@ server_name = "reload-test"
     #[tokio::test]
     async fn a_guardrails_section_edit_is_refused_as_restart_required() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         let _startup_config = write_config(dir.path(), "");
         let state = state_for(dir.path()).await;
@@ -888,7 +945,7 @@ server_name = "reload-test"
     #[tokio::test]
     async fn a_cli_port_override_masks_only_the_port_across_reloads() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         let path = write_config(dir.path(), "");
 
@@ -920,7 +977,7 @@ server_name = "reload-test"
     #[tokio::test]
     async fn a_same_id_verifier_rotation_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         let path = {
             let p = dir.path().join("config.toml");
@@ -991,7 +1048,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$KXr5NGmScBYNmF2Vd4mj
         use llm_proxy_engine::ConfigSource;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         let path = write_config(dir.path(), "");
         let state = state_for(dir.path()).await;
@@ -1039,7 +1096,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$KXr5NGmScBYNmF2Vd4mj
     #[tokio::test]
     async fn a_managed_keys_auth_diff_is_attributed_not_blamed_on_the_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         // Startup: the merged running config holds the operator key and the
         // store-issued key; the file below already lacks the store's id.
@@ -1080,7 +1137,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$KXr5NGmScBYNmF2Vd4mj
     #[tokio::test]
     async fn a_removed_file_key_is_not_attributed_to_managed_keys() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO).await;
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
         write_provider(dir.path(), "prov", &endpoint, 1);
         write_auth_config(dir.path(), &[("laptop", PHC_A), ("phone", PHC_B)]);
         let state = state_for(dir.path())
@@ -1101,6 +1158,120 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$KXr5NGmScBYNmF2Vd4mj
         assert!(
             !message.contains("runtime-issued"),
             "a removed file key is a file edit, not a managed-keys artifact: {message}"
+        );
+    }
+
+    /// An added `[auth.admin] key_store` cannot be applied by a reload (the
+    /// store is opened once at startup): the diff must refuse it as its own
+    /// field and apply nothing.
+    #[tokio::test]
+    async fn a_key_store_edit_is_refused_as_restart_required() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
+        write_provider(dir.path(), "prov", &endpoint, 1);
+        let dir_path = dir.path().display().to_string();
+        let config = |key_store: &str| {
+            format!(
+                r#"[server]
+bind = "127.0.0.1:3477"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = true
+server_name = "reload-test"
+
+[auth]
+mode = "client-keys"
+
+[auth.clients]
+laptop = "{PHC_A}"
+
+[auth.admin]
+token = "admin-tok"
+{key_store}
+
+[storage]
+path = "{dir_path}/usage.db"
+"#
+            )
+        };
+        let path = {
+            let p = dir.path().join("config.toml");
+            std::fs::write(&p, config("")).expect("config file");
+            p
+        };
+
+        let state = state_for(dir.path()).await;
+        let engine_before = state.engine().expect("engine builds");
+
+        // Add the key store under an unchanged admin token, touching
+        // nothing else.
+        let key_store_line = format!("key_store = \"{dir_path}/k.db\"");
+        std::fs::write(&path, config(&key_store_line)).expect("config rewrite");
+
+        let error = reload_registry(&state, &path, None)
+            .await
+            .expect_err("an added key store cannot be applied by a reload");
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with("restart-required:"),
+            "the refusal carries the stable prefix operators grep for: {message}"
+        );
+        assert!(
+            message.contains("auth.admin.key_store"),
+            "the refusal names the key store field: {message}"
+        );
+        let engine_after = state.engine().expect("engine");
+        assert!(
+            Arc::ptr_eq(&engine_before, &engine_after),
+            "the engine was not swapped by a refused reload"
+        );
+    }
+
+    /// The reload's pool promise (plan 07 step 11): a provider whose
+    /// `[provider.egress]` proxy is untouched keeps its egress client — and
+    /// the pooled upstream connections inside it — across reloads, instead
+    /// of being handed a fresh pool every time.
+    #[tokio::test]
+    async fn an_unchanged_egress_provider_keeps_its_client() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
+        write_provider_with_egress(
+            dir.path(),
+            "proxied",
+            &endpoint,
+            1,
+            "socks5h://127.0.0.1:1080",
+        );
+        write_provider(dir.path(), "plain", &endpoint, 2);
+        let path = write_config(dir.path(), "");
+        let state = state_for(dir.path()).await;
+        state.engine().expect("engine builds");
+
+        let before = std::sync::Arc::clone(
+            state
+                .egress_clients()
+                .get("proxied")
+                .expect("the egress provider has a client wired"),
+        );
+
+        // Two reloads, each touching only the non-egress provider — the
+        // egress provider's file is never edited.
+        write_provider(dir.path(), "plain", &endpoint, 3);
+        reload_registry(&state, &path, None)
+            .await
+            .expect("the first reload applies");
+        write_provider(dir.path(), "plain", &endpoint, 4);
+        reload_registry(&state, &path, None)
+            .await
+            .expect("the second reload applies");
+
+        let after_map = state.egress_clients();
+        let after = after_map
+            .get("proxied")
+            .expect("the egress provider is still wired");
+        assert!(
+            Arc::ptr_eq(&before, after),
+            "the untouched egress provider keeps its client across reloads"
         );
     }
 }

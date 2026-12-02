@@ -47,15 +47,18 @@ fn texts_of(content: &CoreContent) -> Vec<String> {
 /// Rewrites every request text in place for which `mask` returns a
 /// replacement: the texts [`request_texts`] lists, nothing else. `mask`
 /// receives the text by value (rules may need to rebuild it) and its answer
-/// replaces the block verbatim.
-pub async fn mask_request_texts<F, Fut>(request: &mut CoreRequest, mut mask: F)
+/// replaces the block verbatim; a `None` answer leaves the block alone. The
+/// walk stops at the first rule failure, surfacing the error so the caller's
+/// fail policy decides what a broken rule means.
+pub async fn mask_request_texts<F, Fut, E>(request: &mut CoreRequest, mut mask: F) -> Result<(), E>
 where
     F: FnMut(String) -> Fut,
-    Fut: Future<Output = Option<String>>,
+    Fut: Future<Output = Result<Option<String>, E>>,
 {
     for text in request_text_slots(request) {
-        rewrite(text, &mut mask).await;
+        rewrite(text, &mut mask).await?;
     }
+    Ok(())
 }
 
 fn content_text_slots<'a>(contents: &'a mut [CoreContent], out: &mut Vec<&'a mut String>) {
@@ -78,29 +81,35 @@ fn request_text_slots(request: &mut CoreRequest) -> Vec<&mut String> {
 }
 
 /// Rewrites every response content text in place for which `mask`
-/// returns a replacement.
-pub async fn mask_response_texts<F, Fut>(response: &mut CoreResponse, mut mask: F)
+/// returns a replacement, stopping at the first rule failure (see
+/// [`mask_request_texts`]).
+pub async fn mask_response_texts<F, Fut, E>(
+    response: &mut CoreResponse,
+    mut mask: F,
+) -> Result<(), E>
 where
     F: FnMut(String) -> Fut,
-    Fut: Future<Output = Option<String>>,
+    Fut: Future<Output = Result<Option<String>, E>>,
 {
     let mut slots = Vec::new();
     content_text_slots(&mut response.content, &mut slots);
     for text in slots {
-        rewrite(text, &mut mask).await;
+        rewrite(text, &mut mask).await?;
     }
+    Ok(())
 }
 
-async fn rewrite<F, Fut>(text: &mut String, mask: &mut F)
+async fn rewrite<F, Fut, E>(text: &mut String, mask: &mut F) -> Result<(), E>
 where
     F: FnMut(String) -> Fut,
-    Fut: Future<Output = Option<String>>,
+    Fut: Future<Output = Result<Option<String>, E>>,
 {
     // The rule receives the text by value (it may rebuild it), but a `None`
     // answer means "leave this block alone" — the original must survive,
     // not be emptied by the hand-off.
     let offered = text.clone();
-    if let Some(redacted) = mask(offered).await {
+    if let Some(redacted) = mask(offered).await? {
         *text = redacted;
     }
+    Ok(())
 }

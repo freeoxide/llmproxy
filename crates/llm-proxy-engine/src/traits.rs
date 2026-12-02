@@ -224,17 +224,35 @@ impl Router for RegistryRouter {
     }
 }
 
-/// One admission step: reserve budget up front, then settle or refund
-/// (audit conflict 2's resolution). The default admits everything;
-/// [`PolicyAdmission`](crate::admission::PolicyAdmission) enforces per-key
-/// allowlists, rate windows, spend budgets and concurrency caps.
+/// One admission step: authorize the caller, reserve budget up front, then
+/// settle or refund (audit conflict 2's resolution). The default admits
+/// everything; [`PolicyAdmission`](crate::admission::PolicyAdmission)
+/// enforces per-key allowlists, rate windows, spend budgets and concurrency
+/// caps.
 ///
-/// `reserve` is async (it may consult a backend budget store); `settle` is
+/// `authorize` (slot 2) is the verdict that needs no accounting; `reserve`
+/// (slot 6) is async (it may consult a backend budget store); `settle` is
 /// synchronous fire-and-forget accounting, mirroring the contract of
 /// [`EventBus::emit`](llm_proxy_storage::EventBus::emit): implementations
 /// must not block the calling task.
 #[async_trait]
 pub trait Admission: Debug + Send + Sync {
+    /// Slot 2: whether this caller may run this request at all — the
+    /// per-key allowlists. Called before the idempotency claim, the cache
+    /// lookup and single-flight (slots 4 and 5), so a key restricted after
+    /// an answer was stored for it is refused instead of being served that
+    /// answer. No accounting: nothing is reserved here and nothing is
+    /// settled, so implementations must be cheap and side-effect free. The
+    /// claim carries no input estimate yet (`estimated_input_tokens` is 0).
+    ///
+    /// The verdict covers the member the ladder starts on. A failover to a
+    /// later member with a different upstream model is not authorized
+    /// again.
+    async fn authorize(&self, claim: &AdmissionClaim<'_>) -> Result<(), EngineError> {
+        let _ = claim;
+        Ok(())
+    }
+
     /// Reserve capacity (budget, tokens, concurrency) before egress. Returns
     /// an opaque ticket handed back at [`Admission::settle`].
     async fn reserve(&self, claim: &AdmissionClaim<'_>) -> Result<AdmissionTicket, EngineError> {
@@ -251,9 +269,13 @@ pub trait Admission: Debug + Send + Sync {
     /// Move the reservation's in-flight slot to the member the ladder is
     /// about to try (failover or a cooldown reorder, plan 05 step 7): the
     /// serving member's concurrency cap is checked and its slot held, and
-    /// the previously reserved member's slot is released. Fails when the
-    /// new member's cap is saturated, in which case the ladder skips that
-    /// member. The default keeps whatever `reserve` keyed on.
+    /// the previously reserved member's slot is released. The reservation's
+    /// budget estimate is re-priced at the serving member's rates, so a
+    /// failover to a pricier member grows the day reservation (and a
+    /// pricier estimate that no longer fits refuses like a saturated cap).
+    /// Fails when the new member's cap is saturated or the re-priced
+    /// reservation would exceed the budget, in which case the ladder skips
+    /// that member. The default keeps whatever `reserve` keyed on.
     async fn rekey(
         &self,
         ticket: &AdmissionTicket,
@@ -288,7 +310,8 @@ pub struct AdmissionClaim<'a> {
     pub body_hash: &'a str,
     /// The engine's input token estimate (plan 05 step 8's counter): BPE for
     /// known OpenAI models, chars/4 otherwise; tools, tool results and
-    /// images are not counted.
+    /// images are not counted. Zero in the claim [`Admission::authorize`]
+    /// sees: nothing is estimated before the cache lookup.
     pub estimated_input_tokens: u64,
     /// The request's `max_tokens`, when it set one.
     pub max_output_tokens: Option<u64>,
@@ -305,6 +328,13 @@ pub struct AdmissionTicket {
     /// The caller the reservation was made for, so settlement diagnostics
     /// can name it without the backend knowing the policy tables.
     pub caller: Option<String>,
+    /// The input estimate the reservation was priced from, so
+    /// [`Admission::rekey`] can re-price it at the serving member's rates
+    /// on failover.
+    pub estimated_input_tokens: u64,
+    /// The request's `max_tokens`, when it set one — the other input the
+    /// failover re-pricing needs.
+    pub max_output_tokens: Option<u64>,
 }
 
 /// Releases a reservation whose holder was dropped before settling: the

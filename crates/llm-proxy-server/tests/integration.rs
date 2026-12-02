@@ -5,12 +5,14 @@
 mod tests {
 
     use std::collections::HashMap;
+    use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::Duration;
 
     use axum::{
         body::Body,
-        http::{Request, StatusCode},
+        extract::ConnectInfo,
+        http::{Request, StatusCode, header},
     };
     use llm_proxy_adapters::ProviderAdapterRegistry;
     use llm_proxy_core::{
@@ -59,7 +61,7 @@ mod tests {
             app_config,
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -67,9 +69,16 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
     }
 
     fn state_with_provider() -> AppState {
+        state_with_provider_at_rate(100, false)
+    }
+
+    /// The same fixture with the test's own rate-limit posture: limiter state
+    /// lives in each `AppState`, so every rate-limit test builds its own.
+    fn state_with_provider_at_rate(rate_limit_rpm: u32, trust_forwarded_headers: bool) -> AppState {
         let provider = ProviderConfig {
             name: "mock-provider".to_owned(),
             api_key: secrecy::SecretString::from("test-key"),
@@ -116,6 +125,74 @@ mod tests {
                     hot_reload: false,
                     allowed_origins: None,
                     server_name: "test-proxy".to_owned(),
+                    rate_limit_rpm,
+                    trust_forwarded_headers,
+                    cache: Default::default(),
+                    idempotency: Default::default(),
+                    metrics: Default::default(),
+                    log_format: Default::default(),
+                    admin_bind: None,
+                    admin_on_main_listener: false,
+                    endpoint_families: Default::default(),
+                    upstream_timeouts: Default::default(),
+                    bare_v1: Default::default(),
+                    ollama: Default::default(),
+                    tls: None,
+                    preflight: Default::default(),
+                    semantic_cache: Default::default(),
+                    guardrails: Default::default(),
+                },
+                auth: Default::default(),
+                storage: None,
+                replica: None,
+                mcp: None,
+            },
+            registry,
+            ProviderAdapterRegistry::builtin(),
+            ProxyClient::try_new().expect("client"),
+            BuildInfo {
+                name: "test",
+                version: "0.0.0",
+                target: "test",
+                git_sha: "test",
+            },
+        )
+        .expect("app state")
+    }
+
+    /// A provider with no adapters and no routes. `/v1/messages/count_tokens`
+    /// is a local token estimate and must work without either (plan-remodel
+    /// R-13): provider existence is the only requirement.
+    fn state_with_adapterless_provider() -> AppState {
+        let provider = ProviderConfig {
+            name: "bare".to_owned(),
+            api_key: secrecy::SecretString::from("test-key"),
+            auth_style: AuthStyle::Bearer,
+            passthrough_auth: false,
+            api_keys: None,
+            retry: None,
+            egress: None,
+            adapters: HashMap::new(),
+            routes: ProviderRoutesConfig::default(),
+            model_aliases: HashMap::new(),
+            discovery: None,
+            catalog: None,
+            pricing: Default::default(),
+            concurrency: None,
+            pricing_sync: None,
+            prompt_cache: None,
+        };
+        let registry = ProviderRegistry::from_providers(vec![provider]).expect("registry");
+        AppState::new(
+            AppConfig {
+                server: ServerConfig {
+                    bind: "127.0.0.1:3456".parse().unwrap(),
+                    request_timeout: Duration::from_secs(300),
+                    shutdown_timeout: Duration::from_secs(30),
+                    log_level: "info".to_owned(),
+                    hot_reload: false,
+                    allowed_origins: None,
+                    server_name: "test-proxy".to_owned(),
                     rate_limit_rpm: 100,
                     trust_forwarded_headers: false,
                     cache: Default::default(),
@@ -140,7 +217,7 @@ mod tests {
             },
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -148,6 +225,92 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
+    }
+
+    /// A provider that only serves the chat-completions route (plan-remodel
+    /// R-18): `/v1/messages` must answer a client-error 404 naming the
+    /// provider and route, never a 500.
+    fn state_with_chat_only_provider() -> AppState {
+        let provider = ProviderConfig {
+            name: "p".to_owned(),
+            api_key: secrecy::SecretString::from("test-key"),
+            auth_style: AuthStyle::Bearer,
+            passthrough_auth: false,
+            api_keys: None,
+            retry: None,
+            egress: None,
+            adapters: {
+                let mut m = HashMap::new();
+                m.insert(
+                    "chat".to_owned(),
+                    ProviderAdapterConfig {
+                        protocol: "openai_chat_completions".to_owned(),
+                        endpoint: "https://127.0.0.1:0/v1/chat/completions".to_owned(),
+                        headers: std::sync::Arc::new(HashMap::new()),
+                        forward_inbound_headers: None,
+                        lossy: false,
+                    },
+                );
+                m
+            },
+            routes: ProviderRoutesConfig {
+                chat_completions: Some("chat".to_owned()),
+                messages: None,
+                ..Default::default()
+            },
+            model_aliases: HashMap::new(),
+            discovery: None,
+            catalog: None,
+            pricing: Default::default(),
+            concurrency: None,
+            pricing_sync: None,
+            prompt_cache: None,
+        };
+        let registry = ProviderRegistry::from_providers(vec![provider]).expect("registry");
+        AppState::new(
+            AppConfig {
+                server: ServerConfig {
+                    bind: "127.0.0.1:3456".parse().unwrap(),
+                    request_timeout: Duration::from_secs(300),
+                    shutdown_timeout: Duration::from_secs(30),
+                    log_level: "info".to_owned(),
+                    hot_reload: false,
+                    allowed_origins: None,
+                    server_name: "test-proxy".to_owned(),
+                    rate_limit_rpm: 100,
+                    trust_forwarded_headers: false,
+                    cache: Default::default(),
+                    idempotency: Default::default(),
+                    metrics: Default::default(),
+                    log_format: Default::default(),
+                    admin_bind: None,
+                    admin_on_main_listener: false,
+                    endpoint_families: Default::default(),
+                    upstream_timeouts: Default::default(),
+                    bare_v1: Default::default(),
+                    ollama: Default::default(),
+                    tls: None,
+                    preflight: Default::default(),
+                    semantic_cache: Default::default(),
+                    guardrails: Default::default(),
+                },
+                auth: Default::default(),
+                storage: None,
+                replica: None,
+                mcp: None,
+            },
+            registry,
+            ProviderAdapterRegistry::builtin(),
+            ProxyClient::try_new().expect("client"),
+            BuildInfo {
+                name: "test",
+                version: "0.0.0",
+                target: "test",
+                git_sha: "test",
+            },
+        )
+        .expect("app state")
     }
 
     #[tokio::test]
@@ -241,6 +404,48 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn unsupported_route_returns_404_with_actionable_message() {
+        // The provider is reachable and healthy, but only serves the
+        // chat-completions route: an Anthropic-dialect client hitting
+        // `/v1/messages` must get a client-error 404 whose message names
+        // both the provider and the unsupported route, never a 500.
+        let app = build_router(state_with_chat_only_provider());
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 16
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/providers/p/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "an unsupported route is a client error, got {status}"
+        );
+        let resp_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let message = resp_body["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("\"p\""),
+            "the 404 message must name the provider: {resp_body}"
+        );
+        assert!(
+            message.contains("\"messages\""),
+            "the 404 message must name the unsupported route: {resp_body}"
+        );
     }
 
     #[tokio::test]
@@ -768,6 +973,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn count_tokens_works_for_a_provider_without_routes_or_adapters() {
+        let app = build_router(state_with_adapterless_provider());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/providers/bare/v1/messages/count_tokens")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "messages": [{ "role": "user", "content": "hello world" }],
+                    "max_tokens": 1024
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            body["input_tokens"].is_u64() && body["input_tokens"].as_u64().unwrap() > 0,
+            "input_tokens must be a positive integer, got {body}"
+        );
+
+        // With nothing configured but the provider itself, provider existence
+        // stays the only requirement: an unknown provider still gets 404.
+        let unknown = Request::builder()
+            .method("POST")
+            .uri("/providers/nonexistent/v1/messages/count_tokens")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "messages": [{ "role": "user", "content": "hi" }],
+                    "max_tokens": 64
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(unknown).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn health_never_exposes_metrics_even_with_opt_in_query() {
         let app = build_router(state());
         let req = Request::builder()
@@ -886,7 +1139,7 @@ mod tests {
             app_config,
             registry,
             ProviderAdapterRegistry::builtin(),
-            ProxyClient::new(),
+            ProxyClient::try_new().expect("client"),
             BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -894,6 +1147,7 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
     }
 
     #[tokio::test]
@@ -1021,7 +1275,7 @@ mod tests {
             },
             registry,
             llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
-            llm_proxy_transport::ProxyClient::new(),
+            llm_proxy_transport::ProxyClient::try_new().expect("client"),
             llm_proxy_server::BuildInfo {
                 name: "test",
                 version: "0.0.0",
@@ -1029,6 +1283,7 @@ mod tests {
                 git_sha: "test",
             },
         )
+        .expect("app state")
     }
 
     fn state_with_provider_and_bus() -> (AppState, Arc<RecordingBus>) {
@@ -1227,6 +1482,124 @@ mod tests {
         );
     }
 
+    fn client_auth_for(key_id: &str, token: &str) -> llm_proxy_server::ClientAuth {
+        use argon2::{Algorithm, Argon2, CustomizedPasswordHasher, Params, Version};
+        let params = Params::new(8, 1, 1, None).expect("valid test params");
+        let hasher = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
+        let phc = hasher
+            .hash_password_customized(
+                token.as_bytes(),
+                b"0123456789abcdef",
+                Some(&argon2::ARGON2ID_IDENT),
+                None,
+                params,
+            )
+            .expect("hash token")
+            .to_string();
+        let mut clients = HashMap::new();
+        clients.insert(
+            key_id.to_owned(),
+            llm_proxy_core::ClientKeySpec::Verifier(secrecy::SecretString::from(phc)),
+        );
+        llm_proxy_server::ClientAuth::from_config(&llm_proxy_core::AuthConfig {
+            mode: llm_proxy_core::AuthMode::ClientKeys,
+            clients,
+            admin: None,
+            legacy_bare_tokens: false,
+        })
+        .expect("valid client auth")
+    }
+
+    async fn models_error_body(
+        app: axum::Router,
+        method: &'static str,
+        uri: &'static str,
+        bearer: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let resp = app
+            .oneshot(builder.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let status = resp.status();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json body");
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn models_layer_and_handler_errors_share_the_openai_envelope() {
+        let state = state_with_provider().with_client_auth(std::sync::Arc::new(client_auth_for(
+            "laptop",
+            "sekrit-token",
+        )));
+        let (auth_status, auth_body) = models_error_body(
+            build_router(state.clone()),
+            "GET",
+            "/providers/mock-provider/v1/models",
+            None,
+        )
+        .await;
+        let (handler_status, handler_body) = models_error_body(
+            build_router(state.clone()),
+            "GET",
+            "/providers/nope/v1/models",
+            Some("laptop.sekrit-token"),
+        )
+        .await;
+        let (method_status, method_body) = models_error_body(
+            build_router(state),
+            "POST",
+            "/providers/mock-provider/v1/models",
+            Some("laptop.sekrit-token"),
+        )
+        .await;
+
+        assert_eq!(auth_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(handler_status, StatusCode::NOT_FOUND);
+        assert!(
+            method_status == StatusCode::METHOD_NOT_ALLOWED
+                || method_status == StatusCode::NOT_FOUND,
+            "wrong-method models request must fall through to the router's 405/404, got {method_status}"
+        );
+
+        let bodies = [
+            ("layer 401", auth_status, &auth_body),
+            ("handler 404", handler_status, &handler_body),
+            ("method 405", method_status, &method_body),
+        ];
+        let mut top_level_keys: Option<Vec<String>> = None;
+        for (label, status, body) in &bodies {
+            let object = body.as_object().unwrap_or_else(|| {
+                panic!("{label} ({status}) must answer a JSON object, got {body}")
+            });
+            let mut keys: Vec<String> = object.keys().cloned().collect();
+            keys.sort();
+            assert!(
+                body["error"]["message"].is_string(),
+                "{label} must carry an OpenAI error.message string, got {body}"
+            );
+            assert!(
+                body.get("type").is_none(),
+                "{label} must not carry the Anthropic top-level type key, got {body}"
+            );
+            match &top_level_keys {
+                Some(previous) => assert_eq!(
+                    &keys, previous,
+                    "every /v1/models failure must share one envelope's top-level keys"
+                ),
+                None => top_level_keys = Some(keys),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn upstream_failure_inside_pipeline_emits_one_response_failed() {
         let (state, bus) = state_with_provider_and_bus();
@@ -1284,6 +1657,126 @@ mod tests {
             count_events(&bus, "response_failed"),
             1,
             "an inside-pipeline failure must emit exactly ONE ResponseFailed (no double-emit)"
+        );
+    }
+
+    fn count_tokens_from(addr: SocketAddr, bearer: Option<&str>) -> Request<Body> {
+        let body = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{ "role": "user", "content": "hello" }],
+            "max_tokens": 64
+        });
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/providers/mock-provider/v1/messages/count_tokens")
+            .header("content-type", "application/json");
+        if let Some(token) = bearer {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let mut request = builder
+            .body(Body::from(body.to_string()))
+            .expect("valid request");
+        request.extensions_mut().insert(ConnectInfo(addr));
+        request
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_direct_loopback_is_not_rate_limited() {
+        let app = build_router(state_with_provider_at_rate(1, false));
+        let addr: SocketAddr = "127.0.0.1:1234".parse().expect("valid loopback address");
+        for count in 1..=5 {
+            let resp = app
+                .clone()
+                .oneshot(count_tokens_from(addr, None))
+                .await
+                .expect("response");
+            assert_ne!(
+                resp.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "direct unauthenticated loopback request {count} must bypass the rpm=1 limiter"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_loopback_clients_are_rate_limited() {
+        let app = build_router(state_with_provider_at_rate(1, false));
+        let addr: SocketAddr = "10.0.0.5:1234".parse().expect("valid address");
+        let first = app
+            .clone()
+            .oneshot(count_tokens_from(addr, None))
+            .await
+            .expect("response");
+        assert_ne!(
+            first.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the first rpm=1 request must pass"
+        );
+        let second = app
+            .oneshot(count_tokens_from(addr, None))
+            .await
+            .expect("response");
+        assert_eq!(
+            second.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "a non-loopback caller must be limited at rpm=1"
+        );
+        assert!(
+            second.headers().contains_key(header::RETRY_AFTER),
+            "a 429 must carry a retry-after header"
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticated_loopback_caller_is_rate_limited() {
+        let state = state_with_provider_at_rate(1, false)
+            .with_client_auth(Arc::new(client_auth_for("laptop", "sekrit-token")));
+        let app = build_router(state);
+        let addr: SocketAddr = "127.0.0.1:1234".parse().expect("valid loopback address");
+        let bearer = Some("laptop.sekrit-token");
+        let first = app
+            .clone()
+            .oneshot(count_tokens_from(addr, bearer))
+            .await
+            .expect("response");
+        assert_ne!(
+            first.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the first rpm=1 request must pass"
+        );
+        let second = app
+            .oneshot(count_tokens_from(addr, bearer))
+            .await
+            .expect("response");
+        assert_eq!(
+            second.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "an authenticated loopback caller must not inherit the direct-loopback exemption"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_exemption_is_off_when_forwarded_headers_are_trusted() {
+        let app = build_router(state_with_provider_at_rate(1, true));
+        let addr: SocketAddr = "127.0.0.1:1234".parse().expect("valid loopback address");
+        let first = app
+            .clone()
+            .oneshot(count_tokens_from(addr, None))
+            .await
+            .expect("response");
+        assert_ne!(
+            first.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the first rpm=1 request must pass"
+        );
+        let second = app
+            .oneshot(count_tokens_from(addr, None))
+            .await
+            .expect("response");
+        assert_eq!(
+            second.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "trusting forwarded headers must turn the direct-loopback exemption off"
         );
     }
 }

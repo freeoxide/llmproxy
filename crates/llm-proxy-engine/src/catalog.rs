@@ -1,5 +1,6 @@
 //! Runtime provider model catalog cache and refresh coordination.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -7,7 +8,8 @@ use std::time::Instant;
 
 use llm_proxy_adapters::ProviderError;
 use llm_proxy_core::{
-    CatalogFile, CatalogFileMetadata, ProviderConfig, StaticModelCatalogEntry, merge_catalog,
+    CatalogFile, CatalogFileMetadata, ProviderCatalogConfig, ProviderCatalogMode, ProviderConfig,
+    StaticModelCatalogEntry, is_valid_provider_name, merge_catalog,
 };
 use llm_proxy_transport::DiscoveryClient;
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
@@ -78,9 +80,10 @@ pub struct ModelCatalogService {
 }
 
 impl ModelCatalogService {
-    /// Create a catalog service. When `cache_dir` is absent, disk caching is disabled.
+    /// Create a catalog service over the given discovery client. When
+    /// `cache_dir` is absent, disk caching is disabled.
     #[must_use]
-    pub fn new(cache_dir: Option<PathBuf>) -> Self {
+    pub fn new(cache_dir: Option<PathBuf>, discovery: DiscoveryClient) -> Self {
         Self {
             cache_dir,
             cache: RwLock::new(HashMap::new()),
@@ -88,7 +91,7 @@ impl ModelCatalogService {
             id_index: RwLock::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             refresh_outcomes: Mutex::new(HashMap::new()),
-            discovery: DiscoveryClient::default(),
+            discovery,
         }
     }
 
@@ -101,11 +104,10 @@ impl ModelCatalogService {
         provider: &ProviderConfig,
         refresh_live: bool,
     ) -> Result<Vec<StaticModelCatalogEntry>, ProviderError> {
-        let config_ref = provider.catalog.as_ref();
+        let config = catalog_config(provider).into_owned();
         self.load_disk_cache(provider).await?;
-        let discovery_enabled = config_ref
-            .is_some_and(|c| !matches!(c.mode, llm_proxy_core::ProviderCatalogMode::Static))
-            && provider.discovery.is_some();
+        let discovery_enabled =
+            !matches!(config.mode, ProviderCatalogMode::Static) && provider.discovery.is_some();
         if refresh_live && discovery_enabled && !self.cache_is_fresh(provider).await {
             if let Err(error) = self.refresh(provider).await {
                 let stale = self
@@ -115,7 +117,7 @@ impl ModelCatalogService {
                     .get(&provider.name)
                     .map(|file| file.catalog.models.clone())
                     .unwrap_or_default();
-                let merged = merge_catalog(&config_ref.cloned().unwrap_or_default(), &stale);
+                let merged = merge_catalog(&config, &stale);
                 if merged.is_empty() {
                     return Err(error);
                 }
@@ -130,10 +132,7 @@ impl ModelCatalogService {
             .get(&provider.name)
             .map(|file| file.catalog.models.clone())
             .unwrap_or_default();
-        Ok(merge_catalog(
-            &config_ref.cloned().unwrap_or_default(),
-            &discovered,
-        ))
+        Ok(merge_catalog(&config, &discovered))
     }
 
     /// O(1) catalog-enforcement membership check for `upstream_model`:
@@ -320,10 +319,7 @@ impl ModelCatalogService {
     }
 
     async fn cache_is_fresh(&self, provider: &ProviderConfig) -> bool {
-        let ttl = provider
-            .catalog
-            .as_ref()
-            .map_or_else(std::time::Duration::default, |c| c.cache_ttl);
+        let ttl = catalog_config(provider).cache_ttl;
         let ttl_secs = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
         self.cache
             .read()
@@ -341,7 +337,7 @@ impl ModelCatalogService {
     }
 
     async fn load_disk_cache(&self, provider: &ProviderConfig) -> Result<(), ProviderError> {
-        if !is_safe_provider_slug(&provider.name) {
+        if !is_valid_provider_name(&provider.name) {
             return Err(ProviderError::InvalidConfig(
                 "catalog provider must be a lowercase URL-safe slug".to_owned(),
             ));
@@ -352,6 +348,12 @@ impl ModelCatalogService {
         if self.cache.read().await.contains_key(&provider.name) {
             return Ok(());
         }
+        let dir_metadata = match tokio::fs::symlink_metadata(cache_dir).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(invalid_cache(&error)),
+        };
+        ensure_cache_dir_is_safe(cache_dir, &dir_metadata)?;
         let path = cache_dir.join(format!("{}.toml", provider.name));
         let metadata = match tokio::fs::symlink_metadata(&path).await {
             Ok(metadata) => metadata,
@@ -391,6 +393,17 @@ impl ModelCatalogService {
     }
 }
 
+/// The provider's effective catalog configuration: an absent
+/// `[provider.catalog]` section defaults to advisory hybrid with the 24h TTL,
+/// matching `id_index_for`, the CLI `models` command and the plan's hybrid
+/// default.
+fn catalog_config(provider: &ProviderConfig) -> Cow<'_, ProviderCatalogConfig> {
+    provider.catalog.as_ref().map_or_else(
+        || Cow::Owned(ProviderCatalogConfig::default()),
+        Cow::Borrowed,
+    )
+}
+
 fn normalized_ids(merged: &[StaticModelCatalogEntry]) -> HashSet<String> {
     let mut ids = HashSet::with_capacity(merged.len());
     for entry in merged {
@@ -416,6 +429,22 @@ fn invalid_cache(error: &std::io::Error) -> ProviderError {
     ProviderError::InvalidConfig(format!("catalog cache I/O failed: {error}"))
 }
 
+/// Reject a cache directory that is a symlink or not a directory. Shared by
+/// the sync write path and the async read path so both enforce the same
+/// posture with the same message.
+fn ensure_cache_dir_is_safe(
+    cache_dir: &Path,
+    metadata: &std::fs::Metadata,
+) -> Result<(), ProviderError> {
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(ProviderError::InvalidConfig(format!(
+            "catalog cache directory must be a non-symlink directory: {}",
+            cache_dir.display()
+        )));
+    }
+    Ok(())
+}
+
 fn now_rfc3339() -> Result<String, ProviderError> {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -430,19 +459,14 @@ fn now_rfc3339() -> Result<String, ProviderError> {
 ///
 /// Returns an error for unsafe paths, serialization failures, or filesystem errors.
 pub fn write_catalog_atomic(cache_dir: &Path, file: &CatalogFile) -> Result<(), ProviderError> {
-    if !is_safe_provider_slug(&file.catalog.provider) {
+    if !is_valid_provider_name(&file.catalog.provider) {
         return Err(ProviderError::InvalidConfig(
             "catalog provider must be a lowercase URL-safe slug".to_owned(),
         ));
     }
     std::fs::create_dir_all(cache_dir).map_err(|error| invalid_cache(&error))?;
     let metadata = std::fs::symlink_metadata(cache_dir).map_err(|error| invalid_cache(&error))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(ProviderError::InvalidConfig(format!(
-            "catalog cache directory must be a non-symlink directory: {}",
-            cache_dir.display()
-        )));
-    }
+    ensure_cache_dir_is_safe(cache_dir, &metadata)?;
     let destination = cache_dir.join(format!("{}.toml", file.catalog.provider));
     if destination.exists() {
         let metadata =
@@ -484,22 +508,6 @@ pub fn write_catalog_atomic(cache_dir: &Path, file: &CatalogFile) -> Result<(), 
     Ok(())
 }
 
-const MAX_PROVIDER_SLUG_LEN: usize = 128;
-
-fn is_safe_provider_slug(provider: &str) -> bool {
-    !provider.is_empty()
-        && provider.len() <= MAX_PROVIDER_SLUG_LEN
-        && provider.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
-}
-
-impl Default for ModelCatalogService {
-    fn default() -> Self {
-        Self::new(None)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -507,14 +515,17 @@ mod tests {
 
     use axum::{Router, extract::State, http::StatusCode, routing::get};
     use llm_proxy_core::{
-        AuthStyle, ProviderCatalogConfig, ProviderCatalogMode, ProviderDiscoveryConfig,
-        ProviderDiscoveryKind, ProviderRoutesConfig,
+        AuthStyle, ProviderDiscoveryConfig, ProviderDiscoveryKind, ProviderRoutesConfig,
     };
 
     use super::*;
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!("llm-proxy-catalog-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn catalog_service(cache_dir: Option<PathBuf>) -> ModelCatalogService {
+        ModelCatalogService::new(cache_dir, DiscoveryClient::try_new().expect("client"))
     }
 
     fn provider(endpoint: String) -> ProviderConfig {
@@ -611,7 +622,7 @@ mod tests {
     async fn concurrent_failed_refreshes_are_single_flight() {
         let (endpoint, count) = failing_server().await;
         let provider = Arc::new(provider(endpoint));
-        let service = Arc::new(ModelCatalogService::new(None));
+        let service = Arc::new(catalog_service(None));
         let barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut tasks = Vec::new();
         for _ in 0..8 {
@@ -639,7 +650,7 @@ mod tests {
         let (endpoint, count) = failing_server().await;
         let directory = temp_dir();
         write_catalog_atomic(&directory, &catalog_file("2020-01-01T00:00:00Z")).unwrap();
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
         let models = service.catalog(&provider(endpoint), true).await.unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "cached-model");
@@ -647,6 +658,97 @@ mod tests {
             count.load(Ordering::SeqCst),
             1 + DiscoveryClient::MAX_TRANSIENT_RETRIES as usize
         );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_leaves_cache_file_bytes_unchanged() {
+        let (endpoint, count) = failing_server().await;
+        let directory = temp_dir();
+        write_catalog_atomic(&directory, &catalog_file("2020-01-01T00:00:00Z")).unwrap();
+        let cache_path = directory.join("test-provider.toml");
+        let before = std::fs::read(&cache_path).unwrap();
+
+        let service = catalog_service(Some(directory.clone()));
+        let models = service.catalog(&provider(endpoint), true).await.unwrap();
+
+        assert_eq!(
+            models.len(),
+            1,
+            "the stale cached model must still be served"
+        );
+        assert_eq!(models[0].id, "cached-model");
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1 + DiscoveryClient::MAX_TRANSIENT_RETRIES as usize,
+            "the failing endpoint must have been reached"
+        );
+        let after = std::fs::read(&cache_path).unwrap();
+        assert_eq!(
+            before, after,
+            "a failed refresh must not truncate or replace the last known good cache"
+        );
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().to_string();
+            assert!(
+                !name.ends_with(".tmp"),
+                "no temporary catalog file may survive a failed refresh: {name}"
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A discovery endpoint whose `nextPageToken` never changes, so live
+    /// refresh must fail instead of caching a one-page truncation.
+    async fn stalled_pagination_server() -> String {
+        let body = serde_json::json!({
+            "models": [{
+                "name": "models/live-model",
+                "supportedGenerationMethods": ["generateContent"]
+            }],
+            "nextPageToken": "stale"
+        });
+        let app = Router::new().route(
+            "/models",
+            get(move || {
+                let body = body.clone();
+                async move { (StatusCode::OK, axum::Json(body)) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{address}/models")
+    }
+
+    #[tokio::test]
+    async fn stalled_pagination_does_not_overwrite_the_cached_catalog() {
+        let directory = temp_dir();
+        write_catalog_atomic(&directory, &catalog_file("2020-01-01T00:00:00Z")).unwrap();
+        let cache_path = directory.join("test-provider.toml");
+        let before = std::fs::read(&cache_path).unwrap();
+
+        let endpoint = stalled_pagination_server().await;
+        let mut provider = provider(endpoint);
+        provider
+            .discovery
+            .as_mut()
+            .expect("fixture provider has discovery")
+            .kind = ProviderDiscoveryKind::GeminiModels;
+        let service = catalog_service(Some(directory.clone()));
+
+        let models = service.catalog(&provider, true).await.unwrap();
+
+        assert_eq!(
+            models.len(),
+            1,
+            "stale cache must survive the failed refresh"
+        );
+        assert_eq!(models[0].id, "cached-model");
+        let after = std::fs::read(&cache_path).unwrap();
+        assert_eq!(before, after, "on-disk catalog must be byte-identical");
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -660,7 +762,7 @@ mod tests {
             supports: Vec::new(),
             context_length: None,
         }];
-        let service = ModelCatalogService::new(None);
+        let service = catalog_service(None);
 
         let result = service.catalog(&provider, true).await;
 
@@ -703,7 +805,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
         let provider = minimal_provider("symlink-provider");
         let result = service.load_disk_cache(&provider).await;
 
@@ -715,6 +817,62 @@ mod tests {
         );
 
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A cache directory that is itself a symlink must be rejected on the read
+    /// path, not followed: reads must not parse whatever `<provider>.toml`
+    /// lives behind the link.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn load_disk_cache_rejects_symlinked_cache_dir() {
+        let base = temp_dir();
+        std::fs::create_dir_all(&base).unwrap();
+        let real = base.join("real");
+        write_catalog_atomic(&real, &catalog_file("2026-06-10T00:00:00Z")).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let service = catalog_service(Some(link.clone()));
+        let endpoint_unused = "http://catalog-endpoint-unused.invalid/models".to_owned();
+        let result = service.catalog(&provider(endpoint_unused), false).await;
+
+        assert!(
+            result.is_err(),
+            "a symlinked cache dir must be rejected instead of being followed"
+        );
+        let msg = format!("{result:?}");
+        assert!(
+            msg.contains("non-symlink directory"),
+            "error should name the cache-dir requirement, got: {msg}"
+        );
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A cache directory path that is a regular file must be rejected on the
+    /// read path, the same posture the write path already enforces.
+    #[tokio::test]
+    async fn load_disk_cache_rejects_cache_dir_that_is_a_file() {
+        let base = temp_dir();
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("plain-file");
+        std::fs::write(&file, "not a directory").unwrap();
+
+        let service = catalog_service(Some(file.clone()));
+        let provider = minimal_provider("test-provider");
+        let result = service.load_disk_cache(&provider).await;
+
+        assert!(
+            result.is_err(),
+            "a cache dir that is a regular file must be rejected"
+        );
+        let msg = format!("{result:?}");
+        assert!(
+            msg.contains("non-symlink directory"),
+            "error should name the cache-dir requirement, got: {msg}"
+        );
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]
@@ -732,7 +890,7 @@ mod tests {
                 .expect("mkfifo must be available");
         }
 
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
         let provider = minimal_provider("fifo-provider");
         let result = service.load_disk_cache(&provider).await;
 
@@ -756,7 +914,7 @@ mod tests {
         let raw = toml::to_string_pretty(&file).unwrap();
         std::fs::write(directory.join("test-provider.toml"), &raw).unwrap();
 
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
         let provider = minimal_provider("test-provider");
         let result = service.load_disk_cache(&provider).await;
 
@@ -781,7 +939,7 @@ mod tests {
         )
         .unwrap();
 
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
         let provider = minimal_provider("bad-toml");
         let result = service.load_disk_cache(&provider).await;
 
@@ -797,39 +955,41 @@ mod tests {
 
     #[test]
     fn safe_slug_accepts_valid_names() {
-        assert!(is_safe_provider_slug("openai"));
-        assert!(is_safe_provider_slug("my-provider"));
-        assert!(is_safe_provider_slug("provider_123"));
-        assert!(is_safe_provider_slug("a"));
+        assert!(is_valid_provider_name("openai"));
+        assert!(is_valid_provider_name("my-provider"));
+        assert!(is_valid_provider_name("provider_123"));
+        assert!(is_valid_provider_name("a"));
     }
 
     #[test]
     fn safe_slug_rejects_empty() {
-        assert!(!is_safe_provider_slug(""));
+        assert!(!is_valid_provider_name(""));
     }
 
     #[test]
     fn safe_slug_rejects_uppercase() {
-        assert!(!is_safe_provider_slug("OpenAI"));
+        assert!(!is_valid_provider_name("OpenAI"));
     }
 
     #[test]
     fn safe_slug_rejects_path_traversal() {
-        assert!(!is_safe_provider_slug("../outside"));
-        assert!(!is_safe_provider_slug("a/b"));
+        assert!(!is_valid_provider_name("../outside"));
+        assert!(!is_valid_provider_name("a/b"));
     }
 
     #[test]
     fn safe_slug_rejects_exceeds_max_length() {
-        let long_name = "a".repeat(129);
+        let long_name = "a".repeat(llm_proxy_core::MAX_PROVIDER_NAME_LEN + 1);
         assert!(
-            !is_safe_provider_slug(&long_name),
-            "129-char name should be rejected"
+            !is_valid_provider_name(&long_name),
+            "{}-char name should be rejected",
+            long_name.len()
         );
-        let at_limit = "a".repeat(128);
+        let at_limit = "a".repeat(llm_proxy_core::MAX_PROVIDER_NAME_LEN);
         assert!(
-            is_safe_provider_slug(&at_limit),
-            "128-char name should be accepted"
+            is_valid_provider_name(&at_limit),
+            "{}-char name should be accepted",
+            at_limit.len()
         );
     }
 
@@ -841,7 +1001,7 @@ mod tests {
             .unwrap();
         write_catalog_atomic(&directory, &catalog_file(&now)).unwrap();
 
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
         let provider = provider("http://127.0.0.1:0/models".to_owned());
         service.load_disk_cache(&provider).await.unwrap();
         assert!(
@@ -857,7 +1017,7 @@ mod tests {
         let directory = temp_dir();
         write_catalog_atomic(&directory, &catalog_file("2020-01-01T00:00:00Z")).unwrap();
 
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
         let provider = provider("http://127.0.0.1:0/models".to_owned());
         service.load_disk_cache(&provider).await.unwrap();
         assert!(
@@ -870,7 +1030,7 @@ mod tests {
 
     #[tokio::test]
     async fn cache_is_fresh_returns_false_when_empty() {
-        let service = ModelCatalogService::new(None);
+        let service = catalog_service(None);
         let provider = provider("http://127.0.0.1:0/models".to_owned());
         assert!(
             !service.cache_is_fresh(&provider).await,
@@ -886,7 +1046,7 @@ mod tests {
             .unwrap();
         write_catalog_atomic(&directory, &catalog_file(&now)).unwrap();
 
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
         let mut provider = provider("http://127.0.0.1:0/models".to_owned());
         provider.catalog.as_mut().unwrap().cache_ttl = Duration::ZERO;
         service.load_disk_cache(&provider).await.unwrap();
@@ -907,7 +1067,7 @@ mod tests {
             .unwrap();
         write_catalog_atomic(&directory, &catalog_file(&future_str)).unwrap();
 
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
         let provider = provider("http://127.0.0.1:0/models".to_owned());
         service.load_disk_cache(&provider).await.unwrap();
         assert!(
@@ -923,7 +1083,7 @@ mod tests {
         let directory = temp_dir();
         write_catalog_atomic(&directory, &catalog_file("not-a-valid-timestamp")).unwrap();
 
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
         let provider = provider("http://127.0.0.1:0/models".to_owned());
         service.load_disk_cache(&provider).await.unwrap();
         assert!(
@@ -968,10 +1128,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_refresh_runs_when_catalog_section_is_omitted() {
+        let (endpoint, count) = succeeding_server(vec!["live-model"]).await;
+        let mut provider = provider(endpoint);
+        provider.catalog = None;
+        let service = catalog_service(None);
+
+        let models = service.catalog(&provider, true).await.unwrap();
+
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "refresh=live must reach the discovery endpoint"
+        );
+        assert_eq!(models.len(), 1, "the discovered model must be returned");
+        assert_eq!(models[0].id, "live-model");
+    }
+
+    #[tokio::test]
+    async fn fresh_default_ttl_cache_is_not_refetched_when_catalog_section_is_omitted() {
+        let directory = temp_dir();
+        let now = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        write_catalog_atomic(&directory, &catalog_file(&now)).unwrap();
+        let (endpoint, count) = succeeding_server(vec!["live-model"]).await;
+        let mut provider = provider(endpoint);
+        provider.catalog = None;
+        let service = catalog_service(Some(directory.clone()));
+
+        service.catalog(&provider, true).await.unwrap();
+        service.catalog(&provider, true).await.unwrap();
+
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "a cache fresh under the default TTL must not be refetched"
+        );
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// `refresh=live` refreshes only when the cache TTL has expired: a cache
+    /// written "now" with an explicit 1h TTL must serve from the cache on
+    /// every call without contacting discovery.
+    #[tokio::test]
+    async fn live_refresh_skips_discovery_while_cache_is_fresh() {
+        let directory = temp_dir();
+        let now = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        write_catalog_atomic(&directory, &catalog_file(&now)).unwrap();
+        let (endpoint, count) = succeeding_server(vec!["live-model"]).await;
+        let mut p = provider(endpoint);
+        p.catalog
+            .as_mut()
+            .expect("fixture provider has a catalog section")
+            .cache_ttl = Duration::from_secs(3600);
+        let service = catalog_service(Some(directory.clone()));
+
+        let first = service.catalog(&p, true).await.unwrap();
+        let second = service.catalog(&p, true).await.unwrap();
+
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "a cache fresh within its 1h TTL must not be refetched on refresh=live"
+        );
+        assert_eq!(
+            first[0].id, "cached-model",
+            "the cached model must be served without a live refresh"
+        );
+        assert_eq!(second[0].id, "cached-model");
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The counterpart: an expired cache makes `refresh=live` run discovery
+    /// once, rewrite the on-disk cache with the new models, and then stay
+    /// fresh for the next call.
+    #[tokio::test]
+    async fn live_refresh_runs_once_when_cache_is_expired() {
+        let directory = temp_dir();
+        write_catalog_atomic(&directory, &catalog_file("2020-01-01T00:00:00Z")).unwrap();
+        let (endpoint, count) = succeeding_server(vec!["live-model"]).await;
+        let p = provider(endpoint);
+        let service = catalog_service(Some(directory.clone()));
+
+        let models = service.catalog(&p, true).await.unwrap();
+
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "an expired cache must trigger exactly one live refresh"
+        );
+        assert_eq!(models.len(), 1, "the discovered model must be served");
+        assert_eq!(models[0].id, "live-model");
+
+        service.catalog(&p, true).await.unwrap();
+
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "the just-refreshed cache must be fresh, so no second refresh"
+        );
+
+        let raw = std::fs::read_to_string(directory.join("test-provider.toml")).unwrap();
+        let decoded: CatalogFile = toml::from_str(&raw).unwrap();
+        assert_eq!(decoded.catalog.source, "live");
+        assert_eq!(decoded.catalog.models.len(), 1);
+        assert_eq!(
+            decoded.catalog.models[0].id, "live-model",
+            "the file on disk must hold the newly discovered model"
+        );
+
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn concurrent_successful_refreshes_are_single_flight() {
         let (endpoint, count) = succeeding_server(vec!["model-a", "model-b"]).await;
         let provider = Arc::new(provider(endpoint));
-        let service = Arc::new(ModelCatalogService::new(None));
+        let service = Arc::new(catalog_service(None));
         let barrier = Arc::new(tokio::sync::Barrier::new(6));
         let mut tasks = Vec::new();
         for _ in 0..6 {
@@ -1040,7 +1318,7 @@ mod tests {
     #[tokio::test]
     async fn contains_model_static_catalog_no_cache() {
         let provider = static_catalog_provider("static-only", vec![model_entry("static-a")]);
-        let service = ModelCatalogService::new(None);
+        let service = catalog_service(None);
         assert!(
             service
                 .contains_model(&provider, "static-a", "openai_chat")
@@ -1061,7 +1339,7 @@ mod tests {
     async fn contains_model_gemini_prefix_normalization() {
         let provider =
             static_catalog_provider("gemini-prov", vec![model_entry("models/gemini-2.5-pro")]);
-        let service = ModelCatalogService::new(None);
+        let service = catalog_service(None);
         assert!(
             service
                 .contains_model(&provider, "gemini-2.5-pro", "gemini_generate_content")
@@ -1110,7 +1388,7 @@ mod tests {
         let (endpoint, _count) = succeeding_server(vec!["new-model"]).await;
         let mut provider = provider(endpoint);
         provider.catalog.as_mut().unwrap().cache_ttl = Duration::ZERO;
-        let service = ModelCatalogService::new(Some(directory.clone()));
+        let service = catalog_service(Some(directory.clone()));
 
         assert!(
             service

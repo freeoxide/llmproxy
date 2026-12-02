@@ -23,6 +23,21 @@ function fixtureBody(relative) {
   return JSON.parse(fs.readFileSync(path.join(REPO_ROOT, shared.fixture_root, relative), 'utf8'));
 }
 
+// Canonical JSON (compact, sorted keys), the same bytes the Rust harness's
+// serde_json produces: an error message can embed the raw body text, so
+// every language must serve byte-identical canned bodies for the snapshots
+// to hold.
+function stableStringify(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableStringify).join(',')}]`;
+  }
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
 // Serves one canned response (JSON or SSE, with gaps) and captures the last
 // request, like the Rust harness's axum fake upstream.
 class CannedUpstream {
@@ -49,9 +64,21 @@ class CannedUpstream {
       }
       this.capture = { headers, body };
       if (this.canned.kind === 'json') {
-        const payload = JSON.stringify(this.canned.body);
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(payload);
+        const respond = () => {
+          const payload = stableStringify(this.canned.body);
+          res.writeHead(this.canned.status || 200, {
+            'content-type': 'application/json',
+            ...this.canned.headers,
+          });
+          res.end(payload);
+        };
+        if (this.canned.stall_ms) {
+          // unref'd so a stalled request cannot keep the test process alive
+          // after the suite finishes.
+          setTimeout(respond, this.canned.stall_ms).unref();
+        } else {
+          respond();
+        }
       } else {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         const events = this.canned.events;
@@ -199,6 +226,37 @@ for (const testCase of shared.cases) {
   });
 }
 
+// Upstream error responses replay with the same retry-policy fields in every
+// language: the normalized ProxyError equals the shared error-*.json snapshot
+// the Rust harness wrote (fix brief 10-8).
+for (const errorCase of shared.errors) {
+  test(`error case ${errorCase.name} matches the shared snapshot`, async () => {
+    const upstream = await startUpstream(shared.upstream_responses[errorCase.upstream_response]);
+    try {
+      const provider = providerFor(errorCase.provider, upstream.baseUrl);
+      const proxy = new Proxy({ providers: [provider], record_usage: false });
+      const body = fixtureBody(errorCase.fixture);
+
+      let failure = null;
+      try {
+        await proxy.execute(errorCase.provider, errorCase.dialect, body);
+      } catch (error) {
+        if (!(error instanceof ProxyError)) {
+          throw error;
+        }
+        failure = error;
+      }
+      assert.ok(failure, 'an upstream error case must fail with a ProxyError');
+
+      const expected = snapshotFor(errorCase.snapshot);
+      assert.deepStrictEqual(normalize(errorInfo(failure)), expected);
+      assert.equal(failure.shouldRetry, true, `${errorCase.name} is retryable`);
+    } finally {
+      upstream.stop();
+    }
+  });
+}
+
 for (const translate of shared.translates) {
   test(`translate ${translate.name} matches the shared snapshot`, () => {
     const config = {
@@ -261,6 +319,124 @@ test('failures throw ProxyError with status and kind', async () => {
         assert.ok(failure instanceof ProxyError);
         assert.equal(failure.status, 400);
         assert.equal(failure.kind, 'InvalidRequest');
+        return true;
+      }
+    );
+  } finally {
+    upstream.stop();
+  }
+});
+
+// A configuration mistake made in the constructor must surface as the same
+// ProxyError every other failure uses (with kind and status), not as a plain
+// Error. A config value napi cannot even represent as JSON (here: undefined)
+// still surfaces as the raw napi type error — only JSON-parseable failures
+// become ProxyErrors.
+test('constructor config errors are ProxyErrors', () => {
+  assert.throws(
+    () =>
+      new Proxy({
+        providers: [
+          {
+            name: 'broken',
+            api_key: 'k',
+            auth_style: 'bearer',
+            adapters: { a: { protocol: 'carrier-pigeon', endpoint: 'http://127.0.0.1:1' } },
+            routes: { messages: 'a' },
+          },
+        ],
+      }),
+    (error) => {
+      assert.ok(error instanceof ProxyError);
+      assert.equal(error.kind, 'InvalidConfig');
+      assert.equal(typeof error.status, 'number');
+      return true;
+    }
+  );
+  assert.throws(
+    () => new Proxy({ providers: [], request_timeout_secs: 0 }),
+    (error) => {
+      assert.ok(error instanceof ProxyError);
+      assert.equal(error.kind, 'InvalidConfig');
+      assert.equal(error.status, 500);
+      assert.equal(error.message, 'request_timeout_secs must be at least 1');
+      return true;
+    }
+  );
+  assert.throws(() => new Proxy(undefined), (error) => !(error instanceof ProxyError));
+});
+
+// request_timeout_secs bounds the whole request: an upstream that accepts
+// the connection and then stalls for 30 s must surface as a ProxyError
+// within the budget, not wait out the stall.
+test('request_timeout_secs is enforced', async () => {
+  const upstream = await startUpstream({
+    kind: 'json',
+    stall_ms: 30_000,
+    body: shared.upstream_responses.anthropic_json.body,
+  });
+  try {
+    const provider = providerFor('anthropic-upstream', upstream.baseUrl);
+    const proxy = new Proxy({ providers: [provider], request_timeout_secs: 1 });
+    const body = {
+      model: 'claude-sonnet-4-5',
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'hi' }],
+    };
+
+    const started = Date.now();
+    await assert.rejects(
+      proxy.execute('anthropic-upstream', 'anthropic_messages', body),
+      (error) => {
+        assert.ok(error instanceof ProxyError);
+        assert.equal(error.kind, 'UpstreamTimeout');
+        assert.equal(error.status, 504);
+        assert.equal(error.shouldRetry, true);
+        return true;
+      }
+    );
+    assert.ok(
+      Date.now() - started < 5_000,
+      'the whole-request deadline ended the stall'
+    );
+  } finally {
+    upstream.stop();
+  }
+});
+
+// A failure before the first stream event throws through executeStream; the
+// ProxyError must keep the retry policy the Rust error carries. The upstream
+// answers 429 with Retry-After: 7; the engine's pre-commit wrap turns the
+// transient failure into RetryExhausted (should_retry false, plan 04 step
+// 12) but keeps the advised wait, so the client fields must read false and
+// 7 — exactly what the Rust side carries — not undefined.
+test('a pre-commit stream failure keeps its retry fields', async () => {
+  const upstream = await startUpstream({
+    kind: 'json',
+    status: 429,
+    headers: { 'retry-after': '7' },
+    body: {
+      error: { type: 'rate_limit_error', message: 'rate limit exceeded' },
+    },
+  });
+  try {
+    const provider = providerFor('anthropic-upstream', upstream.baseUrl);
+    const proxy = new Proxy({ providers: [provider], record_usage: false });
+    const body = {
+      model: 'claude-sonnet-4-5',
+      max_tokens: 8,
+      messages: [{ role: 'user', content: 'hi' }],
+    };
+
+    await assert.rejects(
+      proxy.executeStream('anthropic-upstream', 'anthropic_messages', body),
+      (error) => {
+        assert.ok(error instanceof ProxyError);
+        assert.equal(error.kind, 'RetryExhausted');
+        assert.equal(error.status, 429);
+        assert.equal(typeof error.shouldRetry, 'boolean');
+        assert.equal(error.shouldRetry, false);
+        assert.equal(error.retryAfterSeconds, 7);
         return true;
       }
     );
@@ -400,6 +576,161 @@ test('cancel unblocks a pending next on a stalled upstream', async () => {
     sse.stop();
     jsonUpstream.stop();
   }
+});
+
+// Polls the usage ledger until the engine has settled a request as
+// ClientCancelled; the cancel reaches the engine asynchronously.
+async function waitForClientCancelledUsageRow(proxy, timeoutSecs, message) {
+  const deadline = Date.now() + timeoutSecs * 1000;
+  for (;;) {
+    const rows = proxy.usageEvents();
+    const cancelled = rows.some(
+      (row) => row.kind === 'response_failed' && row.error_kind === 'ClientCancelled'
+    );
+    if (cancelled) {
+      return;
+    }
+    if (Date.now() > deadline) {
+      assert.fail(`${message}: ${JSON.stringify(rows)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+// Breaking out of a for-await loop must stop the upstream request through
+// the iterator's return(), exactly like an explicit cancel() would.
+test('breaking out of for-await cancels the upstream request', async () => {
+  const scenario = shared.cancellation;
+  const sse = await startUpstream(
+    shared.upstream_responses[scenario.upstream_response],
+    3_600_000
+  );
+  try {
+    const proxy = new Proxy({
+      record_usage: true,
+      providers: [providerFor(scenario.stream_provider, sse.baseUrl)],
+    });
+    const stream = await proxy.executeStream(
+      scenario.stream_provider,
+      scenario.dialect,
+      scenario.request
+    );
+
+    for await (const event of stream) {
+      assert.ok('MessageStart' in event);
+      break;
+    }
+
+    assert.ok(stream.cancelled, 'breaking out of the loop cancels the stream');
+    await waitForClientCancelledUsageRow(
+      proxy,
+      scenario.settle_timeout_secs || 5,
+      'the ClientCancelled row must land after the break'
+    );
+  } finally {
+    sse.stop();
+  }
+});
+
+// A throw in the loop body is an early exit too: the runtime calls
+// iterator.return() before propagating, which must cancel the stream.
+test('an exception inside the loop body cancels as well', async () => {
+  const scenario = shared.cancellation;
+  const sse = await startUpstream(
+    shared.upstream_responses[scenario.upstream_response],
+    3_600_000
+  );
+  try {
+    const proxy = new Proxy({
+      record_usage: true,
+      providers: [providerFor(scenario.stream_provider, sse.baseUrl)],
+    });
+    const stream = await proxy.executeStream(
+      scenario.stream_provider,
+      scenario.dialect,
+      scenario.request
+    );
+
+    await assert.rejects(
+      async () => {
+        for await (const event of stream) {
+          assert.ok('MessageStart' in event);
+          throw new Error('consumer gave up');
+        }
+      },
+      { message: 'consumer gave up' }
+    );
+
+    assert.ok(stream.cancelled, 'a throw in the loop body cancels the stream');
+    await waitForClientCancelledUsageRow(
+      proxy,
+      scenario.settle_timeout_secs || 5,
+      'the ClientCancelled row must land after the throw'
+    );
+  } finally {
+    sse.stop();
+  }
+});
+
+// return() fires only on early exit; a loop that runs to completion must
+// leave the stream uncanceled and settle as completed.
+test('completing the loop normally does not cancel', async () => {
+  const scenario = shared.cancellation;
+  const sse = await startUpstream(
+    shared.upstream_responses[scenario.upstream_response],
+    scenario.gap_ms || 250
+  );
+  try {
+    const proxy = new Proxy({
+      record_usage: true,
+      providers: [providerFor(scenario.stream_provider, sse.baseUrl)],
+    });
+    const stream = await proxy.executeStream(
+      scenario.stream_provider,
+      scenario.dialect,
+      scenario.request
+    );
+
+    let count = 0;
+    let last = null;
+    for await (const event of stream) {
+      last = event;
+      count += 1;
+    }
+    assert.ok(count >= 5, `the whole SSE response was consumed: ${count}`);
+    assert.ok('MessageStop' in last, `the terminal event arrived: ${JSON.stringify(last)}`);
+
+    assert.equal(stream.cancelled, false, 'normal completion does not cancel');
+    const deadline = Date.now() + (scenario.settle_timeout_secs || 5) * 1000;
+    for (;;) {
+      if (proxy.usageEvents().some((row) => row.kind === 'response_completed')) {
+        break;
+      }
+      if (Date.now() > deadline) {
+        assert.fail(
+          `the response_completed row must land: ${JSON.stringify(proxy.usageEvents())}`
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const cancelled = proxy
+      .usageEvents()
+      .some((row) => row.kind === 'response_failed' && row.error_kind === 'ClientCancelled');
+    assert.equal(cancelled, false, 'no ClientCancelled row after normal completion');
+  } finally {
+    sse.stop();
+  }
+});
+
+// The CI binary legs (node-binaries.yml) run this suite against downloaded
+// prebuilt binaries; if the loader cannot find or load its platform binary,
+// every test in this file dies on the module require — this one exists so
+// that failure names the export surface directly.
+test('the installed package exports the surface', () => {
+  const pkg = require('..');
+  assert.equal(typeof pkg.Proxy, 'function');
+  assert.equal(typeof pkg.ProxyError, 'function');
+  assert.equal(typeof pkg.Stream, 'function');
 });
 
 test('usage events record the lifecycle when opted in', async () => {

@@ -498,6 +498,9 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+/// Ollama counts evaluated prompt tokens; cache-read tokens are not
+/// evaluated and are deliberately excluded (contrast Responses/Gemini,
+/// whose wire totals include them).
 fn usage_counts(usage: &Usage) -> Value {
     serde_json::json!({
         "prompt_eval_count": usage.input_tokens,
@@ -778,7 +781,9 @@ impl StreamEncoder {
             CoreEvent::ThinkingDelta { text, .. } => {
                 chunks.push(self.delta_object(&text));
             }
-            CoreEvent::ToolCallStart { index, id, name } => {
+            CoreEvent::ToolCallStart {
+                index, id, name, ..
+            } => {
                 self.open_tool_calls.insert(
                     index,
                     OpenToolCall {
@@ -1136,6 +1141,7 @@ mod tests {
                 index: 1,
                 id: "x".into(),
                 name: "shell".into(),
+                signature: None,
             },
             CoreEvent::ToolCallDelta {
                 index: 1,
@@ -1266,11 +1272,13 @@ mod tests {
                 index: 1,
                 id: "callu_7".into(),
                 name: "get_weather".into(),
+                signature: None,
             },
             CoreEvent::ToolCallStart {
                 index: 2,
                 id: "callu_8".into(),
                 name: "get_time".into(),
+                signature: None,
             },
             CoreEvent::ToolCallDelta {
                 index: 2,

@@ -42,9 +42,19 @@ struct Seen {
     query: Option<String>,
     auth: String,
     content_types: Vec<String>,
-    /// Every header, lowercased name and value.
+    /// Every header as `(lowercased name, value)`, repeated names included.
     headers: Vec<(String, String)>,
     body: Bytes,
+}
+
+impl Seen {
+    /// First value the upstream saw for `name` (names arrive lowercased).
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(seen_name, _)| seen_name == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 type Capture = Arc<Mutex<Vec<Seen>>>;
@@ -157,6 +167,13 @@ async fn spawn_upstream() -> (String, Capture) {
                             .unwrap_or_default()
                             .to_owned()
                     };
+                    let mut seen_headers: Vec<(String, String)> = Vec::new();
+                    for (name, value) in headers.iter() {
+                        let Ok(text) = value.to_str() else {
+                            continue;
+                        };
+                        seen_headers.push((name.as_str().to_owned(), text.to_owned()));
+                    }
                     sink.lock().await.push(Seen {
                         method,
                         path: path.to_string(),
@@ -167,15 +184,7 @@ async fn spawn_upstream() -> (String, Capture) {
                             .iter()
                             .filter_map(|value| value.to_str().ok().map(str::to_owned))
                             .collect(),
-                        headers: headers
-                            .iter()
-                            .filter_map(|(name, value)| {
-                                value
-                                    .to_str()
-                                    .ok()
-                                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
-                            })
-                            .collect(),
+                        headers: seen_headers,
                         body: body.clone(),
                     });
                     answer(&path)
@@ -276,7 +285,7 @@ fn state(config: AppConfig, registry: ProviderRegistry, bus: Arc<RecordingBus>) 
         config,
         registry,
         ProviderAdapterRegistry::builtin(),
-        ProxyClient::new(),
+        ProxyClient::try_new().expect("client"),
         BuildInfo {
             name: "test",
             version: "0.0.0",
@@ -284,6 +293,7 @@ fn state(config: AppConfig, registry: ProviderRegistry, bus: Arc<RecordingBus>) 
             git_sha: "test",
         },
     )
+    .expect("app state")
     .with_event_bus(bus)
 }
 
@@ -447,10 +457,68 @@ async fn embeddings_routes_through_with_the_model_alias_and_credential() {
     );
 }
 
+/// Family forwarding goes through the one runtime filter the chat
+/// pipeline uses: the allowlist selects, the shared never-forwarded set
+/// still wins, and a name that survives validation has no private side
+/// channel into the upstream request.
+#[tokio::test]
+async fn family_forwarding_honours_allowlist_and_never_forwarded_set() {
+    let (endpoint, captured) = spawn_upstream().await;
+    let mut config = provider_config(&endpoint);
+    let adapter = config
+        .adapters
+        .get_mut("Embeddings")
+        .expect("embeddings adapter");
+    // Set directly, bypassing config validation: the runtime filter is
+    // what must hold even when an allowlist names a protected header.
+    adapter.forward_inbound_headers = Some(vec![
+        "x-custom-trace".to_owned(),
+        "browser-use".to_owned(),
+        "origin".to_owned(),
+    ]);
+    let (app, _bus) = app_over(config);
+    let body = r#"{"model":"embed-small","input":["hello"]}"#;
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/providers/fake/v1/embeddings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-custom-trace", "trace-123")
+                .header("browser-use", "desktop")
+                .header(header::ORIGIN, "https://app.example")
+                .body(Body::from(body))
+                .expect("request"),
+        )
+        .await
+        .expect("served");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let requests = captured.lock().await;
+    let seen = &requests[0];
+    assert_eq!(seen.path, "v1/embeddings");
+    assert_eq!(
+        seen.header("x-custom-trace"),
+        Some("trace-123"),
+        "the allowlisted safe header is forwarded verbatim"
+    );
+    assert!(
+        seen.header("browser-use").is_none(),
+        "browser-* headers are never forwarded, even when allowlisted"
+    );
+    assert!(
+        seen.header("origin").is_none(),
+        "origin is never forwarded, even when allowlisted"
+    );
+}
+
 /// The admission half of the family usage fix: a tpm-limited key must be
 /// throttled by the usage its family calls report. The fake upstream
-/// answers `usage {prompt_tokens: 5, total_tokens: 5}`; with tpm = 8 the
-/// third call inside the minute is refused before any upstream call.
+/// answers `usage {prompt_tokens: 5, total_tokens: 5}`; the small body
+/// reserves 12 estimated input tokens (47 outbound bytes, chars/4), so
+/// with tpm = 20 the reservation alone fits the window twice and the
+/// third call inside the minute — 10 reported tokens plus its own 12 — is
+/// refused before any upstream call.
 #[tokio::test]
 async fn a_tpm_limited_key_is_throttled_by_reported_family_usage() {
     let (endpoint, _captured) = spawn_upstream().await;
@@ -464,7 +532,7 @@ async fn a_tpm_limited_key_is_throttled_by_reported_family_usage() {
             allow_providers: vec![],
             limits: Some(KeyWindowLimits {
                 rpm: None,
-                tpm: Some(8),
+                tpm: Some(20),
                 rpd: None,
             }),
             budget: None,
@@ -509,7 +577,7 @@ async fn a_tpm_limited_key_is_throttled_by_reported_family_usage() {
         assert_eq!(
             response.status(),
             expected,
-            "call {call}: 5 tokens per call against a tpm of 8 throttles the third"
+            "call {call}: 5 reported tokens per call against a tpm of 20 throttles the third"
         );
     }
     // The throttled call never reached the upstream but is still
@@ -530,6 +598,164 @@ async fn a_tpm_limited_key_is_throttled_by_reported_family_usage() {
             .count(),
         3,
         "every call, refused or not, wrote its request row"
+    );
+}
+
+/// An admission step that records every reservation's input estimate and
+/// admits everything, so a test can observe exactly what the family spine
+/// claimed before any real policy runs.
+#[derive(Debug, Default)]
+struct RecordingAdmission {
+    estimates: std::sync::Mutex<Vec<u64>>,
+}
+
+impl RecordingAdmission {
+    fn estimates(&self) -> Vec<u64> {
+        self.estimates.lock().expect("estimates lock").clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl llm_proxy_engine::Admission for RecordingAdmission {
+    async fn reserve(
+        &self,
+        claim: &llm_proxy_engine::AdmissionClaim<'_>,
+    ) -> Result<llm_proxy_engine::AdmissionTicket, llm_proxy_engine::EngineError> {
+        self.estimates
+            .lock()
+            .expect("estimates lock")
+            .push(claim.estimated_input_tokens);
+        Ok(llm_proxy_engine::AdmissionTicket::default())
+    }
+}
+
+/// A 4,000-byte JSON embeddings body: the un-aliased upstream model name
+/// plus filler input, so the surgical model-alias edit leaves the length
+/// untouched and the reservation estimate is exactly chars/4 of 4,000.
+fn embeddings_body_of_4000_bytes() -> Vec<u8> {
+    let prefix = r#"{"model":"text-embedding-3-small","input":""#;
+    let suffix = r#""}"#;
+    let filler = "x".repeat(4_000 - prefix.len() - suffix.len());
+    let body = format!("{prefix}{filler}{suffix}");
+    assert_eq!(body.len(), 4_000, "the fixture body is exactly 4,000 bytes");
+    body.into_bytes()
+}
+
+/// JSON family bodies reserve a real input estimate: 4,000 bytes of body
+/// must claim 1,000 input tokens at reservation time, not the zero that
+/// let a burst of large embeddings pass every TPM window check.
+#[tokio::test]
+async fn a_json_family_call_reserves_an_input_estimate_from_the_body() {
+    let (endpoint, _captured) = spawn_upstream().await;
+    let registry =
+        ProviderRegistry::from_providers(vec![provider_config(&endpoint)]).expect("registry");
+    let admission = Arc::new(RecordingAdmission::default());
+    let app = build_router(
+        state(base_config(), registry, Arc::new(RecordingBus::new()))
+            .with_admission(Arc::clone(&admission) as Arc<dyn llm_proxy_engine::Admission>),
+    );
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/providers/fake/v1/embeddings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(embeddings_body_of_4000_bytes()))
+                .expect("request"),
+        )
+        .await
+        .expect("served");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    assert_eq!(
+        admission.estimates(),
+        vec![1_000],
+        "the reservation carries ceil(body bytes / 4) input tokens"
+    );
+}
+
+/// Opaque byte bodies (a multipart audio upload) are not tokenizable
+/// text: they reserve zero input tokens, and settlement charges the
+/// provider-reported usage.
+#[tokio::test]
+async fn a_binary_family_call_reserves_no_input_estimate() {
+    let (endpoint, _captured) = spawn_upstream().await;
+    let registry =
+        ProviderRegistry::from_providers(vec![provider_config(&endpoint)]).expect("registry");
+    let admission = Arc::new(RecordingAdmission::default());
+    let app = build_router(
+        state(base_config(), registry, Arc::new(RecordingBus::new()))
+            .with_admission(Arc::clone(&admission) as Arc<dyn llm_proxy_engine::Admission>),
+    );
+
+    let multipart =
+        b"--boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF-bytes\r\n--boundary--\r\n";
+    let response = call(
+        &app,
+        "POST",
+        "/providers/fake/v1/audio/transcriptions",
+        Some("multipart/form-data; boundary=boundary"),
+        multipart,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    assert_eq!(
+        admission.estimates(),
+        vec![0],
+        "audio bytes are not tokens: the reservation stays at zero"
+    );
+}
+
+/// End to end: a key whose TPM window is 500 tokens cannot send a
+/// 4,000-byte embeddings body (1,000 estimated input tokens); the
+/// reservation refuses it 429 before any upstream call.
+#[tokio::test]
+async fn a_tpm_window_refuses_a_large_json_family_body_before_the_upstream() {
+    let (endpoint, captured) = spawn_upstream().await;
+    let mut config = base_config();
+    config.auth.mode = AuthMode::ClientKeys;
+    config.auth.clients.insert(
+        "ktight".to_owned(),
+        ClientKeySpec::Policy {
+            verifier: phc_of("fam-secret"),
+            allow_models: vec![],
+            allow_providers: vec![],
+            limits: Some(KeyWindowLimits {
+                rpm: None,
+                tpm: Some(500),
+                rpd: None,
+            }),
+            budget: None,
+            windows: Vec::new(),
+        },
+    );
+    let registry =
+        ProviderRegistry::from_providers(vec![provider_config(&endpoint)]).expect("registry");
+    let app = build_router(state(config, registry, Arc::new(RecordingBus::new())));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/providers/fake/v1/embeddings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer ktight.fam-secret")
+                .body(Body::from(embeddings_body_of_4000_bytes()))
+                .expect("request"),
+        )
+        .await
+        .expect("served");
+    assert_eq!(
+        response.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "1,000 estimated input tokens against tpm 500 refuse the call at reservation"
+    );
+    assert_eq!(
+        captured.lock().await.len(),
+        0,
+        "the refused call never reached the upstream"
     );
 }
 
@@ -1001,7 +1227,9 @@ async fn layer_refusals_on_a_family_path_use_the_openai_error_shape() {
 #[tokio::test]
 async fn an_unconfigured_family_is_refused_with_its_route_named() {
     // A registry with no family routes: the family kind is unconfigured,
-    // refused as the chat routes refuse an unconfigured route kind.
+    // refused as the chat routes refuse an unconfigured route kind —
+    // `UnsupportedRoute`, rendered 404 like every other route kind the
+    // registry does not resolve.
     let (endpoint, captured) = spawn_upstream().await;
     let mut config = provider_config(&endpoint);
     config.routes.embeddings = None;
@@ -1015,7 +1243,7 @@ async fn an_unconfigured_family_is_refused_with_its_route_named() {
         br#"{"model":"embed-small"}"#,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let body: serde_json::Value =
         serde_json::from_slice(&body_of(response).await).expect("json error");
     let message = body["error"]["message"].as_str().unwrap_or_default();

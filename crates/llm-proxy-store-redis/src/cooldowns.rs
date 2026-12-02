@@ -1,13 +1,11 @@
 //! Shared upstream cooldowns in Redis (plan 09 step 1): one replica's
-//! cooldown is every replica's cooldown.
+//! cooldown is every replica's cooldown, and extending one never shortens
+//! it — writes are one server-side script, the Redis counterpart of the
+//! Postgres store's `GREATEST` upserts.
 //!
 //! A cooldown record is two plain string keys with one TTL, written in one
-//! transaction: the reset (value: unix-ms) and the reason beside it. One
-//! residual race is documented here rather than hidden: extending an
-//! existing cooldown is read-max-write, so two replicas writing
-//! concurrently can leave the shorter of the two extensions in place —
-//! availability is restored slightly early, never withheld. Reads delete
-//! expired records lazily, so storage stays bounded.
+//! script: the reset (value: unix-ms) and the reason beside it. Reads
+//! delete expired records lazily, so storage stays bounded.
 
 use std::time::Duration;
 
@@ -21,6 +19,20 @@ use crate::RedisStore;
 /// deleted lazily once read, and this bounds storage for members whose
 /// cooldown is never read again.
 const COOLDOWN_GRACE_MS: u64 = 3_600_000;
+
+/// The cooldown write as one atomic server-side script: unless an equal or
+/// later reset is already stored in `KEYS[1]`, store the reset `ARGV[1]`
+/// there and the reason `ARGV[3]` in `KEYS[2]` beside it, both for `ARGV[2]`
+/// seconds. Redis has no atomic set-if-greater command. The same script
+/// also reads legacy values left by older builds (plain integer ms)
+/// without change.
+pub(crate) const SET_IF_GREATER: &str = r#"
+local cur = redis.call('GET', KEYS[1])
+if cur and tonumber(cur) >= tonumber(ARGV[1]) then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[2])
+return 1
+"#;
 
 fn unix_ms(at: OffsetDateTime) -> i64 {
     at.unix_timestamp_nanos().div_euclid(1_000_000) as i64
@@ -95,11 +107,12 @@ impl RedisCooldowns {
         }
     }
 
-    /// Writes `until` unless a later reset is already stored (extend,
-    /// never shorten — modulo the concurrent-writer race in the module
-    /// docs). The reset and its reason go in one transaction, so a reader
-    /// never meets one without the other, and an equal or earlier reset
-    /// leaves the stored pair standing.
+    /// Writes `until` with its reason unless a later reset is already
+    /// stored (extend, never shorten): one atomic server-side script, so
+    /// two replicas writing concurrently can never leave the shorter reset
+    /// in place, and a reader never meets the reset without the reason it
+    /// was written with. An equal or earlier reset leaves the stored pair
+    /// standing.
     async fn write_until(
         &self,
         key: &str,
@@ -107,28 +120,20 @@ impl RedisCooldowns {
         until: OffsetDateTime,
         reason: CooldownReason,
     ) {
-        use redis::AsyncCommands;
         let now = OffsetDateTime::now_utc();
         let mut conn = self.store.conn.clone();
-        let existing: Option<i64> = match conn.get(key).await {
-            Ok(existing) => existing,
-            Err(error) => {
-                tracing::warn!(%error, "reading the stored cooldown before a write failed");
-                None
-            }
-        };
-        if existing.is_some_and(|current| current >= unix_ms(until)) {
-            return;
-        }
-        // One TTL for both keys, so the reason expires with its reset.
-        let ttl = ttl_until(until, now).as_secs().max(1);
-        let written: std::result::Result<((), ()), redis::RedisError> = redis::pipe()
-            .atomic()
-            .set_ex(key, unix_ms(until), ttl)
-            .set_ex(why_key, reason.as_str(), ttl)
-            .query_async(&mut conn)
+        let ttl = ttl_until(until, now);
+        let result = redis::cmd("EVAL")
+            .arg(SET_IF_GREATER)
+            .arg(2)
+            .arg(key)
+            .arg(why_key)
+            .arg(unix_ms(until))
+            .arg(ttl.as_secs().max(1))
+            .arg(reason.as_str())
+            .query_async::<i64>(&mut conn)
             .await;
-        if let Err(error) = written {
+        if let Err(error) = result {
             tracing::warn!(%error, "writing a cooldown and its reason to Redis failed");
         }
     }

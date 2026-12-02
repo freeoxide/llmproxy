@@ -14,7 +14,7 @@ use llm_proxy_protocol::zen::{
 
 use super::{
     ProviderAdapterTarget, ProviderStreamDecoder, build_proxy_request, expand_url_template,
-    response_model_ref,
+    mark_tool_error, response_model_ref,
 };
 use crate::ProtocolName;
 use crate::error::ProviderError;
@@ -302,6 +302,7 @@ impl ResponsesStreamDecoder {
             index: block_idx,
             id: call_id,
             name,
+            signature: None,
         });
     }
 
@@ -329,6 +330,7 @@ impl ResponsesStreamDecoder {
             index: block_idx,
             id: synthetic_id,
             name: "<missing_function_name>".to_owned(),
+            signature: None,
         });
         block_idx
     }
@@ -365,7 +367,9 @@ fn encode_content_item<'a>(
     match c {
         CoreContent::Text { text, cache } => {
             if cache.is_some() {
-                tracing::warn!("Responses: cache_control is not supported, dropping cache marker");
+                // A cache hint with no effect on the model output; exempt
+                // rather than a rejected field.
+                tracing::debug!("Responses: cache_control is not supported, dropping cache marker");
             }
             if !text.is_empty() {
                 text_parts.push(text.as_str());
@@ -402,6 +406,7 @@ fn encode_content_item<'a>(
         CoreContent::ToolResult {
             tool_use_id,
             content: result_content,
+            is_error,
             ..
         } => {
             let result_text: String = result_content
@@ -418,10 +423,12 @@ fn encode_content_item<'a>(
                     }
                 })
                 .collect();
+            // `function_call_output` has no error flag: a failure rides the
+            // output as the tool-error marker.
             input.push(ResponsesInput::FunctionCallOutput {
                 r#type: "function_call_output".to_owned(),
                 call_id: tool_use_id.clone(),
-                output: result_text,
+                output: mark_tool_error(result_text, *is_error),
             });
         }
         _ => {
@@ -494,7 +501,7 @@ impl ResponsesAdapter {
 
         // Every other client dialect is cross-format here: settle the
         // leftover client fields first.
-        let carried = super::client_wire::apply_field_policy(
+        let mut carried = super::client_wire::apply_field_policy(
             client,
             &target.provider_name,
             &ProtocolName::new(protocols::OPENAI_RESPONSES),
@@ -505,6 +512,38 @@ impl ResponsesAdapter {
             &ProtocolName::new(protocols::OPENAI_RESPONSES),
             target.lossy,
         )?;
+        // `response_format` maps onto the `text.format` structured-output
+        // surface (plan step 4: carry response_format wherever the provider
+        // supports it); `{"type": "text"}` maps to omission.
+        use super::client_wire::ResponseFormat;
+        match super::client_wire::parse_response_format(
+            client,
+            protocols::OPENAI_RESPONSES,
+            target.lossy,
+        )? {
+            None | Some(ResponseFormat::Text) => {}
+            Some(ResponseFormat::JsonObject) => {
+                carried.insert(
+                    "text".to_owned(),
+                    serde_json::json!({"format": {"type": "json_object"}}),
+                );
+            }
+            Some(ResponseFormat::JsonSchema { spec }) => {
+                // Flatten one level: `json_schema.{name,schema,strict,
+                // description}` become `text.format` members.
+                let mut format = serde_json::Map::new();
+                format.insert("type".to_owned(), serde_json::json!("json_schema"));
+                for key in ["name", "schema", "strict", "description"] {
+                    if let Some(value) = spec.get(key) {
+                        format.insert(key.to_owned(), value.clone());
+                    }
+                }
+                carried.insert(
+                    "text".to_owned(),
+                    serde_json::json!({"format": serde_json::Value::Object(format)}),
+                );
+            }
+        }
         let mut input = Vec::new();
 
         if !core.system.is_empty() {
@@ -610,35 +649,36 @@ impl ResponsesAdapter {
             max_output_tokens: core.sampling.max_tokens,
             extra: carried,
         };
-
-        if core.sampling.stop.as_ref().is_some_and(|s| !s.is_empty()) {
-            tracing::warn!(
-                "Responses: stop sequences specified but not forwarded; \
-                 the Responses API does not support this parameter"
+        // `metadata.user_id` carries to the Responses API's accepted
+        // top-level `user` field (attribution only, no semantic effect).
+        if let Some(user_id) = core.metadata.user_id.as_ref() {
+            req.extra.insert(
+                "user".to_owned(),
+                serde_json::Value::String(user_id.clone()),
             );
         }
-        if core.metadata.user_id.is_some() {
-            tracing::warn!(
-                "Responses: user_id specified but not forwarded; \
-                 the Responses API does not support this parameter"
-            );
+
+        if core.sampling.stop.as_ref().is_some_and(|s| !s.is_empty()) {
+            if target.lossy {
+                tracing::warn!(
+                    "lossy route: dropping stop sequences with no openai_responses equivalent"
+                );
+            } else {
+                return Err(ProviderError::InvalidRequest(
+                    "stop sequences have no openai_responses equivalent; \
+                     remove them or enable the route's lossy mode"
+                        .to_owned(),
+                ));
+            }
         }
 
         if let Some(ref tc) = core.tool_choice {
-            req.tool_choice = match tc {
-                CoreToolChoice::Auto => Some(serde_json::json!("auto")),
-                CoreToolChoice::Any => Some(serde_json::json!("required")),
-                CoreToolChoice::None => Some(serde_json::json!("none")),
-                CoreToolChoice::Tool { name } => Some(serde_json::json!({
-                    "type": "function",
-                    "name": name
-                })),
-                CoreToolChoice::Raw(v) => Some(v.clone()),
-                _ => {
-                    tracing::warn!(?tc, "Responses: unknown tool_choice variant, omitting");
-                    None
-                }
-            };
+            req.tool_choice = super::client_wire::resolve_tool_choice(
+                tc,
+                target.lossy,
+                protocols::OPENAI_RESPONSES,
+                tool_choice_value,
+            )?;
         }
 
         // Phase 3 (plan 06 step 7): operator hygiene at the provider edge —
@@ -742,6 +782,26 @@ impl ResponsesAdapter {
             stop_sent: false,
             saw_terminal: false,
         }
+    }
+}
+
+/// The Responses API accepts the generic modes as strings and a named
+/// function as `{"type": "function", "name": ...}`; a client `Raw` choice
+/// forwards verbatim. A future core variant has no wired mapping yet
+/// (`CoreToolChoice` is `#[non_exhaustive]`); the shared
+/// `resolve_tool_choice` policy turns that missing mapping into a named
+/// rejection (or a lossy drop) instead of a silent omission.
+fn tool_choice_value(tc: &CoreToolChoice) -> Option<serde_json::Value> {
+    match tc {
+        CoreToolChoice::Auto => Some(serde_json::json!("auto")),
+        CoreToolChoice::Any => Some(serde_json::json!("required")),
+        CoreToolChoice::None => Some(serde_json::json!("none")),
+        CoreToolChoice::Tool { name } => Some(serde_json::json!({
+            "type": "function",
+            "name": name
+        })),
+        CoreToolChoice::Raw(v) => Some(v.clone()),
+        _ => None,
     }
 }
 
@@ -864,6 +924,38 @@ mod tests {
     }
 
     #[test]
+    fn usage_details_map_cache_and_reasoning() {
+        use llm_proxy_protocol::openai::{CompletionTokensDetails, PromptTokensDetails};
+
+        let usage = ResponsesUsage {
+            input_tokens: 20,
+            output_tokens: 11,
+            input_tokens_details: Some(PromptTokensDetails {
+                cached_tokens: Some(8),
+            }),
+            output_tokens_details: Some(CompletionTokensDetails {
+                reasoning_tokens: Some(6),
+            }),
+        };
+        let mapped = build_responses_usage(&usage);
+        assert_eq!(mapped.input_tokens, 12);
+        assert_eq!(mapped.cache_read_input_tokens, Some(8));
+        assert_eq!(mapped.reasoning_tokens, Some(6));
+        assert_eq!(mapped.cache_creation_input_tokens, None);
+
+        let plain = ResponsesUsage {
+            input_tokens: 20,
+            output_tokens: 11,
+            input_tokens_details: None,
+            output_tokens_details: None,
+        };
+        let mapped = build_responses_usage(&plain);
+        assert_eq!(mapped.input_tokens, 20);
+        assert_eq!(mapped.cache_read_input_tokens, None);
+        assert_eq!(mapped.reasoning_tokens, None);
+    }
+
+    #[test]
     fn documented_failed_event_carries_error_inside_response() {
         let target = make_target();
         let mut decoder = ResponsesAdapter.new_stream_decoder(&target);
@@ -918,6 +1010,73 @@ mod tests {
             ResponsesInput::Message { role, .. } => assert_eq!(role, "user"),
             other => panic!("expected Message input item, got {other:?}"),
         }
+    }
+
+    // The Responses API has no stop-sequence parameter; a strict cross-format
+    // route must fail naming it instead of silently changing where generation
+    // stops, and the lossy twin restores the old warn-and-drop behaviour.
+    #[test]
+    fn stop_sequences_are_rejected_by_name() {
+        let mut core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }]);
+        core.sampling.stop = Some(vec!["END".to_owned()]);
+        let adapter = ResponsesAdapter;
+        let target = make_target();
+        let err = adapter
+            .encode_request(&core, &target, &client_wire(&core))
+            .expect_err("stop sequences have no Responses equivalent on a strict route");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("stop sequences"),
+            "error must name stop sequences: {msg}"
+        );
+        assert!(
+            msg.contains("lossy"),
+            "error must name the lossy opt-in: {msg}"
+        );
+
+        let mut lossy_target = make_target();
+        lossy_target.lossy = true;
+        let proxy_req = adapter
+            .encode_request(&core, &lossy_target, &client_wire(&core))
+            .expect("a lossy route drops stop sequences instead of failing");
+        let body: ResponsesRequest = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert!(
+            body.extra.get("stop").is_none(),
+            "a lossy route must not forward stop sequences: {:?}",
+            body.extra
+        );
+    }
+
+    // `metadata.user_id` carries to the Responses API's accepted top-level
+    // `user` field instead of being dropped.
+    #[test]
+    fn user_id_is_carried_as_user() {
+        let mut core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }]);
+        core.metadata.user_id = Some("user_9f2".to_owned());
+        let adapter = ResponsesAdapter;
+        let target = make_target();
+        let proxy_req = adapter
+            .encode_request(&core, &target, &client_wire(&core))
+            .expect("user_id is carried to the Responses `user` field");
+        let body: ResponsesRequest = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(
+            body.extra.get("user"),
+            Some(&serde_json::json!("user_9f2")),
+            "the Responses body must carry the user id: {:?}",
+            body.extra
+        );
     }
 
     #[test]
@@ -1326,9 +1485,9 @@ mod tests {
         let starts: Vec<_> = all_events
             .iter()
             .filter_map(|e| match e {
-                CoreEvent::ToolCallStart { index, id, name } => {
-                    Some((*index, id.clone(), name.clone()))
-                }
+                CoreEvent::ToolCallStart {
+                    index, id, name, ..
+                } => Some((*index, id.clone(), name.clone())),
                 _ => None,
             })
             .collect();
@@ -1413,6 +1572,155 @@ mod tests {
     }
 
     #[test]
+    fn encode_sampling_fields_are_carried() {
+        let mut core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }]);
+        core.sampling.temperature = Some(0.3);
+        core.sampling.top_p = Some(0.8);
+        core.sampling.max_tokens = Some(256);
+        let adapter = ResponsesAdapter;
+        let proxy_req = adapter
+            .encode_request(&core, &make_target(), &client_wire(&core))
+            .unwrap();
+
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(body["temperature"], 0.3, "temperature must be forwarded");
+        assert_eq!(body["top_p"], 0.8, "top_p must be forwarded");
+        assert_eq!(
+            body["max_output_tokens"], 256,
+            "core max_tokens must map to the Responses `max_output_tokens` name"
+        );
+        assert!(
+            body.get("max_tokens").is_none(),
+            "the OpenAI Chat name `max_tokens` must not appear on the Responses wire"
+        );
+
+        let plain = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }]);
+        let proxy_req = adapter
+            .encode_request(&plain, &make_target(), &client_wire(&plain))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert!(
+            body.get("temperature").is_none(),
+            "unset temperature must be absent"
+        );
+        assert!(body.get("top_p").is_none(), "unset top_p must be absent");
+        assert!(
+            body.get("max_output_tokens").is_none(),
+            "unset max_output_tokens must be absent"
+        );
+    }
+
+    /// A Chat-dialect client wire carrying `response_format`: never the same
+    /// format as the Responses adapter, so these tests exercise the
+    /// cross-format structured-output mapping.
+    fn chat_client_with_response_format(response_format: &serde_json::Value) -> ClientWireRequest {
+        ClientWireRequest::new(
+            ClientWireFormat::OpenAiChatCompletions,
+            serde_json::json!({
+                "model": "gpt-4o",
+                "messages": [],
+                "response_format": response_format,
+            }),
+        )
+    }
+
+    #[test]
+    fn chat_json_schema_response_format_maps_to_text_format() {
+        let core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "Return JSON.".into(),
+                cache: None,
+            }],
+        }]);
+        let client = chat_client_with_response_format(&serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "invoice_total",
+                "strict": true,
+                "schema": {"type": "object", "properties": {"total": {"type": "number"}}}
+            }
+        }));
+        let adapter = ResponsesAdapter;
+        let proxy_req = adapter
+            .encode_request(&core, &make_target(), &client)
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(
+            body["text"]["format"],
+            serde_json::json!({
+                "type": "json_schema",
+                "name": "invoice_total",
+                "schema": {"type": "object", "properties": {"total": {"type": "number"}}},
+                "strict": true,
+            }),
+            "the json_schema spec must flatten one level onto text.format: {body}"
+        );
+        assert!(
+            body.get("response_format").is_none(),
+            "the client field must not ride the wire verbatim: {body}"
+        );
+    }
+
+    #[test]
+    fn chat_json_object_maps() {
+        let core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "Return JSON.".into(),
+                cache: None,
+            }],
+        }]);
+        let client = chat_client_with_response_format(&serde_json::json!({"type": "json_object"}));
+        let adapter = ResponsesAdapter;
+        let proxy_req = adapter
+            .encode_request(&core, &make_target(), &client)
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert_eq!(
+            body["text"]["format"],
+            serde_json::json!({"type": "json_object"}),
+            "json_object must map onto text.format: {body}"
+        );
+        assert!(
+            body.get("response_format").is_none(),
+            "the client field must not ride the wire verbatim: {body}"
+        );
+    }
+
+    #[test]
+    fn unknown_response_format_type_is_rejected_by_name() {
+        let core = make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }]);
+        let client = chat_client_with_response_format(&serde_json::json!({"type": "yaml"}));
+        let adapter = ResponsesAdapter;
+        let err = adapter
+            .encode_request(&core, &make_target(), &client)
+            .expect_err("an unknown response_format type must be rejected");
+        assert!(
+            err.to_string().contains("response_format.type"),
+            "error must name response_format.type: {err}"
+        );
+    }
+
+    #[test]
     fn encode_tool_use_as_function_call() {
         let core = make_core_request(vec![CoreMessage {
             role: CoreRole::Assistant,
@@ -1473,6 +1781,68 @@ mod tests {
             }
             other => panic!("expected FunctionCallOutput input item, got {other:?}"),
         }
+    }
+
+    /// Encodes a tool result and returns the `function_call_output` item's
+    /// `output` string.
+    fn encode_tool_result_output(result_text: &str, is_error: bool) -> String {
+        let result_content = if result_text.is_empty() {
+            Vec::new()
+        } else {
+            vec![CoreContent::Text {
+                text: result_text.into(),
+                cache: None,
+            }]
+        };
+        let core = make_core_request(vec![CoreMessage {
+            role: CoreRole::Tool,
+            content: vec![CoreContent::ToolResult {
+                tool_use_id: "call_1".into(),
+                content: result_content,
+                is_error,
+                cache: None,
+            }],
+        }]);
+        let adapter = ResponsesAdapter;
+        let target = make_target();
+        let proxy_req = adapter
+            .encode_request(&core, &target, &client_wire(&core))
+            .unwrap();
+        let body: ResponsesRequest = serde_json::from_slice(&proxy_req.body).unwrap();
+        match &body.input[..] {
+            [
+                ResponsesInput::FunctionCallOutput {
+                    call_id, output, ..
+                },
+            ] => {
+                assert_eq!(call_id, "call_1");
+                output.clone()
+            }
+            other => panic!("expected one FunctionCallOutput input item, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn encode_failed_tool_result_marks_the_function_call_output() {
+        let output = encode_tool_result_output("disk full", true);
+        assert!(
+            output.starts_with("[tool error] "),
+            "a failed tool result must reach the model marked as failed: {output:?}"
+        );
+        assert!(
+            output.contains("disk full"),
+            "the tool's own output must survive: {output:?}"
+        );
+    }
+
+    #[test]
+    fn encode_successful_tool_result_output_has_no_error_marker() {
+        assert_eq!(encode_tool_result_output("disk full", false), "disk full");
+    }
+
+    #[test]
+    fn encode_failed_tool_result_without_output_still_says_it_failed() {
+        assert_eq!(encode_tool_result_output("", true), "[tool error]");
     }
 
     #[test]
