@@ -4,7 +4,8 @@
 //! Postgres store's `GREATEST` upserts.
 //!
 //! Cooldown records are plain string keys (value: unix-ms reset). Reads
-//! delete expired records lazily, so storage stays bounded.
+//! delete expired records lazily, so storage stays bounded. A failed read
+//! is logged and answered as if nothing were cooling.
 
 use std::time::Duration;
 
@@ -67,7 +68,17 @@ impl RedisCooldowns {
     async fn read_until(&self, key: &str, now: OffsetDateTime) -> Option<i64> {
         use redis::AsyncCommands;
         let mut conn = self.store.conn.clone();
-        let until_ms: Option<i64> = conn.get(key).await.ok()?;
+        let until_ms: Option<i64> = match conn.get(key).await {
+            Ok(until_ms) => until_ms,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    key = %key,
+                    "reading a cooldown record from Redis failed; treating it as absent"
+                );
+                return None;
+            }
+        };
         let until_ms = until_ms?;
         if until_ms <= unix_ms(now) {
             if let Err(error) = conn.del::<&str, i64>(key).await {
@@ -154,15 +165,36 @@ impl Cooldowns for RedisCooldowns {
     async fn cooling_credentials(&self, provider: &str, now: OffsetDateTime) -> Vec<String> {
         use redis::AsyncCommands;
         let mut conn = self.store.conn.clone();
-        let ids: Vec<String> = conn
+        let ids: Vec<String> = match conn
             .smembers(credential_ids_key(&self.store.prefix, provider))
             .await
-            .unwrap_or_default();
+        {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    provider = %provider,
+                    "reading credential cooldown ids from Redis failed; treating none as cooling"
+                );
+                return Vec::new();
+            }
+        };
         let now_ms = unix_ms(now);
         let mut cooling = Vec::new();
         for id in ids {
             let key = credential_key(&self.store.prefix, provider, &id);
-            let until: Option<i64> = conn.get(key).await.ok().flatten();
+            let until: Option<i64> = match conn.get(key).await {
+                Ok(until) => until,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        provider = %provider,
+                        credential_id = %id,
+                        "reading a credential cooldown failed; treating it as not cooling"
+                    );
+                    continue;
+                }
+            };
             if until.is_some_and(|until_ms| until_ms > now_ms) {
                 cooling.push(id);
             }
