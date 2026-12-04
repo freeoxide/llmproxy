@@ -431,6 +431,24 @@ fn encode_usage(usage: &Usage) -> Value {
     Value::Object(metadata)
 }
 
+/// One `functionCall` part. A thought signature the provider issued with the
+/// call rides the part, because a client must replay it with the call on the
+/// next turn.
+fn function_call_part(name: &str, args: &Value, signature: Option<&str>) -> Value {
+    let mut part = serde_json::json!({
+        "functionCall": {"name": name, "args": args},
+    });
+    if let Some(signature) = signature
+        && let Some(obj) = part.as_object_mut()
+    {
+        obj.insert(
+            "thoughtSignature".to_owned(),
+            Value::String(signature.to_owned()),
+        );
+    }
+    part
+}
+
 fn content_parts(content: &[CoreContent]) -> Vec<Value> {
     let mut parts = Vec::new();
     for block in content {
@@ -444,20 +462,7 @@ fn content_parts(content: &[CoreContent]) -> Vec<Value> {
                 input,
                 signature,
                 ..
-            } => {
-                let mut part = serde_json::json!({
-                    "functionCall": {"name": name, "args": input},
-                });
-                if let Some(signature) = signature
-                    && let Some(obj) = part.as_object_mut()
-                {
-                    obj.insert(
-                        "thoughtSignature".to_owned(),
-                        Value::String(signature.clone()),
-                    );
-                }
-                parts.push(part);
-            }
+            } => parts.push(function_call_part(name, input, signature.as_deref())),
             CoreContent::Refusal { text } => parts.push(serde_json::json!({"text": text})),
             other => {
                 tracing::warn!(
@@ -504,6 +509,25 @@ pub fn error_payload(status: u16, message: &str) -> Value {
     })
 }
 
+/// A tool call buffered between its `ToolCallStart` and its `ToolCallStop`.
+struct OpenToolCall {
+    name: String,
+    /// The argument fragments received so far, concatenated.
+    arguments: String,
+    /// The provider signature that arrived on `ToolCallStart`.
+    signature: Option<String>,
+}
+
+impl std::fmt::Debug for OpenToolCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenToolCall")
+            .field("name", &self.name)
+            .field("arguments", &self.arguments)
+            .field("signature", &self.signature.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 /// Stateful encoder that converts [`CoreEvent`] values into Gemini stream
 /// chunks (one `GenerateContentResponse` per event; SSE framing sends each as
 /// one `data:` line).
@@ -511,8 +535,8 @@ pub fn error_payload(status: u16, message: &str) -> Value {
 pub struct StreamEncoder {
     model: Arc<str>,
     /// Open tool calls keyed by core content index: Gemini emits function
-    /// calls as complete parts, so arguments buffer until `ToolCallStop`.
-    open_tool_calls: std::collections::HashMap<usize, (String, String)>,
+    /// calls as complete parts, so the call buffers until `ToolCallStop`.
+    open_tool_calls: std::collections::HashMap<usize, OpenToolCall>,
     pending_usage: Option<Usage>,
     pending_finish: Option<StopReason>,
     finished: bool,
@@ -568,12 +592,24 @@ impl StreamEncoder {
                     None,
                 ));
             }
-            CoreEvent::ToolCallStart { index, name, .. } => {
-                self.open_tool_calls.insert(index, (name, String::new()));
+            CoreEvent::ToolCallStart {
+                index,
+                name,
+                signature,
+                ..
+            } => {
+                self.open_tool_calls.insert(
+                    index,
+                    OpenToolCall {
+                        name,
+                        arguments: String::new(),
+                        signature,
+                    },
+                );
             }
             CoreEvent::ToolCallDelta { index, args_delta } => {
-                if let Some((_, arguments)) = self.open_tool_calls.get_mut(&index) {
-                    arguments.push_str(&args_delta);
+                if let Some(call) = self.open_tool_calls.get_mut(&index) {
+                    call.arguments.push_str(&args_delta);
                 } else {
                     tracing::warn!(
                         core_index = index,
@@ -582,17 +618,15 @@ impl StreamEncoder {
                 }
             }
             CoreEvent::ToolCallStop { index } => {
-                if let Some((name, arguments)) = self.open_tool_calls.remove(&index) {
-                    let args: Value = serde_json::from_str(&arguments).unwrap_or_else(|_| {
+                if let Some(call) = self.open_tool_calls.remove(&index) {
+                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| {
                         tracing::warn!(
-                            arguments = %arguments,
+                            arguments = %call.arguments,
                             "Gemini: malformed buffered tool arguments; sending an empty object"
                         );
                         Value::Object(Map::new())
                     });
-                    let part = serde_json::json!({
-                        "functionCall": {"name": name, "args": args},
-                    });
+                    let part = function_call_part(&call.name, &args, call.signature.as_deref());
                     chunks.push(self.chunk(vec![part], None));
                 }
             }
