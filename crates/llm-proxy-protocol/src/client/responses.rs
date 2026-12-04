@@ -46,7 +46,10 @@ pub const RESPONSES_REQUEST_KEYS: &[&str] = &[
 /// Decode a raw Responses API request body into a normalised [`CoreRequest`].
 ///
 /// Unknown top-level fields are kept in `metadata.raw` (visible to the
-/// cross-format policy, which names them) rather than dropped.
+/// cross-format policy, which names them) rather than dropped. Request-shaping
+/// input the decode reads past (a server tool, a function tool's `strict`
+/// flag, `reasoning` settings other than `effort`, an `allowed_tools` tool
+/// choice) is recorded there too, as unmodeled input.
 pub fn decode_request(body: &Value) -> Result<CoreRequest, ProtocolError> {
     let obj = body.as_object().ok_or_else(|| {
         ProtocolError::InvalidRequest("request body must be a JSON object".into())
@@ -89,6 +92,8 @@ pub fn decode_request(body: &Value) -> Result<CoreRequest, ProtocolError> {
             raw.insert(key.clone(), value.clone());
         }
     }
+    let mut metadata = RequestMetadata { user_id, raw };
+    record_unmodeled_request_input(obj, &mut metadata);
 
     Ok(CoreRequest {
         model: ModelRef {
@@ -101,9 +106,57 @@ pub fn decode_request(body: &Value) -> Result<CoreRequest, ProtocolError> {
         tool_choice,
         sampling,
         stream,
-        metadata: RequestMetadata { user_id, raw },
+        metadata,
         provider_hints: Default::default(),
     })
+}
+
+/// Records the request-shaping input this decode reads past, for a cache
+/// keying on the normalized request (see `client::UNMODELED_INPUT_KEY`):
+/// every tool that is not a function tool, the keys of a function tool the
+/// core [`CoreTool`] has no field for (`strict`), every `reasoning` setting
+/// but `effort`, and a `tool_choice` the core choice only approximates (an
+/// `allowed_tools` selection, which becomes "any tool"). Same-format
+/// passthrough still forwards each of them.
+fn record_unmodeled_request_input(obj: &Map<String, Value>, metadata: &mut RequestMetadata) {
+    match obj.get("tools").filter(|value| !value.is_null()) {
+        Some(Value::Array(tools)) => {
+            for tool in tools.iter().filter_map(Value::as_object) {
+                let is_function = matches!(
+                    tool.get("type").and_then(Value::as_str),
+                    None | Some("function")
+                );
+                let consumed: &[&str] = if is_function {
+                    &["type", "name", "description", "parameters"]
+                } else {
+                    &[]
+                };
+                super::record_unconsumed_keys(metadata, "tool", tool, consumed);
+            }
+        }
+        Some(other) => {
+            super::record_unmodeled_input(metadata, "tools", other.clone());
+        }
+        None => {}
+    }
+    match obj.get("reasoning").filter(|value| !value.is_null()) {
+        Some(Value::Object(reasoning)) => {
+            super::record_unconsumed_keys(metadata, "reasoning", reasoning, &["effort"]);
+        }
+        Some(other) => {
+            super::record_unmodeled_input(metadata, "reasoning", other.clone());
+        }
+        None => {}
+    }
+    // Every other `tool_choice` (a named function, a mode string, an unknown
+    // object) reaches the core whole, as `Tool` or `Raw`.
+    let allowed_tools = obj
+        .get("tool_choice")
+        .and_then(Value::as_object)
+        .filter(|choice| choice.get("type").and_then(Value::as_str) == Some("allowed_tools"));
+    if let Some(choice) = allowed_tools {
+        super::record_unmodeled_input(metadata, "tool_choice", Value::Object(choice.clone()));
+    }
 }
 
 /// `instructions` is a string or an array of `{type, text}` parts; parts
@@ -455,7 +508,9 @@ fn decode_input_image(part: &Map<String, Value>) -> Result<Option<Value>, Protoc
 /// the raw body untouched). A tool-level `strict` flag is intentionally not
 /// part of the core tool: same-format passthrough keeps it in the raw body,
 /// and the cross-format policy (`check_strict_function_tools`) rejects
-/// `strict: true` by name instead of silently dropping it.
+/// `strict: true` by name instead of silently dropping it. Both stay visible
+/// to a cache keying on the normalized request: `record_unmodeled_request_input`
+/// records them as unmodeled input.
 fn decode_tools(tools: Option<&Value>) -> Result<Vec<CoreTool>, ProtocolError> {
     let Some(Value::Array(items)) = tools else {
         return Ok(Vec::new());

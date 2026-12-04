@@ -311,7 +311,9 @@ fn decode_client(
         ClientWireFormat::OpenAiChatCompletions => {
             let request: ChatCompletionRequest = serde_json::from_value(body.clone())
                 .map_err(|error| BridgeError::invalid(format!("invalid request body: {error}")))?;
-            openai_chat::decode_request(request)?
+            let mut core = openai_chat::decode_request(request)?;
+            openai_chat::record_unmodeled_tool_input(body, &mut core);
+            core
         }
         ClientWireFormat::OpenAiResponses => responses::decode_request(body)?,
         ClientWireFormat::GeminiGenerateContent => {

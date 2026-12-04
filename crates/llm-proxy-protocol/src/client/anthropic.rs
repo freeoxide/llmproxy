@@ -13,6 +13,11 @@ use crate::core::{
 };
 
 /// Decode an Anthropic [`MessageRequest`] into a normalised [`CoreRequest`].
+///
+/// Top-level fields the typed request does not know are kept in
+/// `metadata.raw`, next to the `metadata` object's own extra fields, and the
+/// request-shaping input the decode reads past inside `tools` and
+/// `tool_choice` is recorded there as unmodeled input.
 pub fn decode_request(req: MessageRequest) -> Result<CoreRequest, ProtocolError> {
     if req.model.is_empty() {
         return Err(ProtocolError::InvalidRequest("model is required".into()));
@@ -33,6 +38,17 @@ pub fn decode_request(req: MessageRequest) -> Result<CoreRequest, ProtocolError>
         .iter()
         .map(decode_message)
         .collect::<Result<Vec<_>, _>>()?;
+
+    let mut raw = req.extra;
+    let user_id = match req.metadata {
+        Some(meta) => {
+            raw.extend(meta.extra);
+            meta.user_id
+        }
+        None => None,
+    };
+    let mut metadata = RequestMetadata { user_id, raw };
+    record_unmodeled_tool_input(&req.tools, req.tool_choice.as_ref(), &mut metadata);
 
     let tools = req
         .tools
@@ -60,17 +76,6 @@ pub fn decode_request(req: MessageRequest) -> Result<CoreRequest, ProtocolError>
 
     let stream = req.stream.unwrap_or(false);
 
-    let (user_id, raw_meta) = if let Some(meta) = req.metadata {
-        (meta.user_id, meta.extra)
-    } else {
-        (None, serde_json::Map::new())
-    };
-
-    let metadata = RequestMetadata {
-        user_id,
-        raw: raw_meta,
-    };
-
     let provider_hints = ProviderHints::default();
 
     Ok(CoreRequest {
@@ -84,6 +89,42 @@ pub fn decode_request(req: MessageRequest) -> Result<CoreRequest, ProtocolError>
         metadata,
         provider_hints,
     })
+}
+
+/// Records, as unmodeled input for a cache keying on the normalized request
+/// (see `client::UNMODELED_INPUT_KEY`), what the typed tool decode leaves
+/// out: every field of a tool the core has no field for (a server tool's
+/// `type` and `max_uses`, a function tool's `strict`, `cache_control`), and
+/// every `tool_choice` key but those the core choice is built from (for
+/// example `disable_parallel_tool_use`). An unrecognized `tool_choice` needs
+/// no record: it is carried whole as [`CoreToolChoice::Raw`]. Same-format
+/// passthrough still forwards each of them.
+fn record_unmodeled_tool_input(
+    tools: &[crate::anthropic::Tool],
+    tool_choice: Option<&serde_json::Value>,
+    metadata: &mut RequestMetadata,
+) {
+    for tool in tools {
+        if !tool.extra.is_empty() {
+            super::record_unmodeled_input(
+                metadata,
+                "tool",
+                serde_json::Value::Object(tool.extra.clone()),
+            );
+        }
+    }
+    let Some(choice) = tool_choice
+        .filter(|value| !value.is_null())
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+    let consumed: &[&str] = match choice.get("type").and_then(serde_json::Value::as_str) {
+        Some("auto" | "any" | "none") => &["type"],
+        Some("tool") => &["type", "name"],
+        _ => return,
+    };
+    super::record_unconsumed_keys(metadata, "tool_choice", choice, consumed);
 }
 
 fn decode_cache_control(cache_control: AnthropicCacheControl) -> CacheControl {

@@ -583,21 +583,29 @@ fn uncarried_tool_result_inner_labels(m: usize, b: usize, inner: &[CoreContent])
     labels
 }
 
-/// Message blocks the cross-format encoders cannot carry: opaque blocks (a
-/// client block the core does not model, e.g. a replayed Anthropic
-/// `server_tool_use`), documents (no built-in provider encodes them),
-/// images without a readable `base64`/`url` source (e.g. a Files API `file`
-/// source), and non-`Text` blocks nested inside a `tool_result` (every
-/// cross-format encoder reduces a tool result to its text). Same-format
-/// passthrough forwards the raw client body instead; every cross-format
-/// encode calls this so these blocks are rejected by name rather than
-/// dropped by the encoder (dropped with a warning under `lossy`).
+/// Message and system blocks the cross-format encoders cannot carry: opaque
+/// blocks (a client block the core does not model, e.g. a replayed Anthropic
+/// `server_tool_use`, or an OpenAI Chat `input_audio` part hoisted into
+/// `system`), documents (no built-in provider encodes them), images without
+/// a readable `base64`/`url` source (e.g. a Files API `file` source), and
+/// non-`Text` blocks nested inside a `tool_result` (every cross-format
+/// encoder reduces a tool result to its text). Same-format passthrough
+/// forwards the raw client body instead; every cross-format encode calls
+/// this so these blocks are rejected by name rather than dropped by the
+/// encoder (dropped with a warning under `lossy`).
 pub fn check_cross_format_content(
     core: &CoreRequest,
     provider: &ProtocolName,
     lossy: bool,
 ) -> Result<(), ProviderError> {
     let mut uncarried: Vec<String> = Vec::new();
+    // System-role messages are hoisted into `core.system` at decode, so the
+    // top-level blocks get the same walk as message blocks.
+    for (s, content) in core.system.iter().enumerate() {
+        if let Some(label) = uncarried_block_label(content) {
+            uncarried.push(format!("system[{s}] {label}"));
+        }
+    }
     for (m, message) in core.messages.iter().enumerate() {
         for (b, content) in message.content.iter().enumerate() {
             if let Some(label) = uncarried_block_label(content) {
