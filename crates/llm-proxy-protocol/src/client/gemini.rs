@@ -396,12 +396,18 @@ fn core_to_finish_reason(reason: &StopReason) -> String {
 
 /// Google documents `promptTokenCount` as the total prompt size including
 /// cached content, with `cachedContentTokenCount` naming the cached subset.
-/// The core's `input_tokens` excludes cache reads (Anthropic wire semantics),
-/// so the cache read is added back here, mirroring the Responses encoder.
-/// Cache-creation tokens have no Gemini wire field and are not reported.
+/// The core's `input_tokens` excludes both cache reads and cache creation
+/// (Anthropic wire semantics), so both are added back here, mirroring the
+/// Responses encoder. Cache-creation tokens are prompt tokens the model
+/// processed but did not read from the cache: they count towards the prompt
+/// total and never towards `cachedContentTokenCount`, which stays the
+/// cache-read count.
 fn encode_usage(usage: &Usage) -> Value {
     let cached = i64::from(usage.cache_read_input_tokens.unwrap_or(0));
-    let prompt = i64::from(usage.input_tokens).saturating_add(cached);
+    let created = i64::from(usage.cache_creation_input_tokens.unwrap_or(0));
+    let prompt = i64::from(usage.input_tokens)
+        .saturating_add(cached)
+        .saturating_add(created);
     let total = prompt.saturating_add(i64::from(usage.output_tokens));
     let mut metadata = Map::new();
     metadata.insert(

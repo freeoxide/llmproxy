@@ -548,12 +548,18 @@ fn required_str(
 /// explicit numbers — omitting a zero via omitempty is the exact bug that
 /// broke Codex clients against one-hub (backlog 9).
 pub(crate) fn encode_usage(usage: &Usage) -> Value {
-    // The Responses wire's `input_tokens` includes the cached subset; the
-    // core's `input_tokens` excludes cache reads (Anthropic wire semantics),
-    // so the cache read is added back here — a same-format Responses hop
-    // must round-trip the exact numbers the upstream reported.
+    // The Responses wire's `input_tokens` is the whole prompt; the core's
+    // `input_tokens` excludes both cache reads and cache creation (Anthropic
+    // wire semantics), so both are added back here. Only the cache read is
+    // reported under `cached_tokens`: creation tokens are prompt tokens that
+    // were not served from the cache. A Responses upstream reports no
+    // creation tokens, so a same-format Responses hop still round-trips the
+    // exact numbers the upstream reported.
     let cached = i64::from(usage.cache_read_input_tokens.unwrap_or(0));
-    let input = i64::from(usage.input_tokens).saturating_add(cached);
+    let created = i64::from(usage.cache_creation_input_tokens.unwrap_or(0));
+    let input = i64::from(usage.input_tokens)
+        .saturating_add(cached)
+        .saturating_add(created);
     let output = i64::from(usage.output_tokens);
     serde_json::json!({
         "input_tokens": i32::try_from(input).unwrap_or(i32::MAX),
