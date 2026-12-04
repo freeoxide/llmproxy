@@ -744,19 +744,28 @@ async fn ordered_candidates(
 
 /// The one deadline across all attempts (plan 04 step 3): the tighter of the
 /// route's ladder deadline and the server-wide upstream total, when set.
-fn ladder_deadline(inner: &EngineInner, plan: &RoutePlan, start: Instant) -> Option<Instant> {
+///
+/// The server-wide total is read from the configuration snapshot, so a
+/// snapshot that cannot be loaded is the request's error: both ladders end
+/// the request with it rather than run on without a limit the operator set.
+fn ladder_deadline(
+    inner: &EngineInner,
+    plan: &RoutePlan,
+    start: Instant,
+) -> Result<Option<Instant>, EngineError> {
     let route_deadline =
         (!plan.retry.total_timeout.is_zero()).then(|| start + plan.retry.total_timeout);
     let config_deadline = inner
         .config
-        .load()
-        .ok()
-        .and_then(|config| config.server.upstream_timeouts.total)
+        .load()?
+        .server
+        .upstream_timeouts
+        .total
         .map(|total| start + total);
-    match (route_deadline, config_deadline) {
+    Ok(match (route_deadline, config_deadline) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (some, None) | (None, some) => some,
-    }
+    })
 }
 
 /// Bounds one in-flight attempt by the ladder's total deadline (plan 04
@@ -1435,7 +1444,7 @@ async fn run_ladder_once(
 
     let mut ladder = Ladder {
         session_id: session_id_of(req),
-        deadline: ladder_deadline(inner, &plan, req.start),
+        deadline: ladder_deadline(inner, &plan, req.start)?,
         seq: 0,
         first_member: None,
         order: ordered_candidates(inner, &plan, OffsetDateTime::now_utc()).await,
@@ -2021,6 +2030,29 @@ async fn execute_stream_attempt(
         }
     };
 
+    // The ladder's deadline (plan 04 step 3), read before the task starts: a
+    // configuration snapshot that cannot be loaded ends the request here the
+    // way a rewrite failure does — reserved and refunded, and reaching the
+    // joiners as itself.
+    let deadline = match ladder_deadline(&inner, &plan, req.start) {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            settle(&inner, &ticket, false, None, None);
+            emit_response_failed(
+                &inner,
+                &req.request_id,
+                Some(&req.provider_name),
+                Some(&req.core.model),
+                &error,
+                start,
+            );
+            if let Some(lead) = stream_lead.take() {
+                lead.publish(Err(error.clone()));
+            }
+            return Err(error);
+        }
+    };
+
     let request_id = req.request_id.clone();
     let route_name = req.provider_name.clone();
     let requested_model = req.core.model.clone();
@@ -2035,6 +2067,7 @@ async fn execute_stream_attempt(
         Arc::clone(&inner),
         req,
         plan,
+        deadline,
         ticket,
         first_byte_tx,
         Arc::clone(&failure_recorded),
@@ -2332,6 +2365,7 @@ fn build_core_event_stream(
     inner: Arc<EngineInner>,
     req: EngineRequest,
     plan: RoutePlan,
+    deadline: Option<Instant>,
     ticket: AdmissionTicket,
     first_byte_tx: tokio::sync::oneshot::Sender<FirstByteResult>,
     failure_recorded: Arc<AtomicBool>,
@@ -2357,7 +2391,7 @@ fn build_core_event_stream(
             let mut stream = StreamLadder {
                 ladder: Ladder {
                     session_id: session_id_of(&req),
-                    deadline: ladder_deadline(&inner, &plan, req.start),
+                    deadline,
                     seq: 0,
                     first_member: None,
                     order: ordered_candidates(&inner, &plan, OffsetDateTime::now_utc()).await,
