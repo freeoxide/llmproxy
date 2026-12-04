@@ -17,6 +17,16 @@ pub(crate) struct ToolCall<'a> {
     pub(crate) params: &'a serde_json::Value,
 }
 
+/// The call's arguments as the bytes every hash below is taken over. A
+/// JSON value that cannot be written back as JSON is an invariant break on
+/// the proxy's side, not a client mistake, so it surfaces as an internal
+/// error instead of hashing an empty body.
+fn encode_arguments(params: &serde_json::Value) -> Result<Vec<u8>, EngineError> {
+    serde_json::to_vec(params).map_err(|error| {
+        EngineError::Internal(format!("serializing tool arguments: {error}"))
+    })
+}
+
 /// Reserves admission for one tool call. `Ok(None)` means the configured
 /// admission step is the allow-all default (nothing to reserve, nothing
 /// to settle) — the same shortcut the chat pipeline's noop detection
@@ -25,7 +35,7 @@ pub(crate) async fn reserve(
     admission: &dyn Admission,
     call: &ToolCall<'_>,
 ) -> Result<Option<AdmissionTicket>, EngineError> {
-    let body = serde_json::to_vec(call.params).unwrap_or_default();
+    let body = encode_arguments(call.params)?;
     let body_hash = format!("{:x}", Sha256::digest(&body));
     let claim = AdmissionClaim {
         caller: call.caller,
@@ -60,9 +70,14 @@ pub(crate) fn settle(admission: &dyn Admission, ticket: &Option<AdmissionTicket>
     );
 }
 
-/// Emits the request row for one tool call (`route_kind: "mcp"`).
-pub(crate) fn emit_request(bus: &dyn EventBus, request_id: &str, call: &ToolCall<'_>) {
-    let body = serde_json::to_vec(call.params).unwrap_or_default();
+/// Emits the request row for one tool call (`route_kind: "mcp"`). Fails,
+/// writing no row, when the arguments cannot be serialized.
+pub(crate) fn emit_request(
+    bus: &dyn EventBus,
+    request_id: &str,
+    call: &ToolCall<'_>,
+) -> Result<(), EngineError> {
+    let body = encode_arguments(call.params)?;
     bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
         request_id: request_id.to_owned(),
         timestamp: OffsetDateTime::now_utc(),
@@ -78,6 +93,7 @@ pub(crate) fn emit_request(bus: &dyn EventBus, request_id: &str, call: &ToolCall
         body_hash: format!("{:x}", Sha256::digest(&body)),
         session_id: None,
     }));
+    Ok(())
 }
 
 /// Emits the completion row for one tool call.
