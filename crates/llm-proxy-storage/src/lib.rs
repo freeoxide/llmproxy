@@ -110,7 +110,8 @@ pub struct ResponseCompleted {
 }
 
 /// Event payload for a failed response; `model` and `provider` are optional
-/// because early failures can occur before either is confirmed.
+/// because early failures can occur before either is confirmed. A failure
+/// the provider still billed carries that usage and cost.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseFailed {
     /// Proxy-generated unique request identifier.
@@ -132,6 +133,17 @@ pub struct ResponseFailed {
     pub http_status: u16,
     /// Request latency in milliseconds.
     pub latency_ms: u64,
+    /// Token usage the provider reported before the failure, when it
+    /// reported any: a request that failed after consuming tokens still
+    /// carries them. `None` when nothing was reported.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    /// Computed cost of `usage`, if pricing was configured for the model:
+    /// what the provider billed for the failed request. Settlement charges
+    /// it to the caller's budget, so the row records it — a day budget is
+    /// rebuilt from the ledger's `cost_total` at startup (plan 05 item 5).
+    #[serde(default)]
+    pub cost: Option<Cost>,
 }
 
 impl ResponseFailed {
@@ -163,7 +175,20 @@ impl ResponseFailed {
             latency_ms: start.map_or(0, |start| {
                 start.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
             }),
+            usage: None,
+            cost: None,
         }
+    }
+
+    /// Records what the provider billed for the failed request: the usage it
+    /// reported before the failure and the computed cost. Pass what the
+    /// request's settlement charged, so a day budget rebuilt from the ledger
+    /// at startup counts that spend.
+    #[must_use]
+    pub fn with_billed(mut self, usage: Option<Usage>, cost: Option<Cost>) -> Self {
+        self.usage = usage;
+        self.cost = cost;
+        self
     }
 }
 
@@ -493,6 +518,8 @@ mod tests {
             message: SENTINEL.to_owned(),
             http_status: 429,
             latency_ms: 2,
+            usage: None,
+            cost: None,
         });
         let failed_json = serde_json::to_string(&failed).expect("serialize ResponseFailed");
         assert_no_forbidden_secret_key(&failed_json, FORBIDDEN_KEY_FRAGMENTS);
@@ -519,6 +546,8 @@ mod tests {
             message: "no such provider".to_owned(),
             http_status: 404,
             latency_ms: 1,
+            usage: None,
+            cost: None,
         });
         let json = serde_json::to_string(&event).expect("serialize");
         let back: ProxyEvent = serde_json::from_str(&json).expect("deserialize");

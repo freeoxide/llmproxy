@@ -377,6 +377,9 @@ fn upsert_response_completed(
     Ok(())
 }
 
+/// Usage and cost columns take what the failure reports and keep what the
+/// row already holds otherwise, so an unbilled failure row never erases a
+/// billed pair on the row.
 fn upsert_response_failed(
     conn: &Connection,
     e: &crate::ResponseFailed,
@@ -384,8 +387,12 @@ fn upsert_response_failed(
     conn.execute(
         "INSERT INTO requests (
                      request_id, completed_at, provider, model_requested,
-                     model_upstream, error_kind, http_status, latency_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     model_upstream, input_tokens, output_tokens, reasoning_tokens,
+                     cache_read_tokens, cache_creation_tokens, usage_provenance,
+                     cost_input, cost_output, cost_cache_creation, cost_cache_read,
+                     cost_reasoning, cost_total, error_kind, http_status, latency_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                           ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  ON CONFLICT(request_id) DO UPDATE SET
                      completed_at = excluded.completed_at,
                      provider = COALESCE(excluded.provider, requests.provider),
@@ -393,6 +400,27 @@ fn upsert_response_failed(
                          excluded.model_requested, requests.model_requested),
                      model_upstream = COALESCE(
                          excluded.model_upstream, requests.model_upstream),
+                     input_tokens = COALESCE(
+                         excluded.input_tokens, requests.input_tokens),
+                     output_tokens = COALESCE(
+                         excluded.output_tokens, requests.output_tokens),
+                     reasoning_tokens = COALESCE(
+                         excluded.reasoning_tokens, requests.reasoning_tokens),
+                     cache_read_tokens = COALESCE(
+                         excluded.cache_read_tokens, requests.cache_read_tokens),
+                     cache_creation_tokens = COALESCE(
+                         excluded.cache_creation_tokens, requests.cache_creation_tokens),
+                     usage_provenance = COALESCE(
+                         excluded.usage_provenance, requests.usage_provenance),
+                     cost_input = COALESCE(excluded.cost_input, requests.cost_input),
+                     cost_output = COALESCE(excluded.cost_output, requests.cost_output),
+                     cost_cache_creation = COALESCE(
+                         excluded.cost_cache_creation, requests.cost_cache_creation),
+                     cost_cache_read = COALESCE(
+                         excluded.cost_cache_read, requests.cost_cache_read),
+                     cost_reasoning = COALESCE(
+                         excluded.cost_reasoning, requests.cost_reasoning),
+                     cost_total = COALESCE(excluded.cost_total, requests.cost_total),
                      error_kind = excluded.error_kind,
                      http_status = excluded.http_status,
                      latency_ms = excluded.latency_ms",
@@ -402,6 +430,18 @@ fn upsert_response_failed(
             e.provider,
             e.model.as_ref().map(|m| m.requested.clone()),
             e.model.as_ref().and_then(|m| m.upstream.clone()),
+            e.usage.as_ref().map(|usage| usage.input_tokens),
+            e.usage.as_ref().map(|usage| usage.output_tokens),
+            e.usage.as_ref().and_then(|usage| usage.reasoning_tokens),
+            e.usage.as_ref().and_then(|usage| usage.cache_read_input_tokens),
+            e.usage.as_ref().and_then(|usage| usage.cache_creation_input_tokens),
+            e.usage.as_ref().map(|usage| provenance_label(&usage.provenance)),
+            e.cost.as_ref().map(|c| c.input.to_string()),
+            e.cost.as_ref().map(|c| c.output.to_string()),
+            e.cost.as_ref().map(|c| c.cache_creation.to_string()),
+            e.cost.as_ref().map(|c| c.cache_read.to_string()),
+            e.cost.as_ref().map(|c| c.reasoning.to_string()),
+            e.cost.as_ref().map(|c| c.total.to_string()),
             e.error_kind,
             i64::from(e.http_status),
             i64::try_from(e.latency_ms).unwrap_or(i64::MAX),
@@ -821,6 +861,8 @@ mod tests {
             message: "sanitized failure text".to_owned(),
             http_status: 502,
             latency_ms: 99,
+            usage: None,
+            cost: None,
         })
     }
 

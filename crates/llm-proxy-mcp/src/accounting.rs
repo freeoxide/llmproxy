@@ -147,5 +147,7 @@ pub(crate) fn emit_failed(
         message: error.to_owned(),
         http_status: status,
         latency_ms,
+        usage: None,
+        cost: None,
     }));
 }

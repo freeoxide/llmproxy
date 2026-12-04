@@ -249,7 +249,9 @@ pub struct CallerDaySpend {
 /// Per-caller day-window spend over `requests` rows from `since_unix_ms`
 /// (00:00 UTC of the day being seeded). Costs are summed in Rust as exact
 /// decimals, never a SQL float; a cache hit is neither a paid request nor
-/// spend. Rows without a caller group under `None`.
+/// spend. A failed row contributes the cost its settlement charged, so a
+/// request that failed after the provider billed it still spends against
+/// the budget after a restart. Rows without a caller group under `None`.
 ///
 /// # Errors
 ///
