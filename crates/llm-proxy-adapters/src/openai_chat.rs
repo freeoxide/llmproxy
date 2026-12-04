@@ -363,11 +363,14 @@ fn neutral_image_to_openai_part(source: &serde_json::Value) -> Option<serde_json
     }
 }
 
+/// Folds one assistant content block into the message's tool calls and
+/// reasoning text. A `ToolUse` block whose `input` cannot be serialized
+/// fails the encode instead of being sent with empty arguments.
 fn encode_assistant_content(
     content: &CoreContent,
     tool_calls: &mut Vec<ToolCall>,
     reasoning_content: &mut Option<String>,
-) {
+) -> Result<(), ProviderError> {
     match content {
         // An empty Thinking block means the client explicitly replayed an
         // empty `reasoning_content`; providers that require the field on
@@ -379,7 +382,7 @@ fn encode_assistant_content(
         CoreContent::ToolUse {
             id, name, input, ..
         } => {
-            let arguments = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_owned());
+            let arguments = serde_json::to_string(input)?;
             tool_calls.push(ToolCall {
                 index: None,
                 id: (!id.is_empty()).then(|| id.clone()),
@@ -397,6 +400,7 @@ fn encode_assistant_content(
             );
         }
     }
+    Ok(())
 }
 
 fn push_tool_result_messages(content: &[CoreContent], messages: &mut Vec<ChatMessage>) {
@@ -689,7 +693,7 @@ fn encode_normalized_request(
                 let mut reasoning_content: Option<String> = None;
 
                 for content in &msg.content {
-                    encode_assistant_content(content, &mut tool_calls, &mut reasoning_content);
+                    encode_assistant_content(content, &mut tool_calls, &mut reasoning_content)?;
                 }
 
                 let content = if text.is_empty() && !tool_calls.is_empty() {

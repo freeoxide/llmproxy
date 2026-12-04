@@ -20,6 +20,9 @@ pub enum CoreError {
     /// Failed to parse a TOML config file.
     #[error("failed to parse config: {0}")]
     ConfigParse(#[from] toml::de::Error),
+    /// A config snapshot could not be rendered to JSON for comparison.
+    #[error("failed to render config for comparison: {0}")]
+    ConfigRender(#[from] serde_json::Error),
     /// Config validation failed.
     ///
     /// The structured [`ConfigValidationError`] is carried typed (not boxed

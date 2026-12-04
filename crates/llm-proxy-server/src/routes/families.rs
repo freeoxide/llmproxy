@@ -206,10 +206,11 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
     // attributed pair of rows (caller, provider, route kind) instead of
     // an unattributable failure row alone.
     let registry = state.providers();
-    let (requested_model, outbound_body, outbound_content_type) =
-        prepare_body(spec, &body, headers, &registry, provider);
-    ctx.requested_model = requested_model;
-    emit_family_request(state.event_bus(), &ctx);
+    let (outbound_body, outbound_content_type) =
+        match prepare_egress(state, &mut ctx, spec, &body, headers, &registry) {
+            Ok(prepared) => prepared,
+            Err(response) => return response,
+        };
 
     if !resource.is_empty() && !is_plain_resource_path(resource) {
         return family_error(
@@ -595,22 +596,26 @@ fn input_estimate(spec: &FamilySpec, outbound_body: &[u8]) -> u64 {
 /// verbatim with their original content type, and a bodiless call
 /// (a `GET`, a `DELETE`, a cancel) stays bodiless. Returns the requested
 /// model name (for routing, admission and usage rows).
+///
+/// # Errors
+///
+/// When the aliased body cannot be encoded back as JSON.
 fn prepare_body(
     spec: &FamilySpec,
     body: &Bytes,
     headers: &HeaderMap,
     registry: &llm_proxy_core::ProviderRegistry,
     provider: &str,
-) -> (String, Vec<u8>, Option<String>) {
+) -> Result<(String, Vec<u8>, Option<String>), serde_json::Error> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     if !spec.json || body.is_empty() {
-        return (String::new(), body.to_vec(), content_type);
+        return Ok((String::new(), body.to_vec(), content_type));
     }
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return (String::new(), body.to_vec(), content_type);
+        return Ok((String::new(), body.to_vec(), content_type));
     };
     let requested = value
         .get("model")
@@ -629,8 +634,36 @@ fn prepare_body(
             );
         }
     }
-    let encoded = serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec());
-    (requested, encoded, Some("application/json".to_owned()))
+    let encoded = serde_json::to_vec(&value)?;
+    Ok((requested, encoded, Some("application/json".to_owned())))
+}
+
+/// Prepares the egress body, then records the requested model on `ctx` and
+/// writes the request row. A body that cannot be encoded after the model
+/// rewrite is refused the same way — request row first — and comes back as
+/// the finished response.
+fn prepare_egress(
+    state: &AppState,
+    ctx: &mut FamilyContext<'_>,
+    spec: &FamilySpec,
+    body: &Bytes,
+    headers: &HeaderMap,
+    registry: &llm_proxy_core::ProviderRegistry,
+) -> Result<(Vec<u8>, Option<String>), Response> {
+    let (requested_model, outbound_body, outbound_content_type) =
+        match prepare_body(spec, body, headers, registry, ctx.provider) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                emit_family_request(state.event_bus(), ctx);
+                let refusal = RouteError::Internal(format!(
+                    "encoding the model-aliased request body: {error}"
+                ));
+                return Err(family_error(state.event_bus(), ctx, &refusal));
+            }
+        };
+    ctx.requested_model = requested_model;
+    emit_family_request(state.event_bus(), ctx);
+    Ok((outbound_body, outbound_content_type))
 }
 
 /// The provider's answer as the client receives it: its status, the
