@@ -44,7 +44,7 @@ pub enum ProviderError {
     Utf8(#[from] std::str::Utf8Error),
 
     /// SSE framing error (malformed frame structure, unexpected stream
-    /// termination), constructed by [`SseFramer`](crate::sse::SseFramer).
+    /// termination), constructed by [`SseFramer`](crate::SseFramer).
     #[error("SSE framing error: {0}")]
     SseFraming(String),
 

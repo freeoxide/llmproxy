@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use llm_proxy_adapters::request::{AuthHeaders, ProxyRequest};
+use llm_proxy_adapters::{AuthHeaders, ProxyRequest};
 use llm_proxy_core::{AuthStyle, McpUpstreamConfig};
 use secrecy::SecretString;
 use serde_json::{Value, json};

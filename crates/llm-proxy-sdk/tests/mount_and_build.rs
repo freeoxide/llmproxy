@@ -210,10 +210,10 @@ impl adapters::ProviderAdapter for SdkEchoAdapter {
         _core: &protocol::core::CoreRequest,
         target: &adapters::ProviderAdapterTarget,
         _client: &ClientWireRequest,
-    ) -> Result<adapters::request::ProxyRequest, adapters::ProviderError> {
-        Ok(adapters::request::ProxyRequest {
+    ) -> Result<adapters::ProxyRequest, adapters::ProviderError> {
+        Ok(adapters::ProxyRequest {
             url: target.endpoint.clone(),
-            auth: adapters::request::AuthHeaders {
+            auth: adapters::AuthHeaders {
                 style: target.auth_style,
                 api_key: target.api_key.clone(),
             },

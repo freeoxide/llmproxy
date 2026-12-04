@@ -13,11 +13,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_adapters::protocols;
 use llm_proxy_adapters::{
-    AnthropicAdapter, OpenAiChatAdapter, ProviderAdapter, ProviderAdapterRegistry,
-    ProviderAdapterTarget, ProxyRequest,
+    AnthropicAdapter, ClientWireFormat, ClientWireRequest, OpenAiChatAdapter, ProviderAdapter,
+    ProviderAdapterRegistry, ProviderAdapterTarget, ProxyRequest,
 };
 use llm_proxy_core::{AuthStyle, PromptCacheConfig};
 use llm_proxy_protocol::core::CoreRequest;

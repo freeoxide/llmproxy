@@ -33,10 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
-use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_adapters::{
-    ProtocolName, ProviderAdapterRegistry, ProviderAdapterTarget, ProviderError, ProxyRequest,
-    protocols,
+    ClientWireFormat, ClientWireRequest, ProtocolName, ProviderAdapterRegistry,
+    ProviderAdapterTarget, ProviderError, ProxyRequest, protocols,
 };
 use llm_proxy_core::{
     AppConfig, AuthStyle, ProviderConfig, ProviderRegistry, ProviderRouteKind, ServerConfig,

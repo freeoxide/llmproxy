@@ -301,7 +301,7 @@ mod tests {
 
     use axum::Router;
     use axum::http::StatusCode;
-    use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+    use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
     use llm_proxy_engine::{ClientDialect, ConfigSource, EngineRequest, InboundRequest};
     use llm_proxy_protocol::core::{
         CoreContent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,

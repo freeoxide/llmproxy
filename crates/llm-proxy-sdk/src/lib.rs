@@ -203,7 +203,7 @@ pub mod prelude {
         ClientDialect, ConfiguredProxy, Engine, EngineBuilder, EngineError, EngineRequest,
         InboundRequest, ProxyBuilder, adapters, core, engine, protocol, storage, transport,
     };
-    pub use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+    pub use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
     pub use llm_proxy_core::{
         AppConfig, AuthStyle, ProviderAdapterConfig, ProviderConfig, ProviderRegistry,
         ProviderRouteKind, ProviderRoutesConfig,

@@ -11,10 +11,9 @@ use time::OffsetDateTime;
 
 use bytes::Bytes;
 use futures::stream::{BoxStream, StreamExt};
-use llm_proxy_adapters::client_wire::ClientWireRequest;
-use llm_proxy_adapters::request::ProxyRequest;
-use llm_proxy_adapters::sse::SseFramer;
-use llm_proxy_adapters::{ProtocolName, ProviderStreamDecoder};
+use llm_proxy_adapters::{
+    ClientWireRequest, ProtocolName, ProviderStreamDecoder, ProxyRequest, SseFramer,
+};
 use llm_proxy_core::{AffinityConflictPolicy, ModelPricing, ProviderRouteKind};
 use llm_proxy_protocol::core::{
     CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, CoreStreamErrorKind, Cost,

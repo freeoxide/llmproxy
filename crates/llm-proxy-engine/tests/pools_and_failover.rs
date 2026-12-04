@@ -16,7 +16,7 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::post;
 use futures::StreamExt;
-use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
     AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, PoolConfig,
     ProviderAdapterConfig, ProviderConfig, ProviderRegistry, ProviderRouteKind,

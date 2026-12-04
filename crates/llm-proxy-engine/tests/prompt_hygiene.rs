@@ -11,7 +11,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
-use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
     AppConfig, AuthStyle, PromptCacheConfig, ProviderAdapterConfig, ProviderConfig,
     ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, ServerConfig,

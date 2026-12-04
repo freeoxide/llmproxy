@@ -15,7 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::Router;
 use axum::http::{StatusCode, header};
-use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
     AppConfig, AuthStyle, IdempotencyConfig, ProviderAdapterConfig, ProviderConfig,
     ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, ServerConfig,
