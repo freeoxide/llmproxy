@@ -8,7 +8,8 @@
 //!
 //! Only operator-facing settings are reported: no secrets (client verifiers,
 //! the admin token, provider keys) ever appear. Provider files are out of
-//! scope: they carry no layering.
+//! scope: no CLI override reaches them, and this report does not attribute
+//! their `${VAR}` references or defaults.
 
 use llm_proxy_core::AppConfig;
 
