@@ -1985,7 +1985,7 @@ async fn the_health_probe_clears_a_members_cooldown_when_it_recovers() {
                 hold: Duration::ZERO,
             },
             affinity: Default::default(),
-            health: llm_proxy_core::provider_config::PoolHealthConfig {
+            health: llm_proxy_core::PoolHealthConfig {
                 probe_interval: Some(Duration::from_millis(50)),
             },
         }],
@@ -2052,7 +2052,7 @@ async fn without_a_probe_a_cooled_member_stays_cooled_after_the_upstream_recover
             },
             affinity: Default::default(),
             // The default: no probe interval, the probe is off.
-            health: llm_proxy_core::provider_config::PoolHealthConfig::default(),
+            health: llm_proxy_core::PoolHealthConfig::default(),
         }],
         &cooldowns,
     );

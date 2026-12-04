@@ -2171,7 +2171,7 @@ pub enum ConfigValidationError {
 /// ```
 /// use std::collections::HashMap;
 /// use std::sync::Arc;
-/// use llm_proxy_core::provider_config::{
+/// use llm_proxy_core::{
 ///     AuthStyle, ProviderAdapterConfig, ProviderConfig, ProviderRoutesConfig,
 ///     validate_provider_config,
 /// };
@@ -2211,7 +2211,7 @@ pub enum ConfigValidationError {
 ///
 /// ```
 /// use std::collections::HashMap;
-/// use llm_proxy_core::provider_config::{
+/// use llm_proxy_core::{
 ///     AuthStyle, ConfigValidationError, ProviderConfig, ProviderRoutesConfig,
 ///     validate_provider_config,
 /// };
@@ -3192,7 +3192,7 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
 /// Validates one pool definition in isolation: non-empty name and members,
 /// no duplicate members, a valid retry ladder. Membership and name collisions
 /// with providers are checked by
-/// [`ProviderRegistry::validate_pools`](crate::provider_registry::ProviderRegistry::validate_pools),
+/// [`ProviderRegistry::validate_pools`](crate::ProviderRegistry::validate_pools),
 /// which sees both sets.
 ///
 /// # Errors

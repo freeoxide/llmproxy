@@ -64,7 +64,7 @@ impl CoreError {
     /// [`CoreError::ConfigValidation`], otherwise `None`.
     ///
     /// ```
-    /// use llm_proxy_core::{CoreError, provider_config::ConfigValidationError};
+    /// use llm_proxy_core::{ConfigValidationError, CoreError};
     ///
     /// let err: CoreError = ConfigValidationError::EmptyProviderName.into();
     /// assert_eq!(
