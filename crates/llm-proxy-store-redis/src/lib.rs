@@ -49,7 +49,11 @@
 //! all. Settle-vs-admit is covered by this ordering, not by a
 //! transaction. A settle claims its lease by the `DEL` reply count, so
 //! two concurrent settles of one lease release its counters exactly
-//! once.
+//! once. That claim deletes the record before the release runs — the
+//! reaper claims the same way — so a settle or a reap that fails between
+//! the two leaves no record to release from: a charge not made yet is
+//! dropped, and what is still reserved stays held, with only the
+//! counters' own TTLs to end it.
 //!
 //! Money moves as integer micro-USD (`INCRBY`), never a float, matching
 //! the engine's money rule.
@@ -267,9 +271,25 @@ impl RedisAdmissionBackend {
     ///
     /// # Errors
     ///
-    /// [`RedisStoreError`] when Redis fails; the lease is deleted before
-    /// any counter moves, so a failure here leaks nothing but may leave
-    /// the reservation in flight until the reaper releases it.
+    /// [`RedisStoreError::Command`] when Redis fails,
+    /// [`RedisStoreError::CorruptLease`] when the stored record does not
+    /// decode. What a failure leaves behind depends on where it falls.
+    ///
+    /// Before the `DEL` takes effect no counter has moved and the record
+    /// stays. A record that decodes keeps the reservation in flight until
+    /// the reaper releases it past its deadline, with no usage and no
+    /// charge; one that does not is left as it is, and the reaper's pass
+    /// fails on it as well.
+    ///
+    /// Once the `DEL` has taken effect no record is left to say what the
+    /// lease holds, so a failure before the release has finished cannot
+    /// be retried: a charge it had not made yet is dropped, and a
+    /// reservation it had not released yet stays held with nothing to
+    /// release it — a retried settle finds no record, and the reaper
+    /// drops the index entry without releasing. Only the counters' own
+    /// TTLs end what is held. A failure after the release, at the index
+    /// `ZREM`, leaves nothing held: the lease is released, and the reaper
+    /// drops the leftover index entry past the lease's deadline.
     pub async fn settle_async(
         &self,
         lease: &LeaseId,
@@ -375,6 +395,11 @@ impl RedisAdmissionBackend {
     /// # Errors
     ///
     /// [`RedisStoreError`] when Redis fails or a lease record is corrupt.
+    /// The pass stops at the first failure. A failure after a lease's
+    /// `DEL` has taken effect leaves what the release had not released
+    /// held, with no record left — the same as a [`Self::settle_async`]
+    /// that fails there. A corrupt record is left in place and fails
+    /// every later pass as well.
     pub async fn reap_expired(&self, now: OffsetDateTime) -> Result<u64, RedisStoreError> {
         let index_key = self.leases_index_key();
         let mut conn = self.store.conn.clone();
@@ -392,10 +417,15 @@ impl RedisAdmissionBackend {
             let record_key = self.lease_key(&LeaseId::new(id.clone()));
             let raw: Option<String> = conn.get(&record_key).await?;
             let Some(raw) = raw else {
-                // An index entry without a record: an admit that died
-                // between the ZADD and the SET, or a record an older
-                // build already let expire. Nothing is held — drop the
-                // stale entry.
+                // An index entry without a record: an admit that died or
+                // failed between the ZADD and the SET, a record an older
+                // build already let expire, or a settle or a reap that
+                // deleted the record and then failed before its release
+                // had finished. Counters may still stand behind it — an
+                // admit's increments, or what a failed release had not
+                // released — but the record that named them is gone: no
+                // reaper can release them, and only the counters' own
+                // TTLs end that. Drop the stale entry.
                 let _: usize = conn.zrem(&index_key, &id).await?;
                 continue;
             };
@@ -1021,7 +1051,9 @@ impl AdmissionBackend for RedisAdmissionBackend {
                             %error,
                             lease = lease.as_str(),
                             "admission settlement write failed; the reaper releases the \
-                             reservation past its deadline"
+                             reservation past its deadline only if a decodable lease record \
+                             remains; once the record is deleted nothing finishes the release, \
+                             and what it had not released stays held"
                         );
                     }
                 });
