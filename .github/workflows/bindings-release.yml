@@ -5,7 +5,9 @@ name: Bindings release
 # bindings/python/Cargo.toml, bindings/node/package.json,
 # bindings/node/Cargo.toml and every bindings/node/npm/*/package.json) were
 # separately maintained copies. A `bindings-v*` tag releases both bindings:
-# the `versions` job fails unless every copy equals the tag version, then the
+# the `versions` job fails unless every copy equals the tag version and the
+# optionalDependencies pins in bindings/node/package.json equal it too and
+# name exactly the platform packages under bindings/node/npm/, then the
 # CI build workflows (10-10 python-wheels.yml, 10-11 node-binaries.yml) are
 # reused through workflow_call, and the artifacts are published with PyPI
 # trusted publishing and npm provenance. The cargo-dist release.yml for the
@@ -63,12 +65,12 @@ jobs:
           esac
           failed=0
           check() {
-            local file="$1" version="$2"
+            local file="$1" version="$2" what="${3:-version}"
             if [ "$version" != "$expected" ]; then
-              echo "::error file=$file::version is $version, expected $expected (bindings/python/pyproject.toml)"
+              echo "::error file=$file::$what is $version, expected $expected (bindings/python/pyproject.toml)"
               failed=1
             else
-              echo "$file: $version"
+              echo "$file: $what is $version"
             fi
           }
           check bindings/python/pyproject.toml "$expected"
@@ -83,6 +85,38 @@ jobs:
           fi
           for file in "${npm_packages[@]}"; do
             check "$file" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$file")"
+          done
+          # The optionalDependencies pins in bindings/node/package.json are
+          # version strings too, and `napi version` does not rewrite them: a
+          # bump leaves them naming the previous release's platform packages.
+          # Every pin must equal the binding version, and the pinned names
+          # must be exactly the platform packages under bindings/node/npm/.
+          declare -A pin_version=() platform_file=()
+          while IFS=$'\t' read -r name version; do
+            pin_version["$name"]="$version"
+          done < <(python3 -c 'import json; [print(name + "\t" + str(version)) for name, version in json.load(open("bindings/node/package.json")).get("optionalDependencies", {}).items()]')
+          for file in "${npm_packages[@]}"; do
+            while IFS= read -r name; do
+              if [ -z "$name" ]; then
+                echo "::error file=$file::platform package has no name, so bindings/node/package.json cannot pin it"
+                failed=1
+              else
+                platform_file["$name"]="$file"
+              fi
+            done < <(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("name", ""))' "$file")
+          done
+          for name in "${!platform_file[@]}"; do
+            if [ -z "${pin_version["$name"]+x}" ]; then
+              echo "::error file=bindings/node/package.json::platform package $name (${platform_file[$name]}) has no optionalDependencies pin"
+              failed=1
+            fi
+          done
+          for name in "${!pin_version[@]}"; do
+            if [ -z "${platform_file["$name"]+x}" ]; then
+              echo "::error file=bindings/node/package.json::optionalDependencies pin $name matches no platform package name under bindings/node/npm/"
+              failed=1
+            fi
+            check bindings/node/package.json "${pin_version[$name]}" "optionalDependencies pin $name"
           done
           if [ "$GITHUB_EVENT_NAME" = "push" ]; then
             case "$GITHUB_REF_NAME" in

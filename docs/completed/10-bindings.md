@@ -116,10 +116,13 @@ the engine and add no logic of their own, so they start once its API has stopped
   were removed with the native msvc CI build.
 - **Release path.** `.github/workflows/bindings-release.yml` publishes
   both packages when a `bindings-v*` tag is pushed, failing first unless
-  every binding version string equals the tag; a `workflow_dispatch` run
-  is a dry run unless its `dry_run` input is turned off. Before the first
-  release neither package resolves from its registry, and the package
-  READMEs give the install from a CI artifact or a local build.
+  every binding version string equals the tag. Its `versions` job also
+  requires the main Node package's `optionalDependencies` pins to match the
+  release version, and the pinned names to be exactly the platform packages
+  under `bindings/node/npm/`. A `workflow_dispatch` run is a dry run unless
+  its `dry_run` input is turned off. Before the first release neither
+  package resolves from its registry, and the package READMEs give the
+  install from a CI artifact or a local build.
 - **Shared tests (step 4).** `bindings/shared/cases.json` holds the shared
   cases: the plan-02 contract fixtures (Claude Code, the Anthropic SDK, the
   OpenAI SDK, Codex — captured and synthesized; provenance in the fixture

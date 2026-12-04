@@ -15,6 +15,16 @@ No version of `@freeoxide/llm-proxy` is on npm yet:
 tag is pushed (a manual run publishes only with `dry_run` turned off), so
 `npm install @freeoxide/llm-proxy` cannot resolve until then.
 
+After each publish, `npm install --package-lock-only` is run in this
+directory and the regenerated `package-lock.json` is committed. The reason:
+once the `@freeoxide/llm-proxy-<platform>` packages are on npm, `npm ci`
+here exits 1 until the lockfile lists them at their published versions
+(`Missing: ... from lock file` while they are absent from it), and passes
+while they are still unpublished. The `npm ci` steps that depend on it are
+the "Install pinned dependencies" steps in the build and test jobs of
+`.github/workflows/node-binaries.yml` and in the `publish-npm` job of
+`.github/workflows/bindings-release.yml`.
+
 Once it is published, the install needs no Rust toolchain, because the
 package ships a prebuilt binary per platform:
 
