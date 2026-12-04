@@ -3250,14 +3250,12 @@ pub(crate) fn validate_pool_config_against(
     Ok(())
 }
 
-/// A pool name is valid in the provider URL namespace under the same slug
-/// rule as provider names.
+/// A pool name is valid in the provider URL namespace exactly when it is a
+/// canonical provider name ([`is_valid_provider_name`]). Pools share the
+/// `/providers/{name}` routes with providers, so every pool name that loads is
+/// one the engine's URL path validator accepts.
 fn pool_name_is_slug(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    is_valid_provider_name(name)
 }
 
 fn validate_admin_mount(cfg: &AppConfig) -> Result<(), CoreError> {
