@@ -148,12 +148,17 @@ pub struct RequestRow {
     pub caller: Option<String>,
     /// Provider name from the URL.
     pub provider: Option<String>,
-    /// Endpoint family (`chat_completions`, `messages`, `responses`,
-    /// `generate_content`, `embeddings`, `rerank`, `audio_transcriptions`,
-    /// `audio_speech`, `images_generations`, `files`, `batches`).
+    /// Endpoint family: a provider route kind (`chat_completions`,
+    /// `messages`, `responses`, `generate_content`, `embeddings`, `rerank`,
+    /// `audio_transcriptions`, `audio_speech`, `images_generations`,
+    /// `files`, `batches`), the token-count route (`count_tokens`) or a
+    /// gateway tool call (`mcp`).
     pub route_kind: Option<String>,
     /// Client dialect (`openai_chat`, `anthropic`, `openai_responses`,
-    /// `gemini`, `ollama`).
+    /// `gemini`, `ollama`). A non-chat family request records its family
+    /// name here as well as in `route_kind` (`embeddings`, `rerank`,
+    /// `audio_transcriptions`, `audio_speech`, `images_generations`,
+    /// `files`, `batches`), and a gateway tool call records `mcp`.
     pub client_protocol: Option<String>,
     /// Whether the request asked for a stream.
     pub streaming: Option<bool>,
