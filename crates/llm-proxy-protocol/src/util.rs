@@ -11,7 +11,7 @@ pub fn truncate_str_safe(s: &str, max_bytes: usize) -> &str {
         while !s.is_char_boundary(end) && end > 0 {
             end -= 1;
         }
-        &s[..end]
+        s.get(..end).unwrap_or(s)
     }
 }
 
@@ -30,7 +30,7 @@ pub fn truncate_with_suffix(s: &str, max_len: usize, suffix: &str) -> String {
     while !s.is_char_boundary(end) && end > 0 {
         end -= 1;
     }
-    format!("{}{}", &s[..end], suffix)
+    format!("{}{}", s.get(..end).unwrap_or(s), suffix)
 }
 
 #[cfg(test)]

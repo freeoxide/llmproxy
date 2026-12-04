@@ -428,13 +428,7 @@ fn encode_content_block(content: CoreContent) -> Result<ContentBlock, ProtocolEr
             is_error,
             cache,
         } => {
-            let content_val = if let [CoreContent::Text { text, .. }] = content.as_slice() {
-                Some(serde_json::Value::String(text.clone()))
-            } else if content.is_empty() {
-                None
-            } else {
-                Some(serde_json::to_value(&content).unwrap_or(serde_json::Value::Null))
-            };
+            let content_val = encode_tool_result_content(&content)?;
             let mut block = ContentBlock::new_tool_result(tool_use_id, content_val, Some(is_error));
             block.cache_control = cache.map(|c| AnthropicCacheControl {
                 r#type: c.r#type.as_str().to_owned(),
@@ -494,6 +488,20 @@ fn encode_content_block(content: CoreContent) -> Result<ContentBlock, ProtocolEr
             ))
         }
     }
+}
+
+fn encode_tool_result_content(
+    content: &[CoreContent],
+) -> Result<Option<serde_json::Value>, ProtocolError> {
+    if let [CoreContent::Text { text, .. }] = content {
+        return Ok(Some(serde_json::Value::String(text.clone())));
+    }
+    if content.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_value(content)
+        .map(Some)
+        .map_err(|error| ProtocolError::Encode(format!("tool_result content: {error}")))
 }
 
 fn encode_stop_reason(reason: StopReason) -> String {

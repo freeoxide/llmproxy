@@ -462,7 +462,8 @@ pub fn encode_response(resp: CoreResponse) -> Result<ChatCompletionResponse, Pro
             CoreContent::ToolUse {
                 id, name, input, ..
             } => {
-                let args_str = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_owned());
+                let args_str = serde_json::to_string(&input)
+                    .map_err(|error| ProtocolError::Encode(format!("tool arguments: {error}")))?;
                 tool_calls.push(ToolCall {
                     index: Some(tool_calls.len() as i32),
                     id: Some(id),

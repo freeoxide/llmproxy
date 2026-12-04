@@ -726,8 +726,10 @@ pub fn encode_response(resp: &CoreResponse) -> Result<Value, ProtocolError> {
         "status": status,
         "error": Value::Null,
     });
-    if let Some(details) = incomplete_details {
-        response["incomplete_details"] = details;
+    if let Some(details) = incomplete_details
+        && let Some(obj) = response.as_object_mut()
+    {
+        obj.insert("incomplete_details".to_owned(), details);
     }
     Ok(response)
 }
@@ -881,11 +883,11 @@ impl StreamEncoder {
             "usage": encode_usage(&usage),
             "status": status,
         });
-        response["error"] = error;
-        if let Some(details) = incomplete_details
-            && let Some(obj) = response.as_object_mut()
-        {
-            obj.insert("incomplete_details".to_owned(), details);
+        if let Some(obj) = response.as_object_mut() {
+            obj.insert("error".to_owned(), error);
+            if let Some(details) = incomplete_details {
+                obj.insert("incomplete_details".to_owned(), details);
+            }
         }
         response
     }
