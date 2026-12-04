@@ -13,17 +13,18 @@ pub mod host_guard;
 /// Ingress self-loop refusal (508 on requests carrying the egress hop marker).
 pub mod loop_guard;
 /// Middleware components (auth, rate limiter, request ID, IP extraction).
-pub mod middleware;
+mod middleware;
 /// Route handlers and router composition.
 pub mod routes;
 /// Graceful shutdown signal.
-pub mod shutdown;
+mod shutdown;
 /// Shared application state and build metadata.
-pub mod state;
+mod state;
 
 pub use auth_pair::SwappingAuthPair;
 pub use middleware::{
-    CallerId, ClientAuth, ClientAuthError, RateLimiter, RequestId, RequestIdGenerator,
+    CallerId, ClientAuth, ClientAuthError, OptionalConnectInfo, RateLimiter, RequestId,
+    RequestIdGenerator, get_client_ip,
 };
 pub use shutdown::shutdown_signal;
 pub use state::{AppState, BuildInfo};
