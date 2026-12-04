@@ -503,13 +503,14 @@ fn sum_costs_by_group(
 
 fn cost_totals_from(sums: [rust_decimal::Decimal; 6]) -> CostTotals {
     let show = |d: rust_decimal::Decimal| d.normalize().to_string();
+    let [input, output, cache_read, cache_creation, reasoning, total] = sums;
     CostTotals {
-        input: show(sums[0]),
-        output: show(sums[1]),
-        cache_read: show(sums[2]),
-        cache_creation: show(sums[3]),
-        reasoning: show(sums[4]),
-        total: show(sums[5]),
+        input: show(input),
+        output: show(output),
+        cache_read: show(cache_read),
+        cache_creation: show(cache_creation),
+        reasoning: show(reasoning),
+        total: show(total),
     }
 }
 

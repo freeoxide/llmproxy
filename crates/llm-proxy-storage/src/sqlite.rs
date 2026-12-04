@@ -705,11 +705,14 @@ impl EventBus for SqliteEventBus {
     }
 
     fn close(&self) {
-        if let Ok(shutdown_tx) = self.shutdown_tx.lock() {
-            if shutdown_tx.send(true).is_err() {
-                tracing::debug!("usage-ledger writer had already exited");
-            }
+        // A poisoned lock still guards a usable sender, and this is the only
+        // path that signals the writer: skipping it on poison would leave the
+        // writer running until the drain wait below times out.
+        let shutdown_tx = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if shutdown_tx.send(true).is_err() {
+            tracing::debug!("usage-ledger writer had already exited");
         }
+        drop(shutdown_tx);
         let deadline = Instant::now() + CLOSE_DRAIN_TIMEOUT;
         let mut guard = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
         while !*guard {
