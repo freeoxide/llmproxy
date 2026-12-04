@@ -6,9 +6,11 @@
 #![deny(missing_docs)]
 
 /// Protocol-neutral HTTP client for upstream providers.
-pub mod client;
+mod client;
 /// Provider model discovery client and parsers.
-pub mod discovery;
+mod discovery;
 
-pub use client::ProxyClient;
+pub use client::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_STREAM_IDLE_TIMEOUT, ProxyClient, UpstreamResponse,
+};
 pub use discovery::DiscoveryClient;
