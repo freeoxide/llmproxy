@@ -775,9 +775,19 @@ fn embedded_server_config() -> ServerConfig {
 }
 
 /// Forwards the engine's events into the consumer channel until the stream
-/// ends, the consumer goes away (its receiver drops) or the consumer
-/// cancels. Returning drops the engine stream here, which is what records
-/// the `ClientCancelled` settlement on the cancel and drop paths.
+/// ends, the consumer cancels, or the consumer goes away (its receiver
+/// drops) before the terminal event was delivered. Returning drops the
+/// engine stream here, which is what records the `ClientCancelled`
+/// settlement on the cancel and drop paths.
+///
+/// The terminal event is the same end marker [`EventStream`] honours on
+/// drop, and a provider may still be trailing usage after it (the chat
+/// completions decoder emits the usage-only chunk's `UsageDelta` after the
+/// `MessageStop`), which the consumer need not wait for. A consumer that
+/// goes away only after that event was delivered therefore does not stop
+/// the pump: the engine stream is still read to its end, and the request
+/// settles as completed with that usage rather than as `ClientCancelled`.
+/// A cancel stops the pump wherever the stream stands.
 async fn pump_events(stream: EngineStream, tx: mpsc::Sender<Value>, cancel: Arc<StreamCancel>) {
     if cancel.is_cancelled() {
         return;
@@ -785,8 +795,9 @@ async fn pump_events(stream: EngineStream, tx: mpsc::Sender<Value>, cancel: Arc<
     let mut wake = cancel.wake.subscribe();
     let EngineStream { head, tail } = stream;
     let mut tail = tail;
+    let mut past_terminal = false;
     for event in head {
-        if !send_event(&cancel, &mut wake, &tx, &event).await {
+        if !forward_event(&cancel, &mut wake, &tx, &event, &mut past_terminal).await {
             return;
         }
     }
@@ -804,7 +815,7 @@ async fn pump_events(stream: EngineStream, tx: mpsc::Sender<Value>, cancel: Arc<
             }
             event = tail.next() => match event {
                 Some(event) => {
-                    if !send_event(&cancel, &mut wake, &tx, &event).await {
+                    if !forward_event(&cancel, &mut wake, &tx, &event, &mut past_terminal).await {
                         return;
                     }
                 }
@@ -837,6 +848,27 @@ async fn send_event(
     }
 }
 
+/// Hands one event to the consumer and reports whether the pump goes on.
+/// It stops for a consumer that cancelled, or that went away before the
+/// terminal event was delivered. A send that fails for any other reason
+/// means the receiver is gone, and a consumer that put the stream down only
+/// after the terminal event has read the response to its end: the pump goes
+/// on, so the engine stream is read to its end and the request settles as
+/// completed. `past_terminal` carries that fact from one event to the next.
+async fn forward_event(
+    cancel: &StreamCancel,
+    wake: &mut watch::Receiver<bool>,
+    tx: &mpsc::Sender<Value>,
+    event: &CoreEvent,
+    past_terminal: &mut bool,
+) -> bool {
+    let sent = send_event(cancel, wake, tx, event).await;
+    if sent && matches!(event, CoreEvent::MessageStop { .. }) {
+        *past_terminal = true;
+    }
+    sent || (*past_terminal && !cancel.is_cancelled())
+}
+
 /// Cancellation state shared between an [`EventStream`] and the pump task
 /// feeding it. The flag is the decision; the `watch` channel is the wakeup,
 /// and it is level-triggered (a cancel that lands between a flag check and
@@ -866,7 +898,9 @@ struct ConsumerEnd {
 /// ends, or calling [`EventStream::cancel`], cancels the upstream request;
 /// the engine then settles it as `ClientCancelled`. A stream the consumer
 /// has read to its end — the terminal event or `None` — does not cancel on
-/// drop; the engine settles that request as completed on its own.
+/// drop: whatever the provider still sends after the terminal event (usage,
+/// usually) is read on without the consumer, and the engine settles that
+/// request as completed with it.
 ///
 /// Every method takes `&self`, so a cancel from any thread (a watchdog, a
 /// Python thread) works while another thread is blocked in
@@ -964,6 +998,9 @@ impl EventStream {
     /// Cancel the stream: stop delivering events and settle the request as
     /// `ClientCancelled`. Idempotent, and safe to call while another thread
     /// is blocked waiting for an event.
+    ///
+    /// A cancel is a cancel even once the terminal event was delivered; only
+    /// dropping the stream after that event leaves the request to complete.
     pub fn cancel(&self) {
         self.cancel.cancelled.store(true, Ordering::Release);
         // Infallible (a `watch` send needs no receiver) and level-triggered,
