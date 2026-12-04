@@ -22,8 +22,11 @@
 //! direction is fail-closed — a concurrent admission may see a fuller
 //! window than it truly has and refuse — and no two admitted requests can
 //! both fit a budget that only fits one, because the check runs after the
-//! increments of both are visible. A lease is a record plus one entry in
-//! a deadline sorted set (`{prefix}:leases`, score = deadline unix-ms).
+//! increments of both are visible. A failover's re-pricing of the
+//! reservation its lease holds reserves the same way, so two leases
+//! failing over together cannot both grow into room the budget has for
+//! one. A lease is a record plus one entry in a deadline sorted set
+//! (`{prefix}:leases`, score = deadline unix-ms).
 //! A replica that dies before settling never releases its own counters,
 //! so [`spawn_reaper`] runs on every replica: past the lease's deadline
 //! it releases exactly what settlement releases — once, claimed by the
@@ -519,7 +522,8 @@ impl RedisAdmissionBackend {
     }
 
     /// Undoes the slots `acquire_rekey_slots` took for `member`/`model` —
-    /// the budget-refusal half of a rekey.
+    /// the half of a rekey that stops after acquiring them, on a budget
+    /// refusal or a failed re-pricing.
     async fn release_acquired_slots(
         &self,
         conn: &mut ConnectionManager,
@@ -547,7 +551,8 @@ impl RedisAdmissionBackend {
 
     /// Moves a rekey's day reservation by `new - record.reserved_usd` on
     /// the lease's own day key, so settle and the reaper release exactly
-    /// what the lease now holds.
+    /// what the lease now holds. This is the move alone: whether the
+    /// budget allows it is [`Self::reprice_day_reservation`]'s check.
     async fn move_day_reservation(
         &self,
         conn: &mut ConnectionManager,
@@ -573,6 +578,102 @@ impl RedisAdmissionBackend {
             }
         }
         Ok(())
+    }
+
+    /// Re-prices a rekey's day reservation from what the lease holds to
+    /// `new`, reserve-first like [`Self::admit_budget`] (fix 05-7): a
+    /// growth under a budget goes on today's reservation before it is
+    /// checked, so the `INCRBY` reply is that reservation as this rekey
+    /// leaves it — two rekeys (or a rekey and an admission) of one caller
+    /// running at the same time cannot both grow into room the budget has
+    /// for one. A refusal subtracts the growth again; the lease keeps the
+    /// reservation it had.
+    ///
+    /// The budget guards today's counters. A lease made today is inside
+    /// today's reservation, so only its growth is added and that one
+    /// increment is the move. A lease made on an earlier day keeps its
+    /// reservation on that day's counter — the one settlement releases it
+    /// from — so its new estimate is parked on today's counter for the
+    /// check alone, taken back off, and the move is made on its own day's
+    /// counter.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::BudgetExhausted`] when the day's spend plus its
+    /// reservation after the growth exceeds `budget_usd_per_day`, every
+    /// counter as it was; [`EngineError::Internal`] when Redis fails.
+    async fn reprice_day_reservation(
+        &self,
+        conn: &mut ConnectionManager,
+        record: &LeaseRecord,
+        new: MicroUsd,
+        budget_usd_per_day: Option<MicroUsd>,
+    ) -> Result<(), EngineError> {
+        let now = OffsetDateTime::now_utc();
+        let today = day_stamp(now);
+        let made_today = record.day == today;
+        // What the lease holds against today's budget: its reservation
+        // when it was made today, nothing when it was made on an earlier
+        // day.
+        let held = if made_today { record.reserved_usd } else { 0 };
+        let grow = new.saturating_sub(held);
+
+        // Only a growth under a budget needs the check. A shrink, an equal
+        // estimate or a caller without a budget only frees or leaves the
+        // day's room, so those just move the reservation.
+        if let Some(budget) = budget_usd_per_day
+            && grow > 0
+        {
+            let resv = self.reserved_key(&record.caller, &today);
+            let after: i64 = conn
+                .incr(&resv, grow)
+                .await
+                .map_err(|error| store_error(&error))?;
+            let _: bool = conn
+                .expire(&resv, DAY_TTL.as_secs() as i64)
+                .await
+                .map_err(|error| store_error(&error))?;
+            // `spent` is read strictly after the reservation, as every
+            // admission reads it: a settle charges before it releases.
+            let spent: Option<i64> = conn
+                .get(self.spent_key(&record.caller, &today))
+                .await
+                .map_err(|error| store_error(&error))?;
+            let spent = spent.unwrap_or(0);
+            // The day's reservation without this lease's growth.
+            let without = after.saturating_sub(grow);
+            if spent.saturating_add(after) > budget {
+                let _: i64 = conn
+                    .decr(&resv, grow)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                return Err(EngineError::BudgetExhausted {
+                    message: format!(
+                        "daily budget of {} USD would be exceeded for this key (spent {}, \
+                         reserved in flight {}, this request {})",
+                        llm_proxy_engine::from_micro_usd(budget).normalize(),
+                        llm_proxy_engine::from_micro_usd(spent).normalize(),
+                        llm_proxy_engine::from_micro_usd(without.max(0)).normalize(),
+                        llm_proxy_engine::from_micro_usd(new).normalize(),
+                    ),
+                    retry_after: Some(until_next_day(now)),
+                });
+            }
+            if !made_today {
+                // Parked for the check alone. It comes back off today's
+                // counter before the move, so a failed move leaves the
+                // lease with its old reservation and nothing on today's.
+                let _: i64 = conn
+                    .decr(&resv, grow)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                return self.move_day_reservation(conn, record, new).await;
+            }
+            // The increment above is the move: the lease's own day is
+            // today.
+            return Ok(());
+        }
+        self.move_day_reservation(conn, record, new).await
     }
 
     /// The window and budget checks of one admission (rpm, rpd, tpm, the
@@ -969,48 +1070,29 @@ impl AdmissionBackend for RedisAdmissionBackend {
         self.acquire_rekey_slots(&mut conn, member, model, member_cap, model_cap)
             .await?;
 
-        // Re-price the day reservation before anything else moves (fix
-        // 05-7): on a budget refusal the slots acquired above roll back and
-        // the old reservation stands. The lease's reservation counts
-        // against the day it was made on — the day settlement releases it
-        // from.
+        // Re-price the day reservation (fix 05-7). When the re-pricing
+        // refuses or fails, the move does not happen: the slots acquired
+        // above are released again, and the lease keeps its old member and
+        // reservation. The lease's reservation counts against the day it
+        // was made on — the day settlement releases it from.
         if let Some(new) = new_estimate_usd {
-            let now = OffsetDateTime::now_utc();
-            let today = day_stamp(now);
-            let held = if record.day == today {
-                record.reserved_usd
-            } else {
-                0
-            };
-            let reserved_today: Option<i64> = conn
-                .get(self.reserved_key(&record.caller, &today))
+            if let Err(error) = self
+                .reprice_day_reservation(&mut conn, &record, new, budget_usd_per_day)
                 .await
-                .map_err(|error| store_error(&error))?;
-            let spent: Option<i64> = conn
-                .get(self.spent_key(&record.caller, &today))
-                .await
-                .map_err(|error| store_error(&error))?;
-            let without = reserved_today.unwrap_or(0).saturating_sub(held);
-            let projected = without.saturating_add(new);
-            if let Some(budget) = budget_usd_per_day
-                && new > held
-                && spent.unwrap_or(0).saturating_add(projected) > budget
             {
-                self.release_acquired_slots(&mut conn, member, model, member_cap, model_cap)
-                    .await?;
-                return Err(EngineError::BudgetExhausted {
-                    message: format!(
-                        "daily budget of {} USD would be exceeded for this key (spent {}, \
-                         reserved in flight {}, this request {})",
-                        llm_proxy_engine::from_micro_usd(budget).normalize(),
-                        llm_proxy_engine::from_micro_usd(spent.unwrap_or(0)).normalize(),
-                        llm_proxy_engine::from_micro_usd(without.max(0)).normalize(),
-                        llm_proxy_engine::from_micro_usd(new).normalize(),
-                    ),
-                    retry_after: Some(until_next_day(now)),
-                });
+                if let Err(release_error) = self
+                    .release_acquired_slots(&mut conn, member, model, member_cap, model_cap)
+                    .await
+                {
+                    tracing::warn!(
+                        %release_error,
+                        lease = lease.as_str(),
+                        "a rekey that stopped failed to release the in-flight slots it acquired; \
+                         they stay taken"
+                    );
+                }
+                return Err(error);
             }
-            self.move_day_reservation(&mut conn, &record, new).await?;
             record.reserved_usd = new;
         }
 
