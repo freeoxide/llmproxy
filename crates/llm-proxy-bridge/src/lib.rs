@@ -362,11 +362,12 @@ fn encode_client_response(spec: DialectSpec, response: CoreResponse) -> Result<V
     }
 }
 
-fn body_hash(body: &Value) -> String {
-    let bytes = serde_json::to_vec(body).unwrap_or_default();
+fn body_hash(body: &Value) -> Result<String, BridgeError> {
+    let bytes = serde_json::to_vec(body)
+        .map_err(|error| BridgeError::invalid(format!("request body is not JSON: {error}")))?;
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Lowercased inbound headers for the forward allowlist.
@@ -383,20 +384,20 @@ fn engine_request(
     decoded: DecodedClient,
     options: &ExecuteOptions,
     body: &Value,
-) -> EngineRequest {
+) -> Result<EngineRequest, BridgeError> {
     let inbound = InboundRequest {
         auth: None,
         headers: normalized_headers(options),
         wire: decoded.wire,
     };
-    EngineRequest::new(
+    Ok(EngineRequest::new(
         provider,
         decoded.spec.route_kind,
         decoded.spec.dialect,
         decoded.core,
         inbound,
     )
-    .with_body_hash(body_hash(body))
+    .with_body_hash(body_hash(body)?))
 }
 
 /// The JSON facade over the engine. Clone is cheap; every clone shares the
@@ -537,7 +538,7 @@ impl Bridge {
     ) -> Result<Value, BridgeError> {
         let spec = dialect_spec(dialect)?;
         let decoded = decode_client(spec, body, options, false)?;
-        let request = engine_request(provider, decoded, options, body);
+        let request = engine_request(provider, decoded, options, body)?;
         let response: EngineResponse = self.engine.execute(request).await?;
         client_visible_response(spec, response)
     }
@@ -558,7 +559,7 @@ impl Bridge {
     ) -> Result<EventStream, BridgeError> {
         let spec = dialect_spec(dialect)?;
         let decoded = decode_client(spec, body, options, true)?;
-        let request = engine_request(provider, decoded, options, body);
+        let request = engine_request(provider, decoded, options, body)?;
         let stream: EngineStream = self.engine.execute_stream(request).await?;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let cancel = Arc::new(StreamCancel::default());
