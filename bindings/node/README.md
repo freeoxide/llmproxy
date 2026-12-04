@@ -47,7 +47,9 @@ one optional dependency per supported platform
 only the one matching the running platform, and the loader requires from it
 when no binary sits next to the package. Every platform binary is built in
 CI by `.github/workflows/node-binaries.yml` (darwin x64/arm64, Linux
-x64/arm64-gnu, Linux x64-musl, Windows x64/arm64-msvc); the native Linux,
+x64/arm64-gnu, Linux x64-musl, Windows x64/arm64-msvc), after a
+`cargo metadata --locked` check that fails the build when the binding's
+`Cargo.lock` is out of date with its `Cargo.toml`; the native Linux,
 Windows and macOS legs run the contract suite against the built binaries,
 and a final clean-install job removes every Rust toolchain from the runner,
 packs the main package and its platform package and installs both from

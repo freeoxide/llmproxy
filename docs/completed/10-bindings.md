@@ -37,9 +37,12 @@ the engine and add no logic of their own, so they start once its API has stopped
   the caller's dialect decoded in and encoded back out, same-format
   passthrough included), and streaming events (`execute_stream` → an
   `EventStream` of tagged core-event JSON with `next`, `next_blocking` and
-  `cancel`; dropping it before it ends, or calling `cancel`, settles the
-  request as `ClientCancelled`, while a stream read to its end stays
-  completed).
+  `cancel`; dropping it before it has delivered its terminal event
+  (`MessageStop`) or ended, or calling `cancel`, settles the request as
+  `ClientCancelled`. Dropped after that, it stays on the completed path:
+  what the provider still sends after the terminal event (usage, usually)
+  is read on without the consumer. `cancel` cancels even after the
+  terminal event).
   Failures surface as `BridgeError` carrying `kind`, `status`, `message`,
   `retry_after` and `should_retry`. One process-wide tokio runtime is shared
   by every bridge (a per-bridge runtime panics when dropped from an async
@@ -87,7 +90,8 @@ the engine and add no logic of their own, so they start once its API has stopped
   `index.js` turns them into thrown
   `ProxyError`s and an async-iterable `Stream` whose `cancel()` settles as
   `ClientCancelled`, whose iterator `return()` cancels on a `for await`
-  early exit (`break` or a throw in the loop body) and which defines
+  early exit (`break` or a throw in the loop body — a cancel even once the
+  terminal event was read) and which defines
   `Symbol.asyncDispose` for `await using` on runtimes that have it. CI runs
   the `node --test` suite against the built binaries on its native legs;
   the main npm package ships the loader
@@ -102,12 +106,20 @@ the engine and add no logic of their own, so they start once its API has stopped
   (`llm-proxy.<platform>.node` for the seven
   `napi.targets` triples: darwin x64/arm64, Linux x64/arm64-gnu, Linux
   x64-musl, Windows x64/arm64-msvc) is built in CI by
-  `.github/workflows/node-binaries.yml`; its native legs run the contract
-  suite against the uploaded artifacts (linux-x64-gnu, win32-x64-msvc,
-  darwin-arm64) and its cross-built legs are install-only. The darwin
-  per-arch packages replace the old darwin-universal binary: the
+  `.github/workflows/node-binaries.yml`, whose build job first runs
+  `cargo metadata --locked` on `bindings/node/Cargo.toml` and fails when
+  `bindings/node/Cargo.lock` is out of date with it; its native legs run
+  the contract suite against the uploaded artifacts (linux-x64-gnu,
+  win32-x64-msvc, darwin-arm64) and its cross-built legs are install-only.
+  The darwin per-arch packages replace the old darwin-universal binary: the
   `bindings-macos` CI job and the msvc/gnu `require` fallback in `index.js`
   were removed with the native msvc CI build.
+- **Release path.** `.github/workflows/bindings-release.yml` publishes
+  both packages when a `bindings-v*` tag is pushed, failing first unless
+  every binding version string equals the tag; a `workflow_dispatch` run
+  is a dry run unless its `dry_run` input is turned off. Before the first
+  release neither package resolves from its registry, and the package
+  READMEs give the install from a CI artifact or a local build.
 - **Shared tests (step 4).** `bindings/shared/cases.json` holds the shared
   cases: the plan-02 contract fixtures (Claude Code, the Anthropic SDK, the
   OpenAI SDK, Codex — captured and synthesized; provenance in the fixture

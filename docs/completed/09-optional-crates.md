@@ -50,7 +50,8 @@ unless real use says otherwise.
   (`AdmissionBackend`), the cooldown view behind `Cooldowns` (now
   wall-clock), so the replica stores implement engine seams instead of
   their own copy of the rules. Redis: every counter move is one atomic
-  `INCR`, refusals roll back; unsettled leases are reaped past their
+  `INCR`, refusals roll back — the growth of a re-keyed reservation
+  included; unsettled leases are reaped past their
   deadline (a deadline index plus a 60 s reaper on every replica,
   exactly one release per lease); two instances over one store enforce
   one budget between them, concurrently, and a refund on one releases
@@ -94,14 +95,20 @@ unless real use says otherwise.
 - `llm-proxy-semantic-cache` (step 5, conflict 7) implements the
   engine's `Cache` trait: caller-scoped buckets keyed additionally on
   the request shape (route kind, tools, tool choice, sampling, provider
-  hints, message roles), prompts embedded through an `Embedder` trait
-  (default: the offline deterministic trigram embedder), threshold-gated
-  cosine matching, TTL and per-caller bounds, complete non-streaming
-  responses only; requests with non-text content are never cached or
-  served. The engine's `CacheKey` now carries the normalized request so
-  the cache embeds the prompt instead of the body hash. Wired from
-  `[server.semantic_cache]` behind the `semantic-cache` feature, off by
-  default; the data-class policy page covers what it stores.
+  hints, message roles, and a digest of the request input the normalized
+  request keeps without interpreting: the unknown fields and unmodeled
+  blocks, tools and settings the client decoders record in
+  `metadata.raw`, such as a server tool or a thinking budget of zero —
+  only the digest joins the key), prompts embedded through an `Embedder`
+  trait (default: the offline deterministic trigram embedder),
+  threshold-gated cosine matching, TTL and per-caller bounds, complete
+  non-streaming responses only; requests with any non-text content
+  (images, documents, audio, tool use or results, opaque blocks, thinking,
+  refusals) are never cached or served. The engine's `CacheKey` now
+  carries the normalized request so the cache embeds the prompt instead
+  of the body hash. Wired from `[server.semantic_cache]` behind the
+  `semantic-cache` feature, off by default; the data-class policy page
+  covers what it stores.
 - `llm-proxy-mcp` (step 6, conflict 17): MCP clients reach configured
   upstream MCP servers through the proxy on its own listener with its
   own token list and a per-token session table aged out by TTL. Every

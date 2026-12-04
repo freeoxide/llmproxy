@@ -35,10 +35,11 @@ pipeline code.
   `response.function_call_arguments.done` and `response.output_item.done`
   with the complete arguments, one terminal
   `response.completed`/`incomplete`/`failed` event. Usage is wire-exact:
-  `input_tokens` includes the cached subset (the core's `input_tokens`
-  excludes cache reads — Anthropic wire semantics — so the cache read is
-  added back at the client encode; a same-format Responses hop round-trips
-  the upstream's exact numbers), and `input_tokens_details.cached_tokens` /
+  `input_tokens` is the whole prompt (the core's `input_tokens` excludes
+  cache reads and cache creation — Anthropic wire semantics — so both are
+  added back at the client encode, while `cached_tokens` stays the
+  cache-read count; a same-format Responses hop round-trips the upstream's
+  exact numbers), and `input_tokens_details.cached_tokens` /
   `output_tokens_details.reasoning_tokens` are always present as explicit
   numbers — the omitempty omission of a zero `cached_tokens` is the exact
   bug that broke Codex against one-hub. The route is
@@ -57,11 +58,12 @@ pipeline code.
   core thinking hint) / `tools.functionDeclarations` / `toolConfig`, takes
   the model from the URL and streaming from the method, and encodes
   candidates/parts/finishReason/usageMetadata (with `thoughtsTokenCount`;
-  `promptTokenCount` includes cache reads and carries
-  `cachedContentTokenCount`).
+  `promptTokenCount` is the whole prompt, cache reads and cache creation
+  added back, and `cachedContentTokenCount` — emitted only above zero —
+  is the cache-read subset).
   Function calls and results correlate by name (the shared
   name-correlation pass), and `thoughtSignature` round-trips on
-  `functionCall` parts. Routes:
+  `functionCall` parts, the streamed ones included. Routes:
   `POST /providers/{provider}/v1beta/models/{model}:generateContent` and
   `:streamGenerateContent` — SSE with `?alt=sse`, and the documented
   JSON-array-of-chunks framing without it. The provider resolves the
