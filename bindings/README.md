@@ -3,10 +3,11 @@
 Native packages wrapping the in-process engine through one shared surface,
 `crates/llm-proxy-bridge` (JSON in, JSON out; no logic in the bindings):
 
-- [`python/`](python/) — `llm-proxy` on PyPI (pyo3 + maturin, abi3 wheel)
-- [`node/`](node/) — `@freeoxide/llm-proxy` on npm (napi-rs, prebuilt
-  binaries; the unscoped `llm-proxy` name on npm belongs to an unrelated
-  package)
+- [`python/`](python/) — `llm-proxy`, packaged for PyPI (pyo3 + maturin,
+  abi3 wheel)
+- [`node/`](node/) — `@freeoxide/llm-proxy`, packaged for npm (napi-rs,
+  prebuilt binaries; the unscoped `llm-proxy` name on npm belongs to an
+  unrelated package)
 - [`shared/`](shared/) — the binding contract: the plan-02 fixture cases,
   canned upstream responses and snapshots all three test suites share
 
@@ -27,6 +28,11 @@ cross-compilation:
 
 Both workflows end in a clean-install job that removes every Rust toolchain
 from the runner, fails if cargo/rustc/rustup stay resolvable, and does the
-consumer install; see the package READMEs and
-`.github/workflows/bindings-release.yml` for the version-synced release
-path.
+consumer install from the artifacts built earlier in the run.
+
+Neither package is on its registry yet. Both are published by
+`.github/workflows/bindings-release.yml`: a `bindings-v*` tag releases
+them together once every binding version string matches the tag, and a
+manual `workflow_dispatch` run is a dry run unless its `dry_run` input is
+turned off. Until then, each package has to be installed from a local build
+or a CI artifact; the package READMEs describe both.

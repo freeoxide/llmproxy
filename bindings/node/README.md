@@ -10,12 +10,36 @@ belongs to an unrelated package.
 
 ## Install
 
-The published package ships prebuilt binaries per platform, so no Rust
-toolchain is needed at install time:
+No version of `@freeoxide/llm-proxy` is on npm yet:
+`.github/workflows/bindings-release.yml` publishes it when a `bindings-v*`
+tag is pushed (a manual run publishes only with `dry_run` turned off), so
+`npm install @freeoxide/llm-proxy` cannot resolve until then.
+
+Once it is published, the install needs no Rust toolchain, because the
+package ships a prebuilt binary per platform:
 
 ```
 npm install @freeoxide/llm-proxy
 ```
+
+Until then, build the package from a checkout, which needs the Rust
+toolchain:
+
+```
+cd bindings/node
+npm install
+npm run build
+```
+
+`npm run build` leaves `llm-proxy.<platform>.node` and the generated
+`binding.js`/`binding.d.ts` next to `index.js`, so requiring the
+`bindings/node` directory works in place of requiring the package. Every
+`node-binaries` run also attaches the loader and each platform binary as
+its `node-loader` and `node-binary-*` artifacts; copied into
+`bindings/node`, they work the same way without a build. To install into
+another project, pack the main package and the platform package holding
+the binary into tarballs and install both, as the clean-install job of
+`.github/workflows/node-binaries.yml` does.
 
 The main package ships the loader (`binding.js`/`binding.d.ts`) and declares
 one optional dependency per supported platform
