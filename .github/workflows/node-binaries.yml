@@ -41,7 +41,7 @@ jobs:
             build_mode: native-with-loader
             build_targets: x86_64-unknown-linux-gnu
             artifact: node-binary-linux-x64-gnu
-          # cross-built with gcc-aarch64-linux-gnu (--cross-compile: the
+          # cross-built with the pinned zig (--cross-compile: the
           # committed lockfile does not carry the napi-cross toolchain
           # packages); install-only, not run
           - name: linux-aarch64-gnu
@@ -49,7 +49,7 @@ jobs:
             build_mode: gnu-cross
             build_targets: aarch64-unknown-linux-gnu
             artifact: node-binary-linux-aarch64-gnu
-          # cross-built with musl-gcc (--cross-compile: napi-cross does not
+          # cross-built with the pinned zig (--cross-compile: napi-cross does not
           # support musl); install-only, not run
           - name: linux-x64-musl
             os: ubuntu-22.04
@@ -72,6 +72,12 @@ jobs:
         with:
           toolchain: 1.96.1
           targets: ${{ matrix.build_targets }}
+      # napi build has no --locked flag (@napi-rs/cli 3.10.12), so --locked sits
+      # here ahead of it: lockfile drift fails the leg instead of being rewritten.
+      - name: Refuse lockfile drift in bindings/node/Cargo.lock
+        shell: bash
+        run: |
+          cargo metadata --locked --format-version 1 --manifest-path bindings/node/Cargo.toml > /dev/null
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -255,23 +261,28 @@ jobs:
           cp "binaries/${{ matrix.binary }}" \
             "bindings/node/npm/${{ matrix.npm_dir }}/${{ matrix.binary }}"
       - name: Pack the main package and the platform package
+        id: pack
         shell: bash
         working-directory: bindings/node
         run: |
-          set -e
-          npm pack
-          ( cd "npm/${{ matrix.npm_dir }}" && npm pack )
-          ls freeoxide-llm-proxy-0.1.0.tgz "npm/${{ matrix.npm_dir }}"/freeoxide-llm-proxy-*.tgz
+          set -euo pipefail
+          # npm pack writes the tarball name to stdout and its notices to stderr
+          main_tgz="$(npm pack)"
+          platform_tgz="$(cd "npm/${{ matrix.npm_dir }}" && npm pack)"
+          ls -la "$main_tgz" "npm/${{ matrix.npm_dir }}/$platform_tgz"
+          echo "main=bindings/node/$main_tgz" >> "$GITHUB_OUTPUT"
+          echo "platform=bindings/node/npm/${{ matrix.npm_dir }}/$platform_tgz" >> "$GITHUB_OUTPUT"
       - name: Install both local tarballs and load the binary, no Rust on PATH
         shell: bash
+        env:
+          MAIN_TARBALL: ${{ steps.pack.outputs.main }}
+          PLATFORM_TARBALL: ${{ steps.pack.outputs.platform }}
         run: |
-          set -e
+          set -eu
           mkdir -p npm-smoke
           cd npm-smoke
           npm init -y >/dev/null
-          npm install \
-            "../bindings/node/freeoxide-llm-proxy-0.1.0.tgz" \
-            "../bindings/node/npm/${{ matrix.npm_dir }}/freeoxide-llm-proxy-${{ matrix.npm_dir }}-0.1.0.tgz"
+          npm install "../$MAIN_TARBALL" "../$PLATFORM_TARBALL"
           node -e "
             const { Proxy } = require('@freeoxide/llm-proxy');
             const proxy = new Proxy({ providers: [{
