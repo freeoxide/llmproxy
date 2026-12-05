@@ -209,7 +209,7 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
     let (outbound_body, outbound_content_type) =
         match prepare_egress(state, &mut ctx, spec, &body, headers, &registry) {
             Ok(prepared) => prepared,
-            Err(response) => return response,
+            Err(refusal) => return family_error(state.event_bus(), &ctx, &refusal),
         };
 
     if !resource.is_empty() && !is_plain_resource_path(resource) {
@@ -640,8 +640,13 @@ fn prepare_body(
 
 /// Prepares the egress body, then records the requested model on `ctx` and
 /// writes the request row. A body that cannot be encoded after the model
-/// rewrite is refused the same way — request row first — and comes back as
-/// the finished response.
+/// rewrite is refused the same way — request row first — and its refusal is
+/// returned for the caller to render.
+///
+/// # Errors
+///
+/// When the aliased body cannot be encoded back as JSON. The request row is
+/// written before the refusal is returned.
 fn prepare_egress(
     state: &AppState,
     ctx: &mut FamilyContext<'_>,
@@ -649,16 +654,15 @@ fn prepare_egress(
     body: &Bytes,
     headers: &HeaderMap,
     registry: &llm_proxy_core::ProviderRegistry,
-) -> Result<(Vec<u8>, Option<String>), Response> {
+) -> Result<(Vec<u8>, Option<String>), RouteError> {
     let (requested_model, outbound_body, outbound_content_type) =
         match prepare_body(spec, body, headers, registry, ctx.provider) {
             Ok(prepared) => prepared,
             Err(error) => {
                 emit_family_request(state.event_bus(), ctx);
-                let refusal = RouteError::Internal(format!(
+                return Err(RouteError::Internal(format!(
                     "encoding the model-aliased request body: {error}"
-                ));
-                return Err(family_error(state.event_bus(), ctx, &refusal));
+                )));
             }
         };
     ctx.requested_model = requested_model;
