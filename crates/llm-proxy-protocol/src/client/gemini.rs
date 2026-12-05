@@ -41,6 +41,12 @@ fn field<'a>(obj: &'a Map<String, Value>, camel: &str, snake: &str) -> Option<&'
 /// model arrives in the URL (`/v1beta/models/{model}:...`), not the body, so
 /// the caller passes it in; `stream` likewise comes from which method the
 /// client called.
+///
+/// Top-level keys the decode does not consume are kept in `metadata.raw`, and
+/// the request-shaping input it reads past inside the keys it does consume (a
+/// server tool, a `thinkingBudget` of zero or less, a generation setting with
+/// no mapping, a part field with no core block) is recorded there as
+/// unmodeled input.
 pub fn decode_request(
     body: &Value,
     model: &str,
@@ -146,9 +152,218 @@ pub fn decode_request(
         tool_choice,
         sampling,
         stream,
-        metadata: RequestMetadata::default(),
+        metadata: unmodeled_metadata(obj),
         provider_hints: Default::default(),
     })
+}
+
+/// `generationConfig` keys the decode maps onto [`SamplingOptions`].
+const MAPPED_GENERATION_KEYS: &[&str] = &[
+    "temperature",
+    "topP",
+    "topK",
+    "maxOutputTokens",
+    "stopSequences",
+    "thinkingConfig",
+];
+
+/// `parts[]` keys the decode maps onto core blocks. `thoughtSignature` is
+/// read only on a part that also carries a `functionCall`.
+const MODELED_PART_KEYS: &[&str] = &[
+    "text",
+    "functionCall",
+    "functionResponse",
+    "inlineData",
+    "fileData",
+];
+const MODELED_CALL_PART_KEYS: &[&str] = &[
+    "text",
+    "functionCall",
+    "functionResponse",
+    "inlineData",
+    "fileData",
+    "thoughtSignature",
+];
+
+/// The request's [`RequestMetadata`] (see `client::UNMODELED_INPUT_KEY`):
+/// every top-level key outside [`GEMINI_REQUEST_KEYS`] is kept as a plain
+/// `metadata.raw` entry, and the request-shaping input the decode reads past
+/// is recorded there as unmodeled input — whatever [`record_tool`],
+/// [`record_generation_config`], [`record_tool_config`],
+/// [`record_system_instruction`] and [`record_content`] find beyond what the
+/// decode maps. Same-format passthrough still forwards each of them.
+fn unmodeled_metadata(obj: &Map<String, Value>) -> RequestMetadata {
+    let mut metadata = RequestMetadata::default();
+    for (key, value) in obj {
+        if !GEMINI_REQUEST_KEYS.contains(&key.as_str()) {
+            metadata.raw.insert(key.clone(), value.clone());
+        }
+    }
+    match obj.get("tools").filter(|value| !value.is_null()) {
+        Some(Value::Array(tools)) => {
+            for tool in tools {
+                record_tool(tool, &mut metadata);
+            }
+        }
+        Some(other) => {
+            super::record_unmodeled_input(&mut metadata, "tools", other.clone());
+        }
+        None => {}
+    }
+    record_generation_config(obj, &mut metadata);
+    if let Some(tool_config) =
+        field(obj, "toolConfig", "tool_config").filter(|value| !value.is_null())
+    {
+        record_tool_config(tool_config, &mut metadata);
+    }
+    record_system_instruction(obj, &mut metadata);
+    if let Some(Value::Array(contents)) = obj.get("contents") {
+        for content in contents.iter().filter_map(Value::as_object) {
+            record_content(content, &mut metadata);
+        }
+    }
+    metadata
+}
+
+/// One `tools[]` entry: recorded whole when it is not an object or declares
+/// no functions (a Google Search or code-execution tool), and otherwise every
+/// key outside `functionDeclarations` plus every key of a function
+/// declaration the core has no field for.
+fn record_tool(tool: &Value, metadata: &mut RequestMetadata) {
+    let Some(tool) = tool.as_object() else {
+        super::record_unmodeled_input(metadata, "tool", tool.clone());
+        return;
+    };
+    super::record_unconsumed_keys(metadata, "tool", tool, &["functionDeclarations"]);
+    let declarations = field(tool, "functionDeclarations", "function_declarations");
+    let Some(declarations) = declarations.filter(|value| !value.is_null()) else {
+        return;
+    };
+    let Some(declarations) = declarations.as_array() else {
+        super::record_unmodeled_input(metadata, "functionDeclarations", declarations.clone());
+        return;
+    };
+    for declaration in declarations {
+        let Some(declaration) = declaration.as_object() else {
+            super::record_unmodeled_input(metadata, "functionDeclaration", declaration.clone());
+            continue;
+        };
+        super::record_unconsumed_keys(
+            metadata,
+            "functionDeclaration",
+            declaration,
+            &["name", "description", "parameters"],
+        );
+    }
+}
+
+/// One `contents[]` entry: keys outside `role` and `parts`, and the keys of
+/// each part beyond those the decode maps.
+fn record_content(content: &Map<String, Value>, metadata: &mut RequestMetadata) {
+    super::record_unconsumed_keys(metadata, "content", content, &["role", "parts"]);
+    let parts = content.get("parts").and_then(Value::as_array);
+    for part in parts.into_iter().flatten() {
+        let carries_call = part
+            .as_object()
+            .is_some_and(|obj| obj.get("functionCall").is_some_and(Value::is_object));
+        let modeled = if carries_call {
+            MODELED_CALL_PART_KEYS
+        } else {
+            MODELED_PART_KEYS
+        };
+        record_part(part, modeled, metadata);
+    }
+}
+
+/// `generationConfig`: every key outside [`MAPPED_GENERATION_KEYS`], plus
+/// whatever `thinkingConfig` carries beyond a positive `thinkingBudget`. A
+/// `generationConfig` that is not an object (which the decode ignores) is
+/// recorded whole.
+fn record_generation_config(obj: &Map<String, Value>, metadata: &mut RequestMetadata) {
+    let Some(config) =
+        field(obj, "generationConfig", "generation_config").filter(|value| !value.is_null())
+    else {
+        return;
+    };
+    let Some(config) = config.as_object() else {
+        super::record_unmodeled_input(metadata, "generationConfig", config.clone());
+        return;
+    };
+    super::record_unconsumed_keys(metadata, "generationConfig", config, MAPPED_GENERATION_KEYS);
+    let thinking = field(config, "thinkingConfig", "thinking_config");
+    let Some(thinking) = thinking.filter(|value| !value.is_null()) else {
+        return;
+    };
+    let Some(thinking) = thinking.as_object() else {
+        super::record_unmodeled_input(metadata, "thinkingConfig", thinking.clone());
+        return;
+    };
+    let budget_mapped = thinking
+        .get("thinkingBudget")
+        .or_else(|| thinking.get("thinking_budget"))
+        .and_then(Value::as_i64)
+        .is_some_and(|budget| budget > 0);
+    let consumed: &[&str] = if budget_mapped {
+        &["thinkingBudget"]
+    } else {
+        &[]
+    };
+    super::record_unconsumed_keys(metadata, "thinkingConfig", thinking, consumed);
+}
+
+/// `toolConfig`: keys outside `functionCallingConfig`, and inside it whatever
+/// is not the `mode` (an unrecognized `mode` is recorded whole).
+fn record_tool_config(tool_config: &Value, metadata: &mut RequestMetadata) {
+    let Some(config) = tool_config.as_object() else {
+        super::record_unmodeled_input(metadata, "toolConfig", tool_config.clone());
+        return;
+    };
+    super::record_unconsumed_keys(metadata, "toolConfig", config, &["functionCallingConfig"]);
+    let calling = field(config, "functionCallingConfig", "function_calling_config");
+    match calling.filter(|value| !value.is_null()) {
+        Some(Value::Object(calling)) => {
+            let mode = calling.get("mode").and_then(Value::as_str);
+            let consumed: &[&str] = match mode {
+                Some("AUTO" | "NONE" | "ANY") => &["mode"],
+                _ => &[],
+            };
+            super::record_unconsumed_keys(metadata, "functionCallingConfig", calling, consumed);
+        }
+        Some(other) => {
+            super::record_unmodeled_input(metadata, "functionCallingConfig", other.clone());
+        }
+        None => {}
+    }
+}
+
+/// `systemInstruction`: the decode reads only the `text` of its parts.
+fn record_system_instruction(obj: &Map<String, Value>, metadata: &mut RequestMetadata) {
+    let Some(instruction) =
+        field(obj, "systemInstruction", "system_instruction").filter(|value| !value.is_null())
+    else {
+        return;
+    };
+    let Some(parts) = instruction
+        .as_object()
+        .and_then(|instruction| instruction.get("parts"))
+        .and_then(Value::as_array)
+    else {
+        super::record_unmodeled_input(metadata, "systemInstruction", instruction.clone());
+        return;
+    };
+    for part in parts {
+        record_part(part, &["text"], metadata);
+    }
+}
+
+/// One `parts[]` entry: every key outside `modeled` is unmodeled input, and a
+/// part that is not an object is recorded whole.
+fn record_part(part: &Value, modeled: &[&str], metadata: &mut RequestMetadata) {
+    let Some(obj) = part.as_object() else {
+        super::record_unmodeled_input(metadata, "part", part.clone());
+        return;
+    };
+    super::record_unconsumed_keys(metadata, "part", obj, modeled);
 }
 
 /// Decode the part at `parts[part_index]` of `contents[content_index]`.
@@ -252,7 +467,9 @@ fn decode_tools(tools: Option<&Value>) -> Result<Vec<CoreTool>, ProtocolError> {
         else {
             // googleSearch and codeExecution tools have no function
             // declarations; they stay out of the core list (cross-format
-            // policy names them; same-format passthrough carries them).
+            // policy names them; same-format passthrough carries them, and
+            // `unmodeled_metadata` records them for a cache keying on the
+            // core request).
             let kind = tool
                 .as_object()
                 .and_then(|o| o.keys().next())
@@ -367,7 +584,9 @@ fn decode_generation_config(value: Option<&Value>) -> Result<SamplingOptions, Pr
     {
         // `thinkingBudget` (0 disables, -1 is dynamic); a positive budget
         // maps onto the core thinking hint, which each provider edge
-        // translates with its per-model clamps.
+        // translates with its per-model clamps. A budget of zero or less
+        // leaves no trace here; `record_generation_config` records it as
+        // unmodeled input for a cache keying on the core request.
         let budget = thinking
             .get("thinkingBudget")
             .or_else(|| thinking.get("thinking_budget"))
@@ -396,12 +615,18 @@ fn core_to_finish_reason(reason: &StopReason) -> String {
 
 /// Google documents `promptTokenCount` as the total prompt size including
 /// cached content, with `cachedContentTokenCount` naming the cached subset.
-/// The core's `input_tokens` excludes cache reads (Anthropic wire semantics),
-/// so the cache read is added back here, mirroring the Responses encoder.
-/// Cache-creation tokens have no Gemini wire field and are not reported.
+/// The core's `input_tokens` excludes both cache reads and cache creation
+/// (Anthropic wire semantics), so both are added back here, mirroring the
+/// Responses encoder. Cache-creation tokens are prompt tokens the model
+/// processed but did not read from the cache: they count towards the prompt
+/// total and never towards `cachedContentTokenCount`, which stays the
+/// cache-read count.
 fn encode_usage(usage: &Usage) -> Value {
     let cached = i64::from(usage.cache_read_input_tokens.unwrap_or(0));
-    let prompt = i64::from(usage.input_tokens).saturating_add(cached);
+    let created = i64::from(usage.cache_creation_input_tokens.unwrap_or(0));
+    let prompt = i64::from(usage.input_tokens)
+        .saturating_add(cached)
+        .saturating_add(created);
     let total = prompt.saturating_add(i64::from(usage.output_tokens));
     let mut metadata = Map::new();
     metadata.insert(
@@ -425,6 +650,24 @@ fn encode_usage(usage: &Usage) -> Value {
     Value::Object(metadata)
 }
 
+/// One `functionCall` part. A thought signature the provider issued with the
+/// call rides the part, because a client must replay it with the call on the
+/// next turn.
+fn function_call_part(name: &str, args: &Value, signature: Option<&str>) -> Value {
+    let mut part = serde_json::json!({
+        "functionCall": {"name": name, "args": args},
+    });
+    if let Some(signature) = signature
+        && let Some(obj) = part.as_object_mut()
+    {
+        obj.insert(
+            "thoughtSignature".to_owned(),
+            Value::String(signature.to_owned()),
+        );
+    }
+    part
+}
+
 fn content_parts(content: &[CoreContent]) -> Vec<Value> {
     let mut parts = Vec::new();
     for block in content {
@@ -438,20 +681,7 @@ fn content_parts(content: &[CoreContent]) -> Vec<Value> {
                 input,
                 signature,
                 ..
-            } => {
-                let mut part = serde_json::json!({
-                    "functionCall": {"name": name, "args": input},
-                });
-                if let Some(signature) = signature
-                    && let Some(obj) = part.as_object_mut()
-                {
-                    obj.insert(
-                        "thoughtSignature".to_owned(),
-                        Value::String(signature.clone()),
-                    );
-                }
-                parts.push(part);
-            }
+            } => parts.push(function_call_part(name, input, signature.as_deref())),
             CoreContent::Refusal { text } => parts.push(serde_json::json!({"text": text})),
             other => {
                 tracing::warn!(
@@ -498,6 +728,25 @@ pub fn error_payload(status: u16, message: &str) -> Value {
     })
 }
 
+/// A tool call buffered between its `ToolCallStart` and its `ToolCallStop`.
+struct OpenToolCall {
+    name: String,
+    /// The argument fragments received so far, concatenated.
+    arguments: String,
+    /// The provider signature that arrived on `ToolCallStart`.
+    signature: Option<String>,
+}
+
+impl std::fmt::Debug for OpenToolCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenToolCall")
+            .field("name", &self.name)
+            .field("arguments", &self.arguments)
+            .field("signature", &self.signature.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 /// Stateful encoder that converts [`CoreEvent`] values into Gemini stream
 /// chunks (one `GenerateContentResponse` per event; SSE framing sends each as
 /// one `data:` line).
@@ -505,8 +754,8 @@ pub fn error_payload(status: u16, message: &str) -> Value {
 pub struct StreamEncoder {
     model: Arc<str>,
     /// Open tool calls keyed by core content index: Gemini emits function
-    /// calls as complete parts, so arguments buffer until `ToolCallStop`.
-    open_tool_calls: std::collections::HashMap<usize, (String, String)>,
+    /// calls as complete parts, so the call buffers until `ToolCallStop`.
+    open_tool_calls: std::collections::HashMap<usize, OpenToolCall>,
     pending_usage: Option<Usage>,
     pending_finish: Option<StopReason>,
     finished: bool,
@@ -562,12 +811,24 @@ impl StreamEncoder {
                     None,
                 ));
             }
-            CoreEvent::ToolCallStart { index, name, .. } => {
-                self.open_tool_calls.insert(index, (name, String::new()));
+            CoreEvent::ToolCallStart {
+                index,
+                name,
+                signature,
+                ..
+            } => {
+                self.open_tool_calls.insert(
+                    index,
+                    OpenToolCall {
+                        name,
+                        arguments: String::new(),
+                        signature,
+                    },
+                );
             }
             CoreEvent::ToolCallDelta { index, args_delta } => {
-                if let Some((_, arguments)) = self.open_tool_calls.get_mut(&index) {
-                    arguments.push_str(&args_delta);
+                if let Some(call) = self.open_tool_calls.get_mut(&index) {
+                    call.arguments.push_str(&args_delta);
                 } else {
                     tracing::warn!(
                         core_index = index,
@@ -576,17 +837,15 @@ impl StreamEncoder {
                 }
             }
             CoreEvent::ToolCallStop { index } => {
-                if let Some((name, arguments)) = self.open_tool_calls.remove(&index) {
-                    let args: Value = serde_json::from_str(&arguments).unwrap_or_else(|_| {
+                if let Some(call) = self.open_tool_calls.remove(&index) {
+                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| {
                         tracing::warn!(
-                            arguments = %arguments,
+                            arguments = %call.arguments,
                             "Gemini: malformed buffered tool arguments; sending an empty object"
                         );
                         Value::Object(Map::new())
                     });
-                    let part = serde_json::json!({
-                        "functionCall": {"name": name, "args": args},
-                    });
+                    let part = function_call_part(&call.name, &args, call.signature.as_deref());
                     chunks.push(self.chunk(vec![part], None));
                 }
             }

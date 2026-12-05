@@ -7,11 +7,25 @@ bridge crate (`crates/llm-proxy-bridge`) and adds no logic of its own.
 
 ## Install
 
-Prebuilt wheels install with no Rust toolchain:
+No version of `llm-proxy` is on PyPI yet:
+`.github/workflows/bindings-release.yml` publishes it when a `bindings-v*`
+tag is pushed (a manual run publishes only with `dry_run` turned off), so
+`pip install llm-proxy` cannot resolve until then.
+
+Until then a wheel comes from a `python-wheels` run or from a local build,
+and installs the same way from either, with no Rust toolchain:
 
 ```
-pip install llm_proxy-0.1.0-cp39-abi3-manylinux_2_34_x86_64.whl
+pip install --no-index --find-links <dir> llm-proxy
 ```
+
+`<dir>` is the directory holding the wheel:
+
+- a downloaded `wheels-*` artifact of a `python-wheels` run, which holds
+  the prebuilt wheel of one platform;
+- `dist/` in `bindings/python` after the local build described under
+  Build and test, which needs the Rust toolchain and yields a wheel for
+  the machine it ran on.
 
 Every wheel is built in CI by the `python-wheels` workflow
 (`.github/workflows/python-wheels.yml`): Linux x86_64 manylinux and

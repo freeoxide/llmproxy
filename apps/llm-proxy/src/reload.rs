@@ -87,8 +87,9 @@ impl std::fmt::Display for ReloadReport {
 ///
 /// # Errors
 ///
-/// `anyhow` with a `restart-required:` prefix for refused changes, or the
-/// underlying loader error for broken provider files.
+/// `anyhow` with a `restart-required:` prefix for refused changes, the
+/// underlying loader error for broken provider files, or the rendering error
+/// when the two `[server]` snapshots cannot be compared.
 pub async fn reload_registry(
     state: &AppState,
     config_path: &Path,
@@ -103,7 +104,8 @@ pub async fn reload_registry(
         next.server.bind.set_port(port);
     }
 
-    let restart = llm_proxy_core::restart_required_changes(state.app_config(), &next);
+    let restart = llm_proxy_core::restart_required_changes(state.app_config(), &next)
+        .context("comparing the [server] sections for the reload")?;
     if !restart.is_empty() {
         bail!(
             "restart-required: {} changed ({}); the reload was refused and nothing was \
@@ -301,7 +303,7 @@ mod tests {
 
     use axum::Router;
     use axum::http::StatusCode;
-    use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+    use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
     use llm_proxy_engine::{ClientDialect, ConfigSource, EngineRequest, InboundRequest};
     use llm_proxy_protocol::core::{
         CoreContent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,

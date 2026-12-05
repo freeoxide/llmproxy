@@ -477,6 +477,42 @@ fn clamp_same_format_thinking_budget(
     Ok(())
 }
 
+fn mapped_client_seed(
+    client: &super::client_wire::ClientWireRequest,
+    lossy: bool,
+) -> Result<Option<i64>, ProviderError> {
+    if super::client_wire::field_disposition(
+        client.format,
+        &ProtocolName::new(protocols::GEMINI_GENERATE_CONTENT),
+        "seed",
+    ) != super::client_wire::FieldDisposition::Mapped
+    {
+        return Ok(None);
+    }
+    match client.body.as_object().and_then(|obj| obj.get("seed")) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => match value.as_i64() {
+            Some(seed) => Ok(Some(seed)),
+            None => {
+                if lossy {
+                    tracing::warn!(
+                        field = "seed",
+                        provider = protocols::GEMINI_GENERATE_CONTENT,
+                        "lossy route: dropping non-integer seed with no Gemini equivalent"
+                    );
+                    Ok(None)
+                } else {
+                    Err(ProviderError::InvalidRequest(
+                        "seed must be an integer to map onto generationConfig.seed; \
+                         remove it or enable the route's lossy mode"
+                            .to_owned(),
+                    ))
+                }
+            }
+        },
+    }
+}
+
 impl GeminiAdapter {
     /// Encode a core request into a Gemini GenerateContent request.
     #[expect(
@@ -639,32 +675,7 @@ impl GeminiAdapter {
                 .and_then(|v| i32::try_from(v).ok())
         });
 
-        // `seed` is an OpenAI Chat extra; Gemini carries it verbatim as
-        // generationConfig.seed. A present non-integer value has no mapping:
-        // it is rejected naming the field (dropped with a warning under the
-        // per-route `lossy` opt-in) instead of silently vanishing.
-        let seed = match client.body.as_object().and_then(|obj| obj.get("seed")) {
-            None | Some(serde_json::Value::Null) => None,
-            Some(value) => match value.as_i64() {
-                Some(seed) => Some(seed),
-                None => {
-                    if target.lossy {
-                        tracing::warn!(
-                            field = "seed",
-                            provider = protocols::GEMINI_GENERATE_CONTENT,
-                            "lossy route: dropping non-integer seed with no Gemini equivalent"
-                        );
-                        None
-                    } else {
-                        return Err(ProviderError::InvalidRequest(
-                            "seed must be an integer to map onto generationConfig.seed; \
-                             remove it or enable the route's lossy mode"
-                                .to_owned(),
-                        ));
-                    }
-                }
-            },
-        };
+        let seed = mapped_client_seed(client, target.lossy)?;
 
         // `response_format` maps onto generationConfig.responseMimeType
         // (plus responseJsonSchema for a schema) — structured output is a

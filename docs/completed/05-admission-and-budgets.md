@@ -67,14 +67,22 @@ proposes three different admission models, and this plan replaces them with one.
   answer stored for it earlier. Under failover the ladder re-keys the
   reservation to the member about to serve — the in-flight slot moves and
   the budget reservation is re-priced at that member's rates, refused with
-  402 when the pricier estimate would not fit. With `[storage]`, the day
-  budget and the rpd window are seeded from `requests` rows at startup;
-  rpm/tpm windows start empty, and without `[storage]` everything resets on
-  restart. Settlement charges exactly what the provider billed and refunds a
-  failure before any usage: a stream that fails before commit still charges
-  the cost its buffered prefix already reported, and an earlier failed
-  attempt's billed prefix is superseded — only the latest failed or the
-  serving attempt is charged.
+  402 when the pricier estimate would not fit. No backend decides on a
+  stale count: the in-memory backend re-prices under its lock, Postgres
+  inside the lease's transaction, and Redis by adding the growth to the
+  caller's day reservation first (`INCRBY`), comparing the result with the
+  budget and subtracting the growth again on a refusal, so two concurrent
+  re-keys of one caller cannot both grow into room the budget has for one.
+  With `[storage]`, the day budget and the rpd window are seeded from
+  `requests` rows at startup; rpm/tpm windows start empty, and without
+  `[storage]` everything resets on restart. Settlement charges exactly what
+  the provider billed and refunds a failure before any usage: a stream that
+  fails before commit still charges the cost its buffered prefix already
+  reported, and an earlier failed attempt's billed prefix is superseded —
+  only the latest failed or the serving attempt is charged. A failed
+  request's ledger row carries the usage and cost its settlement charged,
+  so that spend counts in the startup seed and `/usage` lists it on failed
+  rows.
 - Preflight estimates input tokens once (shared with admission) and warns by
   default; enforce mode rejects only past the configured margin.
 - `llm-proxy pricing-sync` writes per-token pricing from models.dev into

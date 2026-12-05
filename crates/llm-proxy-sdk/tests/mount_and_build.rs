@@ -15,7 +15,17 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 #[cfg(feature = "server")]
 use axum::routing::get;
-use llm_proxy_sdk::prelude::*;
+#[cfg(feature = "server")]
+use llm_proxy_sdk::server::{AppState, BuildInfo, build_router};
+#[cfg(feature = "server")]
+use llm_proxy_sdk::transport;
+use llm_proxy_sdk::{
+    ProxyBuilder,
+    adapters::{self, ClientWireFormat, ClientWireRequest},
+    core,
+    engine::{self, ClientDialect, EngineError, EngineRequest},
+    protocol,
+};
 #[cfg(feature = "server")]
 use tower::ServiceExt;
 
@@ -210,10 +220,10 @@ impl adapters::ProviderAdapter for SdkEchoAdapter {
         _core: &protocol::core::CoreRequest,
         target: &adapters::ProviderAdapterTarget,
         _client: &ClientWireRequest,
-    ) -> Result<adapters::request::ProxyRequest, adapters::ProviderError> {
-        Ok(adapters::request::ProxyRequest {
+    ) -> Result<adapters::ProxyRequest, adapters::ProviderError> {
+        Ok(adapters::ProxyRequest {
             url: target.endpoint.clone(),
-            auth: adapters::request::AuthHeaders {
+            auth: adapters::AuthHeaders {
                 style: target.auth_style,
                 api_key: target.api_key.clone(),
             },

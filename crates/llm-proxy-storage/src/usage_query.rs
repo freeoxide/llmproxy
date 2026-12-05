@@ -148,12 +148,17 @@ pub struct RequestRow {
     pub caller: Option<String>,
     /// Provider name from the URL.
     pub provider: Option<String>,
-    /// Endpoint family (`chat_completions`, `messages`, `responses`,
-    /// `generate_content`, `embeddings`, `rerank`, `audio_transcriptions`,
-    /// `audio_speech`, `images_generations`, `files`, `batches`).
+    /// Endpoint family: a provider route kind (`chat_completions`,
+    /// `messages`, `responses`, `generate_content`, `embeddings`, `rerank`,
+    /// `audio_transcriptions`, `audio_speech`, `images_generations`,
+    /// `files`, `batches`), the token-count route (`count_tokens`) or a
+    /// gateway tool call (`mcp`).
     pub route_kind: Option<String>,
     /// Client dialect (`openai_chat`, `anthropic`, `openai_responses`,
-    /// `gemini`, `ollama`).
+    /// `gemini`, `ollama`). A non-chat family request records its family
+    /// name here as well as in `route_kind` (`embeddings`, `rerank`,
+    /// `audio_transcriptions`, `audio_speech`, `images_generations`,
+    /// `files`, `batches`), and a gateway tool call records `mcp`.
     pub client_protocol: Option<String>,
     /// Whether the request asked for a stream.
     pub streaming: Option<bool>,
@@ -249,7 +254,9 @@ pub struct CallerDaySpend {
 /// Per-caller day-window spend over `requests` rows from `since_unix_ms`
 /// (00:00 UTC of the day being seeded). Costs are summed in Rust as exact
 /// decimals, never a SQL float; a cache hit is neither a paid request nor
-/// spend. Rows without a caller group under `None`.
+/// spend. A failed row contributes the cost its settlement charged, so a
+/// request that failed after the provider billed it still spends against
+/// the budget after a restart. Rows without a caller group under `None`.
 ///
 /// # Errors
 ///
@@ -503,13 +510,14 @@ fn sum_costs_by_group(
 
 fn cost_totals_from(sums: [rust_decimal::Decimal; 6]) -> CostTotals {
     let show = |d: rust_decimal::Decimal| d.normalize().to_string();
+    let [input, output, cache_read, cache_creation, reasoning, total] = sums;
     CostTotals {
-        input: show(sums[0]),
-        output: show(sums[1]),
-        cache_read: show(sums[2]),
-        cache_creation: show(sums[3]),
-        reasoning: show(sums[4]),
-        total: show(sums[5]),
+        input: show(input),
+        output: show(output),
+        cache_read: show(cache_read),
+        cache_creation: show(cache_creation),
+        reasoning: show(reasoning),
+        total: show(total),
     }
 }
 

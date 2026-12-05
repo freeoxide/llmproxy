@@ -6,7 +6,7 @@ pub(crate) const CHARS_PER_TOKEN: usize = 4;
 
 /// Token-counting backend.
 ///
-/// `Debug` is required so that [`super::Counter`] (which may hold
+/// `Debug` is required so that [`Counter`](crate::Counter) (which may hold
 /// `Arc<TiktokenTokenizer>`) can be formatted.
 pub trait Tokenizer: Send + Sync + std::fmt::Debug {
     /// Count tokens in a single text string.

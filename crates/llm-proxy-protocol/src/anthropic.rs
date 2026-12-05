@@ -55,9 +55,9 @@ pub struct MessageRequest {
 }
 
 impl MessageRequest {
-    /// Extracts the system prompt text from the `system` field, which may be
-    /// a plain string or an array of [`SystemContentBlock`]s; array text blocks
-    /// are joined with `\n`, and anything unparseable falls back to raw JSON.
+    /// Extracts the system prompt text from the `system` field: a plain string is returned
+    /// as-is, and an array of [`SystemContentBlock`]s yields its text blocks joined with
+    /// `\n` when it has any. Everything else, including an unparseable block, is raw JSON.
     #[must_use]
     pub fn system_text(&self) -> String {
         let Some(value) = &self.system else {
@@ -67,14 +67,13 @@ impl MessageRequest {
             return s.to_owned();
         }
         if let Some(arr) = value.as_array() {
-            let parts: Vec<String> = arr
-                .iter()
-                .filter_map(|item| serde_json::from_value::<SystemContentBlock>(item.clone()).ok())
-                .filter(|block| block.r#type == "text")
-                .filter_map(|block| block.text)
-                .collect();
-            if !parts.is_empty() {
-                return parts.join("\n");
+            match system_block_texts(arr) {
+                Ok(parts) if !parts.is_empty() => return parts.join("\n"),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "Anthropic: system block could not be parsed; returning the raw system JSON"
+                ),
             }
         }
         value.to_string()
@@ -101,6 +100,19 @@ impl MessageRequest {
         }
         Ok(())
     }
+}
+
+fn system_block_texts(arr: &[serde_json::Value]) -> Result<Vec<String>, serde_json::Error> {
+    let mut parts = Vec::new();
+    for item in arr {
+        let block = serde_json::from_value::<SystemContentBlock>(item.clone())?;
+        if block.r#type == "text"
+            && let Some(text) = block.text
+        {
+            parts.push(text);
+        }
+    }
+    Ok(parts)
 }
 
 /// A content block inside the `system` array. Unknown fields are tolerated

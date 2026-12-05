@@ -122,8 +122,8 @@ async fn probe_member(inner: &Arc<EngineInner>, member: &str) -> Result<(), Engi
         .await?;
 
     let core = probe_request(&model, &target.upstream_model);
-    let wire = llm_proxy_adapters::client_wire::ClientWireRequest::new(
-        llm_proxy_adapters::client_wire::ClientWireFormat::AnthropicMessages,
+    let wire = llm_proxy_adapters::ClientWireRequest::new(
+        llm_proxy_adapters::ClientWireFormat::AnthropicMessages,
         serde_json::json!({}),
     );
     let request = adapter

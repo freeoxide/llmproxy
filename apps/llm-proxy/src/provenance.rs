@@ -8,8 +8,10 @@
 //!
 //! Only operator-facing settings are reported: no secrets (client verifiers,
 //! the admin token, provider keys) ever appear. Provider files are out of
-//! scope: they carry no layering.
+//! scope: no CLI override reaches them, and this report does not attribute
+//! their `${VAR}` references or defaults.
 
+use anyhow::Context;
 use llm_proxy_core::AppConfig;
 
 /// Where one resolved setting came from.
@@ -102,13 +104,21 @@ fn humantime(duration: std::time::Duration) -> String {
 /// `raw_toml` is the file text *before* interpolation (so `${VAR}` references
 /// are still visible); `config` is the parsed, interpolated result (so the
 /// values shown are the resolved ones).
-#[must_use]
+///
+/// # Errors
+///
+/// When `raw_toml` is not itself valid TOML, so no setting can be placed in
+/// a layer. An unquoted `${VAR}` placeholder is the usual cause: the text
+/// only becomes valid TOML once interpolated.
 pub fn provenance_report(
     raw_toml: &str,
     config: &AppConfig,
     env: &RuntimeEnvOverrides,
-) -> Vec<SettingProvenance> {
-    let table = raw_toml.parse::<toml::Table>().unwrap_or_default();
+) -> anyhow::Result<Vec<SettingProvenance>> {
+    let table = raw_toml.parse::<toml::Table>().context(
+        "the config file text before `${VAR}` interpolation is not valid TOML, so no setting \
+         can be attributed to a layer",
+    )?;
     let mut rows = server_rows(&table, &config.server, env);
     rows.extend(metrics_rows(&table, &config.server));
     rows.extend(feature_rows(&table, &config.server));
@@ -120,7 +130,7 @@ pub fn provenance_report(
             Provenance::Env("RUST_LOG_FORMAT".to_owned()),
         ));
     }
-    rows
+    Ok(rows)
 }
 
 /// The `[server]` settings.
@@ -223,7 +233,7 @@ fn metrics_rows(
             "server.metrics.otlp.endpoint",
             server.metrics.otlp.as_ref().map_or_else(
                 || "disabled".to_owned(),
-                |otlp| llm_proxy_core::provider_config::endpoint_for_display(&otlp.endpoint),
+                |otlp| llm_proxy_core::endpoint_for_display(&otlp.endpoint),
             ),
             source_of(table, &["server", "metrics", "otlp", "endpoint"]),
         ),
@@ -463,7 +473,8 @@ hot_reload = false
 server_name = "t"
 "#;
         let config = config_from(raw);
-        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default());
+        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default())
+            .expect("the report is built");
         let rate = find(&rows, "server.rate_limit_rpm");
         assert_eq!(rate.source, Provenance::Default);
         assert_eq!(rate.value, "100", "the resolved default value is shown");
@@ -482,7 +493,8 @@ server_name = "t"
 rate_limit_rpm = 42
 "#;
         let config = config_from(raw);
-        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default());
+        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default())
+            .expect("the report is built");
         let rate = find(&rows, "server.rate_limit_rpm");
         assert_eq!(rate.source, Provenance::Config);
         assert_eq!(rate.value, "42");
@@ -505,7 +517,8 @@ hot_reload = false
 server_name = "${PROV_TEST_NAME}"
 "#;
         let config = config_from(&raw.replace("${PROV_TEST_NAME}", "resolved-name"));
-        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default());
+        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default())
+            .expect("the report is built");
         let name = find(&rows, "server.server_name");
         assert_eq!(
             name.source,
@@ -529,7 +542,7 @@ server_name = "t"
         let env = RuntimeEnvOverrides {
             rust_log_format: Some("plain".to_owned()),
         };
-        let rows = provenance_report(raw, &config, &env);
+        let rows = provenance_report(raw, &config, &env).expect("the report is built");
         let format = find(&rows, "server.log_format");
         assert_eq!(
             format.source,
@@ -558,7 +571,8 @@ token = "admin-token-value"
 path = "usage.db"
 "#;
         let config = config_from(raw);
-        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default());
+        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default())
+            .expect("the report is built");
         let rendered = rows
             .iter()
             .map(|row| format!("{} = {} [{}]", row.setting, row.value, row.source))
@@ -625,7 +639,8 @@ max_rows = 1000
 prune_interval = "2h"
 "#;
         let config = config_from(raw);
-        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default());
+        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default())
+            .expect("the report is built");
 
         let cases = [
             ("server.preflight.margin_tokens", "128"),
@@ -677,7 +692,8 @@ hot_reload = false
 server_name = "t"
 "#;
         let config = config_from(raw);
-        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default());
+        let rows = provenance_report(raw, &config, &RuntimeEnvOverrides::default())
+            .expect("the report is built");
         for setting in [
             "server.preflight.margin_tokens",
             "server.cache.ttl",

@@ -552,8 +552,9 @@ async fn provider_header_does_not_select_the_provider() {
 }
 
 /// Building the app state and serving health plus one completion never calls
-/// discovery when catalog enforcement is off (fix-brief R-18): only
-/// `/models?refresh=live` may fetch the model list.
+/// discovery when catalog enforcement is off (fix-brief R-18): only a model
+/// listing that carries `refresh=live` may fetch the model list, whether it
+/// is `/v1/models` (the one sent here) or the Ollama `/api/tags`.
 #[tokio::test]
 async fn building_state_never_calls_discovery() {
     let chat = spawn_counting_upstream().await;

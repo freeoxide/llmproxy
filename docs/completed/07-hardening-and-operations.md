@@ -65,7 +65,7 @@ All eleven steps landed, each with regression tests:
    literals and `localhost` exempt); `validate` and startup share the check.
 3. The `/usage` router layers `Cache-Control: no-store` (overriding) and
    `Pragma: no-cache` on every response, the 401 refusal included.
-4. `llm-proxy-core::self_loop` — every provider upstream request (chat,
+4. `self_loop` in `llm-proxy-core` — every provider upstream request (chat,
    discovery) carries `x-llm-proxy-hop: 1`; any request arriving with it is
    answered `508 Loop Detected`; startup and `validate` resolve every
    adapter and discovery endpoint (DNS included) and refuse those landing
@@ -73,9 +73,11 @@ All eleven steps landed, each with regression tests:
 5. `LogFormat::effective` + config-before-subscriber init in `cmd_serve`:
    `server.log_format` is honoured, `RUST_LOG_FORMAT` still wins — verified
    against the real binary.
-6. `llm_proxy_app::provenance` — `validate` prints every resolved setting
-   with its layer (config / default / env) under one stated precedence,
-   CLI > env > config file > default. Secrets never appear.
+6. `llm_proxy_app::provenance` — `validate` prints each resolved setting
+   of the main config with its layer (config / default / env) under one
+   stated precedence, CLI > env > config file > default. The CLI layer does
+   not appear (`validate` has no overrides), and provider files are not
+   covered. Secrets never appear.
 7. `Snapshot::to_prometheus_text` + a token-gated `/metrics` route: on the
    `admin-ui` dedicated admin listener (no `[storage]` needed), and on the
    `/usage` surface (dedicated or `admin_on_main_listener`) when

@@ -11,11 +11,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use llm_proxy_adapters::ProviderAdapterRegistry;
-use llm_proxy_adapters::request::{AuthHeaders, ProxyRequest};
-use llm_proxy_core::{
-    AppConfig, ProviderConfig, ProviderRouteKind, provider_config::endpoint_for_display,
-};
+use llm_proxy_adapters::{AuthHeaders, ProviderAdapterRegistry, ProxyRequest};
+use llm_proxy_core::{AppConfig, ProviderConfig, ProviderRouteKind, endpoint_for_display};
 use tokio::net::TcpStream as TokioTcpStream;
 
 use crate::paths::resolve_config;

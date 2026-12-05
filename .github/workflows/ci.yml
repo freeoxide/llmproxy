@@ -120,7 +120,7 @@ jobs:
             exit 1
           fi
 
-      - name: Core builds without tiktoken-rs and adapters never see it
+      - name: Core builds without tiktoken-rs; adapters and transport never see it
         run: |
           cargo build -p llm-proxy-core --no-default-features --locked
           if cargo tree -p llm-proxy-core --no-default-features -e normal --locked | grep -q tiktoken-rs; then
@@ -129,6 +129,10 @@ jobs:
           fi
           if cargo tree -p llm-proxy-adapters -e normal --locked | grep -q tiktoken-rs; then
             echo "llm-proxy-adapters depends on tiktoken-rs"
+            exit 1
+          fi
+          if cargo tree -p llm-proxy-transport -e normal --locked | grep -q tiktoken-rs; then
+            echo "llm-proxy-transport depends on tiktoken-rs"
             exit 1
           fi
 

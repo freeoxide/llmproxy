@@ -6,10 +6,13 @@
 //! - **Caller-scoped keys.** Entries bucket by `(caller, provider,
 //!   model, shape)`; one caller's cached response is never served to
 //!   another, and only requests of the same shape — route kind, tool
-//!   definitions, tool choice, sampling parameters, provider hints and
-//!   message roles — share a bucket. A request carrying any non-text
-//!   content (an image, document, audio, a tool use or result) is never
-//!   cached and never served.
+//!   definitions, tool choice, sampling parameters, provider hints,
+//!   message roles, and a digest of the client input the normalized request
+//!   carries but does not interpret (unknown request fields, and the
+//!   unmodeled input client decoders record: a server tool, a thinking
+//!   budget of zero) — share a bucket. A request carrying any non-text
+//!   content the core represents (an image, document, audio, a tool use or
+//!   result, an opaque block) is never cached and never served.
 //! - **Data policy.** The cache stores prompt embeddings and complete
 //!   responses per caller for the configured TTL, bounded to
 //!   `max_entries` per caller — see `docs/data-class-policy.md`. Nothing
@@ -33,6 +36,8 @@ mod store;
 
 pub use embedder::{EmbedError, Embedder, Embedding, NgramEmbedder, cosine_similarity};
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -101,14 +106,16 @@ impl SemanticCache {
     }
 
     /// The request shape a bucket is keyed on: route kind, tool
-    /// definitions, tool choice, sampling parameters, provider hints and
-    /// message roles — everything besides the embedded text that changes
-    /// what a response means. `None` when the request can never be
-    /// cached: any non-text system or message content (an image, a
-    /// document, audio, a tool use or result) cannot be embedded as text,
-    /// and keeping the original data in memory would break the data
-    /// policy. This is JSON of tool schemas and sampling numbers, not
-    /// prompt text, so it lives in the bucket key only.
+    /// definitions, tool choice, sampling parameters, provider hints,
+    /// message roles and a digest of the client input the normalized
+    /// request carries but does not interpret — everything besides the
+    /// embedded text that changes what a response means. `None` when the
+    /// request can never be cached: any non-text system or message content
+    /// (an image, a document, audio, a tool use or result, an opaque block
+    /// the client decoder could not model) cannot be embedded as text, and
+    /// keeping the original data in memory would break the data policy. This
+    /// is JSON of tool schemas and sampling numbers, not prompt text, so it
+    /// lives in the bucket key only.
     fn shape(key: &CacheKey<'_>) -> Option<String> {
         let all_text = key
             .request
@@ -137,9 +144,22 @@ impl SemanticCache {
             &key.request.sampling,
             &key.request.provider_hints,
             roles,
+            extras_digest(&key.request.metadata.raw),
         ))
         .ok()
     }
+}
+
+/// A digest of `metadata.raw`: the client fields the normalized request
+/// carries without interpreting (unknown top-level request fields, and the
+/// unmodeled input client decoders record there, such as a server tool or a
+/// `thinkingBudget` of zero). Two requests that differ in any of them are
+/// different shapes; only the digest, never the fields, joins the bucket
+/// key, so no client data beyond the embedding is retained.
+fn extras_digest(raw: &serde_json::Map<String, serde_json::Value>) -> String {
+    let mut hasher = DefaultHasher::new();
+    raw.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 #[async_trait]

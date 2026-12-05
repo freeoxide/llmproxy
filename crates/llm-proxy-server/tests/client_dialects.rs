@@ -1052,9 +1052,10 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let value: Value = serde_json::from_str(&body_text(response).await).expect("json response");
         let usage = &value["usage"];
-        // The core's input_tokens excludes cache reads (Anthropic wire
-        // semantics); the Responses wire includes the cached subset.
-        assert_eq!(usage["input_tokens"], 29);
+        // The core's input_tokens excludes cache reads and cache creation
+        // (Anthropic wire semantics); the Responses wire reports the whole
+        // prompt: 21 plain + 8 cache read + 4 cache creation.
+        assert_eq!(usage["input_tokens"], 33);
         assert_eq!(usage["output_tokens"], 6);
         assert_eq!(usage["input_tokens_details"]["cached_tokens"], 8);
         // The details objects must exist even at zero (the Codex break).
@@ -1093,11 +1094,11 @@ mod tests {
         // Google documents `promptTokenCount` as the total prompt size
         // including cached content, with `cachedContentTokenCount` as the
         // cached subset; the fake upstream reports 21 evaluated + 8 cache
-        // read, so the prompt total is 29.
-        assert_eq!(value["usageMetadata"]["promptTokenCount"], 29);
+        // read + 4 cache creation, so the prompt total is 33.
+        assert_eq!(value["usageMetadata"]["promptTokenCount"], 33);
         assert_eq!(value["usageMetadata"]["cachedContentTokenCount"], 8);
         assert_eq!(value["usageMetadata"]["candidatesTokenCount"], 6);
-        assert_eq!(value["usageMetadata"]["totalTokenCount"], 35);
+        assert_eq!(value["usageMetadata"]["totalTokenCount"], 39);
     }
 
     /// The streamed terminal chunk carries the same cache-inclusive prompt
