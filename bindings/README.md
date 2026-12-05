@@ -37,11 +37,15 @@ manual `workflow_dispatch` run is a dry run unless its `dry_run` input is
 turned off. Until then, each package has to be installed from a local build
 or a CI artifact; the package READMEs describe both.
 
-After each publish, `npm install --package-lock-only` is run in
-`bindings/node` and the regenerated `package-lock.json` is committed: once
-the `@freeoxide/llm-proxy-<platform>` packages are on npm, `npm ci` there
-exits 1 until the lockfile lists them at their published versions
-(`Missing: ... from lock file` while they are absent from it), and passes
-while they are still unpublished. Until then the `npm ci` steps of
+The `versions` job of `.github/workflows/bindings-release.yml` also requires
+the `optionalDependencies` pins in `bindings/node/package.json` to equal the
+release version and the pinned names to be exactly the platform packages
+under `bindings/node/npm/`. After each publish, `npm install
+--package-lock-only` is run in `bindings/node` and the regenerated
+`package-lock.json` is committed: once the `@freeoxide/llm-proxy-<platform>`
+packages are on npm, `npm ci` there exits 1 until the lockfile lists them at
+their published versions (`Missing: ... from lock file` while they are absent
+from it), and passes while they are still unpublished. Until the regenerated
+lockfile is committed, the `npm ci` steps of
 `.github/workflows/node-binaries.yml` (build and test jobs) and
 `.github/workflows/bindings-release.yml` (`publish-npm` job) fail.

@@ -120,7 +120,14 @@ the engine and add no logic of their own, so they start once its API has stopped
   requires the main Node package's `optionalDependencies` pins to match the
   release version, and the pinned names to be exactly the platform packages
   under `bindings/node/npm/`. A `workflow_dispatch` run is a dry run unless
-  its `dry_run` input is turned off. Before the first release neither
+  its `dry_run` input is turned off. After each publish, `npm install
+  --package-lock-only` is run in `bindings/node` and the regenerated
+  `package-lock.json` is committed: once the platform packages are on npm,
+  `npm ci` there exits 1 until the lockfile lists them at their published
+  versions, and passes while they are still unpublished. Until the
+  regenerated lockfile is committed, the `npm ci` steps of
+  `.github/workflows/node-binaries.yml` (build and test jobs) and of this
+  workflow's `publish-npm` job fail. Before the first release neither
   package resolves from its registry, and the package READMEs give the
   install from a CI artifact or a local build.
 - **Shared tests (step 4).** `bindings/shared/cases.json` holds the shared
