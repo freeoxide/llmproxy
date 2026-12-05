@@ -433,9 +433,15 @@ fn upsert_response_failed(
             e.usage.as_ref().map(|usage| usage.input_tokens),
             e.usage.as_ref().map(|usage| usage.output_tokens),
             e.usage.as_ref().and_then(|usage| usage.reasoning_tokens),
-            e.usage.as_ref().and_then(|usage| usage.cache_read_input_tokens),
-            e.usage.as_ref().and_then(|usage| usage.cache_creation_input_tokens),
-            e.usage.as_ref().map(|usage| provenance_label(&usage.provenance)),
+            e.usage
+                .as_ref()
+                .and_then(|usage| usage.cache_read_input_tokens),
+            e.usage
+                .as_ref()
+                .and_then(|usage| usage.cache_creation_input_tokens),
+            e.usage
+                .as_ref()
+                .map(|usage| provenance_label(&usage.provenance)),
             e.cost.as_ref().map(|c| c.input.to_string()),
             e.cost.as_ref().map(|c| c.output.to_string()),
             e.cost.as_ref().map(|c| c.cache_creation.to_string()),

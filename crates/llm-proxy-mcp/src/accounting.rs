@@ -22,9 +22,8 @@ pub(crate) struct ToolCall<'a> {
 /// the proxy's side, not a client mistake, so it surfaces as an internal
 /// error instead of hashing an empty body.
 fn encode_arguments(params: &serde_json::Value) -> Result<Vec<u8>, EngineError> {
-    serde_json::to_vec(params).map_err(|error| {
-        EngineError::Internal(format!("serializing tool arguments: {error}"))
-    })
+    serde_json::to_vec(params)
+        .map_err(|error| EngineError::Internal(format!("serializing tool arguments: {error}")))
 }
 
 /// Reserves admission for one tool call. `Ok(None)` means the configured

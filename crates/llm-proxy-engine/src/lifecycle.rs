@@ -3051,7 +3051,10 @@ fn signal_pre_stream_error(
                 error,
                 billed: billed.clone(),
             };
-            if tx.send(FirstByteResult::PreStreamError(Box::new(failure))).is_err() {
+            if tx
+                .send(FirstByteResult::PreStreamError(Box::new(failure)))
+                .is_err()
+            {
                 record_client_cancelled_no_ctx(inner, &stream.ladder.request_id, billed);
             }
         }

@@ -35,7 +35,7 @@ pub use provider_config::{
     AppConfig, AuthConfig, AuthMode, AuthStyle, BareV1Config, ClientKeySpec, ConfigValidationError,
     DEFAULT_MAX_BODY_BYTES, EndpointFamilyConfig, IdempotencyConfig, KeyBudgetConfig,
     KeyWindowLimits, LogFormat, MAX_PROVIDER_NAME_LEN, McpGatewayConfig, McpUpstreamConfig,
-    MetricsConfig, ModelId, ModelPricing, NEVER_FORWARDED_HEADERS, NEVER_FORWARDED_HEADER_PREFIXES,
+    MetricsConfig, ModelId, ModelPricing, NEVER_FORWARDED_HEADER_PREFIXES, NEVER_FORWARDED_HEADERS,
     OtlpMetricsConfig, PoolConfig, PoolFile, PoolHealthConfig, PreflightConfig, PreflightMode,
     PricingSyncConfig, PromptCacheConfig, ProviderAdapterConfig, ProviderCatalogConfig,
     ProviderCatalogMode, ProviderConcurrencyConfig, ProviderConfig, ProviderDiscoveryConfig,

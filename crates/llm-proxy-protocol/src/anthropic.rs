@@ -106,7 +106,9 @@ fn system_block_texts(arr: &[serde_json::Value]) -> Result<Vec<String>, serde_js
     let mut parts = Vec::new();
     for item in arr {
         let block = serde_json::from_value::<SystemContentBlock>(item.clone())?;
-        if block.r#type == "text" && let Some(text) = block.text {
+        if block.r#type == "text"
+            && let Some(text) = block.text
+        {
             parts.push(text);
         }
     }
