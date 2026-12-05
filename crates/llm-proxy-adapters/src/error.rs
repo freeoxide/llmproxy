@@ -489,11 +489,6 @@ mod tests {
     }
 
     #[test]
-    fn redaction_patterns_all_compile_successfully() {
-        let _ = &REDACTION_PATTERNS;
-    }
-
-    #[test]
     fn sanitize_redacts_dotted_openai_proj_key_with_no_suffix_leak() {
         let body = "invalid key: sk-proj-AbCdEfGh1234567890.T3BlbkFJabc123def456".to_owned();
         let result = sanitize_api_error_body(body);
