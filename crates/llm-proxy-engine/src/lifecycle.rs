@@ -168,7 +168,7 @@ pub(crate) fn emit_request_received(inner: &EngineInner, req: &EngineRequest, st
     clippy::too_many_arguments,
     reason = "one failure row's facts plus what it was billed; a params struct would repeat the row's own field list"
 )]
-pub(crate) fn emit_response_failed(
+fn emit_response_failed(
     inner: &EngineInner,
     request_id: &str,
     provider: Option<&str>,
@@ -2585,7 +2585,7 @@ async fn commit_and_stream(
     // The head's usage is captured before the guards see it: a rejected
     // prefix was still billed by the provider, so its settlement charges
     // what was reported (plan 05 step 6).
-    for core_event in head.iter() {
+    for core_event in &head {
         capture_lifecycle(&mut committed.ctx, core_event);
     }
     if let Some(error) = vet_prefix(inner, &head).await {

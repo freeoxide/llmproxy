@@ -113,11 +113,12 @@ pub(crate) fn record_unconsumed_keys(
 /// Whether two wire keys name one field: equal ignoring case and `_`, so
 /// `function_declarations` matches `functionDeclarations`.
 fn same_wire_key(left: &str, right: &str) -> bool {
-    let letters = |key: &str| {
+    fn letters(key: &str) -> impl Iterator<Item = u8> + '_ {
         key.bytes()
             .filter(|byte| *byte != b'_')
             .map(|byte| byte.to_ascii_lowercase())
-    };
+    }
+
     letters(left).eq(letters(right))
 }
 

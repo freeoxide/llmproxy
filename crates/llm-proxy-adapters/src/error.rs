@@ -248,7 +248,7 @@ fn redact(body: &str, rule: &RedactionRule) -> String {
 }
 
 pub(crate) fn sanitize_api_error_body(mut body: String) -> String {
-    for rule in REDACTION_PATTERNS.iter() {
+    for rule in &REDACTION_PATTERNS {
         body = redact(&body, rule);
     }
 
