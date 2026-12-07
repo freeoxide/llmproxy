@@ -721,7 +721,9 @@ fn prepare_body(
             );
         }
     }
-    let encoded = serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec());
+    let encoded = serde_json::to_vec(&value).map_err(|error| {
+        RouteError::Internal(format!("encoding the model-aliased request body: {error}"))
+    })?;
     Ok((requested, encoded, Some("application/json".to_owned())))
 }
 
