@@ -371,7 +371,7 @@ async fn usage_requests_page(
     // label an app chose, not a key.
     let source = match source_param(params.get("source").map(String::as_str)) {
         Ok(source) => source,
-        Err(error) => return action_error(error),
+        Err(error) => return Err(error),
     };
     reader
         .requests(RequestFilter {

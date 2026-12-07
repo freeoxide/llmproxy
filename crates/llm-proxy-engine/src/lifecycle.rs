@@ -1225,7 +1225,10 @@ pub(crate) async fn execute(
     let mut req = req;
     let outcome = match run_request_guards(&inner, &mut req).await {
         Ok(()) => run_once(&inner, &req).await,
-        Err(refusal) => Err(refuse_after_reservation(&inner, &req, refusal, false).await),
+        Err(refusal) => Err(LadderFailure {
+            billed: Box::default(),
+            error: refuse_after_reservation(&inner, &req, refusal, false).await,
+        }),
     };
     match outcome {
         Ok(response) => Ok(response),
@@ -2069,6 +2072,7 @@ pub(crate) async fn execute_stream(
             Some(&req.core.model),
             &error,
             start,
+            &Billed::default(),
         );
         return Err(error);
     }
