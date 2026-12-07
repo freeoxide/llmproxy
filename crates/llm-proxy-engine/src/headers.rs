@@ -15,7 +15,7 @@ pub fn select_forwarded_headers(
     let mut selected = HashMap::new();
     for name in allowlist {
         let lower = name.to_ascii_lowercase();
-        if llm_proxy_core::provider_config::is_never_forwarded_header(&lower) {
+        if llm_proxy_core::is_never_forwarded_header(&lower) {
             if headers.contains_key(&lower) {
                 tracing::warn!(
                     header = %lower,
@@ -103,8 +103,7 @@ mod tests {
 
     #[test]
     fn select_forwarded_headers_enforces_the_shared_never_forwarded_set() {
-        let mut names: Vec<&str> =
-            llm_proxy_core::provider_config::NEVER_FORWARDED_HEADERS.to_vec();
+        let mut names: Vec<&str> = llm_proxy_core::NEVER_FORWARDED_HEADERS.to_vec();
         names.extend([
             "sec-fetch-mode",
             "access-control-allow-origin",

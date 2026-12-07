@@ -146,6 +146,17 @@ impl PostgresStore {
 
     /// Creates the replica tables and indexes if they do not exist.
     ///
+    /// The DDL runs only while a relation it declares is missing, as checked
+    /// under the lock: `CREATE INDEX IF NOT EXISTS` locks its table in
+    /// `SHARE` mode even when the index is there, waiting for every write in
+    /// flight and blocking the next ones, and the batch takes those locks
+    /// minutes, days, leases — the reverse of the settlement write (leases,
+    /// minutes, days). Overlapping, the two deadlock and Postgres aborts one
+    /// of them; a settlement it aborts drops that refund until the purge.
+    /// Against an initialised database this takes no table lock, so a
+    /// replica starting beside running ones disturbs none of their
+    /// admissions.
+    ///
     /// Schema creation is serialized across every process sharing the
     /// database with a transaction-scoped advisory lock: Postgres's
     /// `CREATE TABLE IF NOT EXISTS` checks the catalog and inserts
@@ -159,7 +170,7 @@ impl PostgresStore {
     ///
     /// # Errors
     ///
-    /// [`PostgresStoreError::Schema`] when the DDL fails.
+    /// [`PostgresStoreError::Schema`] when the check or the DDL fails.
     pub async fn ensure_schema(&self) -> Result<(), PostgresStoreError> {
         let mut client = self.connection().await?;
         let tx = client
@@ -169,9 +180,14 @@ impl PostgresStore {
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SCHEMA_LOCK_KEY])
             .await
             .map_err(PostgresStoreError::Schema)?;
-        tx.batch_execute(SCHEMA_SQL)
+        if !schema_is_complete(&tx)
             .await
-            .map_err(PostgresStoreError::Schema)?;
+            .map_err(PostgresStoreError::Schema)?
+        {
+            tx.batch_execute(SCHEMA_SQL)
+                .await
+                .map_err(PostgresStoreError::Schema)?;
+        }
         tx.commit().await.map_err(PostgresStoreError::Schema)?;
         Ok(())
     }
@@ -275,6 +291,23 @@ impl PostgresStore {
             .await?;
         Ok(total.saturating_add(rows))
     }
+}
+
+/// Whether every relation [`SCHEMA_SQL`] declares already exists, resolved
+/// on this connection's search path. With nothing declared it answers
+/// `false`, so the DDL runs rather than being skipped for an empty list.
+async fn schema_is_complete(
+    tx: &tokio_postgres::Transaction<'_>,
+) -> Result<bool, tokio_postgres::Error> {
+    let names: Vec<String> = schema::relations().map(str::to_owned).collect();
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let row = tx
+        .query_one(schema::MISSING_RELATIONS_SQL, &[&names])
+        .await?;
+    let missing: i64 = row.try_get(0)?;
+    Ok(missing == 0)
 }
 
 type PgDate = tokio_postgres::types::Date<time::Date>;

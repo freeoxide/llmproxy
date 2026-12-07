@@ -200,31 +200,72 @@ impl Cooldowns for PostgresCooldowns {
 
     async fn provider_remaining(&self, provider: &str, now: OffsetDateTime) -> Option<Duration> {
         let sql = "SELECT until FROM cooldowns WHERE scope = $1 AND until > $2";
-        let client = self.store.connection().await.ok()?;
-        let row = client
+        let client = match self.store.connection().await {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    %provider,
+                    "opening a Postgres connection failed; treating member as not cooling"
+                );
+                return None;
+            }
+        };
+        let row = match client
             .query_opt(
                 sql,
                 &[&provider_scope(provider) as &(dyn ToSql + Sync), &now],
             )
             .await
-            .ok()??;
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return None,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    %provider,
+                    "reading a provider cooldown from Postgres failed; treating as not cooling"
+                );
+                return None;
+            }
+        };
         let until: OffsetDateTime = row.get(0);
         let millis = (until - now).whole_milliseconds().max(0);
         (millis > 0).then(|| Duration::from_millis(u64::try_from(millis).unwrap_or(0)))
     }
 
     async fn soonest_reset(&self, providers: &[&str], now: OffsetDateTime) -> Option<Duration> {
-        let client = self.store.connection().await.ok()?;
+        let client = match self.store.connection().await {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "opening a Postgres connection for the soonest reset failed; no reset reported"
+                );
+                return None;
+            }
+        };
         let sql = "SELECT until FROM cooldowns WHERE scope = $1 AND until > $2";
         let mut soonest: Option<OffsetDateTime> = None;
         for provider in providers {
-            let row = client
+            let row = match client
                 .query_opt(
                     sql,
                     &[&provider_scope(provider) as &(dyn ToSql + Sync), &now],
                 )
                 .await
-                .ok()??;
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        %provider,
+                        "reading a provider cooldown for the soonest reset failed; member ignored"
+                    );
+                    continue;
+                }
+            };
             let until: OffsetDateTime = row.get(0);
             if soonest.is_none_or(|best| until < best) {
                 soonest = Some(until);

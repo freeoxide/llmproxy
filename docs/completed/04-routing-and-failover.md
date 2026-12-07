@@ -66,11 +66,13 @@ Add pools, retries and failover on top of the routing decision in the
   (one `[pool]` per file, with `[pool.retry]`, `[pool.affinity]`,
   `[pool.health]` and `[pool.weights]` sub-tables, `PoolFile` in
   `provider_config.rs`) and serve `/providers/{pool}/v1/...`: config
-  validation rejects a duplicate member, an empty member list and a weight
-  that names a non-member, weighs 0 or is set without
-  `strategy = "weighted"` (`validate_pool_config_against`), and a pool
-  name colliding with a provider (`ProviderRegistry::validate_pools`), and
-  every attempt of a pool's ladder writes its own `AttemptCompleted` row —
+  validation rejects a duplicate member, an empty member list, a pool
+  name that is not a canonical provider name (1 to 64 bytes of
+  `[a-z0-9_-]`, the same rule as provider names) and a weight that names
+  a non-member, weighs 0 or is set without `strategy = "weighted"`
+  (`validate_pool_config_against`), and a pool name colliding with a
+  provider (`ProviderRegistry::validate_pools`), and every attempt of a
+  pool's ladder writes its own `AttemptCompleted` row —
   `pool_survives_a_429…`,
   `pool_survives_a_5xx_from_its_first_member…`,
   `pool_survives_a_connect_error_from_its_first_member…` and

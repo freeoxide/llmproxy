@@ -545,8 +545,10 @@ impl EngineBuilder {
     /// # Errors
     ///
     /// [`EngineError::Internal`] when a configured provider names a protocol
-    /// no registered adapter serves, when the configuration snapshot cannot
-    /// be loaded, or when the transport client cannot be built.
+    /// no registered adapter serves, or when the transport client cannot be
+    /// built. The [`ConfigSource`]'s own error when the configuration
+    /// snapshot cannot be loaded, whether for the transport client's
+    /// timeouts or for the idempotency store.
     pub fn build(self) -> Result<Engine, EngineError> {
         let shared_client = match self.shared_client {
             Some(client) => client,
@@ -581,17 +583,13 @@ impl EngineBuilder {
         let affinity = self
             .affinity
             .unwrap_or_else(|| Arc::new(AffinityTable::default()));
-        let idempotency = self
-            .config
-            .load()
-            .ok()
-            .filter(|config| config.server.idempotency.enabled)
-            .map(|config| {
-                Arc::new(IdempotencyStore::new(
-                    config.server.idempotency.ttl,
-                    config.server.idempotency.max_entries,
-                ))
-            });
+        let config = self.config.load()?;
+        let idempotency = config.server.idempotency.enabled.then(|| {
+            Arc::new(IdempotencyStore::new(
+                config.server.idempotency.ttl,
+                config.server.idempotency.max_entries,
+            ))
+        });
         let router: Arc<dyn Router> = match self.router {
             Some(router) => router,
             None => Arc::new(

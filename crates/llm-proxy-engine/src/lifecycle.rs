@@ -11,10 +11,9 @@ use time::OffsetDateTime;
 
 use bytes::Bytes;
 use futures::stream::{BoxStream, StreamExt};
-use llm_proxy_adapters::client_wire::ClientWireRequest;
-use llm_proxy_adapters::request::ProxyRequest;
-use llm_proxy_adapters::sse::SseFramer;
-use llm_proxy_adapters::{ProtocolName, ProviderStreamDecoder};
+use llm_proxy_adapters::{
+    ClientWireRequest, ProtocolName, ProviderStreamDecoder, ProxyRequest, SseFramer,
+};
 use llm_proxy_core::{AffinityConfig, AffinityConflictPolicy, ModelPricing, ProviderRouteKind};
 use llm_proxy_protocol::core::{
     CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, CoreStreamErrorKind, Cost,
@@ -222,14 +221,24 @@ pub(crate) fn emit_request_received(inner: &EngineInner, req: &EngineRequest, st
         }));
 }
 
-/// Emits a [`ProxyEvent::ResponseFailed`] row for `error`.
-pub(crate) fn emit_response_failed(
+/// Emits a [`ProxyEvent::ResponseFailed`] row for `error`. `billed` is what
+/// the request's settlement charged: the usage the provider reported before
+/// the failure and the cost it was billed at, or `Billed::default()` for a
+/// failure that charged nothing. The row records that pair because a day
+/// budget is rebuilt from the ledger at startup (plan 05 item 5): a charge
+/// on no row is forgotten at a restart.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one failure row's facts plus what it was billed; a params struct would repeat the row's own field list"
+)]
+fn emit_response_failed(
     inner: &EngineInner,
     request_id: &str,
     provider: Option<&str>,
     model: Option<&ModelRef>,
     error: &EngineError,
     start: Instant,
+    billed: &Billed,
 ) {
     let provider = provider.or(match error {
         EngineError::UnknownProvider(name) => Some(name.as_str()),
@@ -249,17 +258,17 @@ pub(crate) fn emit_response_failed(
             "upstream error mapped for the client; real body logged here only"
         );
     }
-    inner
-        .usage
-        .record(&ProxyEvent::ResponseFailed(ResponseFailed::new(
-            request_id,
-            provider,
-            model,
-            error.kind_name(),
-            error.client_message(),
-            error.status_code(),
-            Some(start),
-        )));
+    let row = ResponseFailed::new(
+        request_id,
+        provider,
+        model,
+        error.kind_name(),
+        error.client_message(),
+        error.status_code(),
+        Some(start),
+    )
+    .with_billed(billed.usage.clone(), billed.cost.clone());
+    inner.usage.record(&ProxyEvent::ResponseFailed(row));
 }
 
 /// Emits one [`ProxyEvent::AttemptCompleted`] row (plan 04 step 1): the
@@ -420,6 +429,31 @@ pub fn billed_cost(usage: &Usage, pricing: Option<&ModelPricing>) -> Option<Cost
         return None;
     }
     pricing.map(|p| compute_cost(usage, p))
+}
+
+/// What settlement charges for a failed request (plan 05 step 6): the usage
+/// the provider reported before the failure, and what it was billed at
+/// (`None` when the model is unpriced or the usage is not provider-reported).
+/// The request's failure row records the same pair, because a day budget is
+/// rebuilt from the ledger at startup (plan 05 item 5): a charge on no row
+/// is forgotten at a restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Billed {
+    usage: Option<Usage>,
+    cost: Option<Cost>,
+}
+
+impl Billed {
+    /// Settles `ticket` as a failure, charging this pair.
+    fn settle_failed(&self, inner: &EngineInner, ticket: &AdmissionTicket) {
+        settle(
+            inner,
+            ticket,
+            false,
+            self.usage.as_ref(),
+            self.cost.as_ref(),
+        );
+    }
 }
 
 /// The member and upstream model of the candidate at `head`, or of the
@@ -725,23 +759,22 @@ fn clear_tool_signatures(content: &mut [CoreContent]) -> bool {
     changed
 }
 
-/// A failed non-streaming ladder: the error, plus the usage and cost the
-/// serving attempt reported when the provider billed it before the proxy
-/// refused the response (a post-call guard rejection). Budgets charge what
-/// providers bill, per attempt (plan 05 step 6), so settlement charges it
-/// even though the client gets an error.
+/// A failed non-streaming ladder: the error, plus what the serving attempt's
+/// settlement charged when the provider billed it before the proxy refused
+/// the response (a post-call guard rejection). Budgets charge what providers
+/// bill, per attempt (plan 05 step 6), so settlement charges it even though
+/// the client gets an error, and the failure row records it. The pair is
+/// boxed to keep the ladder's error type small.
 struct LadderFailure {
     error: EngineError,
-    usage: Option<Usage>,
-    cost: Option<Cost>,
+    billed: Box<Billed>,
 }
 
 impl From<EngineError> for LadderFailure {
     fn from(error: EngineError) -> Self {
         Self {
             error,
-            usage: None,
-            cost: None,
+            billed: Box::default(),
         }
     }
 }
@@ -813,19 +846,28 @@ impl Ladder {
 
 /// The one deadline across all attempts (plan 04 step 3): the tighter of the
 /// route's ladder deadline and the server-wide upstream total, when set.
-fn ladder_deadline(inner: &EngineInner, plan: &RoutePlan, start: Instant) -> Option<Instant> {
+///
+/// The server-wide total is read from the configuration snapshot, so a
+/// snapshot that cannot be loaded is the request's error: both ladders end
+/// the request with it rather than run on without a limit the operator set.
+fn ladder_deadline(
+    inner: &EngineInner,
+    plan: &RoutePlan,
+    start: Instant,
+) -> Result<Option<Instant>, EngineError> {
     let route_deadline =
         (!plan.retry.total_timeout.is_zero()).then(|| start + plan.retry.total_timeout);
     let config_deadline = inner
         .config
-        .load()
-        .ok()
-        .and_then(|config| config.server.upstream_timeouts.total)
+        .load()?
+        .server
+        .upstream_timeouts
+        .total
         .map(|total| start + total);
-    match (route_deadline, config_deadline) {
+    Ok(match (route_deadline, config_deadline) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (some, None) | (None, some) => some,
-    }
+    })
 }
 
 /// Bounds one in-flight attempt by the ladder's total deadline (plan 04
@@ -1187,7 +1229,7 @@ pub(crate) async fn execute(
     };
     match outcome {
         Ok(response) => Ok(response),
-        Err(error) => {
+        Err(LadderFailure { error, billed }) => {
             inner.metrics.record_failure();
             emit_response_failed(
                 &inner,
@@ -1196,6 +1238,7 @@ pub(crate) async fn execute(
                 Some(&req.core.model),
                 &error,
                 start,
+                &billed,
             );
             Err(error)
         }
@@ -1385,15 +1428,16 @@ fn record_served_copy(
 /// whose leader vanished without publishing (its handler future dropped on a
 /// client disconnect, or a panic) re-executes the request itself once: the
 /// leader's disappearance must not answer the follower with an internal
-/// error for a request it never ran.
+/// error for a request it never ran. The failure reaches `execute` as a
+/// [`LadderFailure`], so the row it writes records what settlement charged.
 async fn run_once(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
-) -> Result<EngineResponse, EngineError> {
+) -> Result<EngineResponse, LadderFailure> {
     let mut leader_losses_left = 1;
     loop {
         match run_once_attempt(inner, req).await {
-            Err(error) if leader_losses_left > 0 && is_flight_leader_lost(&error) => {
+            Err(failure) if leader_losses_left > 0 && is_flight_leader_lost(&failure.error) => {
                 leader_losses_left -= 1;
                 tracing::debug!(
                     request_id = %req.request_id,
@@ -1415,7 +1459,7 @@ async fn run_once(
 async fn run_once_attempt(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
-) -> Result<EngineResponse, EngineError> {
+) -> Result<EngineResponse, LadderFailure> {
     // Slot 3: resolve the route to a plan (one candidate, or a pool's).
     let plan = resolve_plan(inner, req).await?;
     // Slot 2: the per-key allowlist verdict. It needs the plan's first
@@ -1441,7 +1485,8 @@ async fn run_once_attempt(
                 "Idempotency-Key was first used by a streaming request; its outcome \
                  can only be replayed by one"
                     .to_owned(),
-            ));
+            )
+            .into());
         };
         tracing::debug!(
             request_id = %req.request_id,
@@ -1533,7 +1578,7 @@ async fn run_once_attempt(
                         Ok(response)
                     }
                     // The claim drops, releasing the key: a retry executes.
-                    Err(error) => Err(error),
+                    Err(error) => Err(error.into()),
                 };
             }
             FlightAcquire::Lead(flight) => lead = Some(flight),
@@ -1566,7 +1611,7 @@ async fn run_once_attempt(
             if let Some(lead) = lead {
                 lead.publish(Err(error.clone()));
             }
-            return Err(error);
+            return Err(error.into());
         }
     };
     // The reservation lives inside this future: a drop before settlement
@@ -1593,19 +1638,13 @@ async fn run_once_attempt(
         }
         Err(failure) => {
             settle_guard.disarm();
-            settle(
-                inner,
-                &ticket,
-                false,
-                failure.usage.as_ref(),
-                failure.cost.as_ref(),
-            );
+            failure.billed.settle_failed(inner, &ticket);
             if let Some(lead) = lead {
                 lead.publish(Err(failure.error.clone()));
             }
             // The idempotency claim drops and releases the key: failed
             // requests are not stored, so a retry executes again.
-            Err(failure.error)
+            Err(failure)
         }
     }
 }
@@ -1631,7 +1670,7 @@ async fn run_ladder_once(
 ) -> Result<EngineResponse, LadderFailure> {
     let mut ladder = Ladder {
         session_id: session_id_of(req),
-        deadline: ladder_deadline(inner, &plan, req.start),
+        deadline: ladder_deadline(inner, &plan, req.start)?,
         seq: 0,
         first_member: None,
         order,
@@ -1832,8 +1871,10 @@ async fn run_ladder_once(
                 );
                 return Err(LadderFailure {
                     error,
-                    usage: Some(core_resp.usage.clone()),
-                    cost,
+                    billed: Box::new(Billed {
+                        usage: Some(core_resp.usage.clone()),
+                        cost,
+                    }),
                 });
             }
             // Slot 11.5 (plan 09 step 4): the guards' response rewrites —
@@ -1975,10 +2016,19 @@ async fn run_ladder_once(
 
 /// What the pre-commit window reports: the buffered prefix (possibly empty,
 /// when the hold budget expired in silence) that crosses the commit
-/// boundary, or the error that aborts before any byte is committed.
+/// boundary, or the failure that aborts before any byte is committed.
 enum FirstByteResult {
     Head(Vec<CoreEvent>),
-    PreStreamError(EngineError),
+    PreStreamError(Box<StreamFailure>),
+}
+
+/// A stream's failure: the error for the client, and what the failure's
+/// settlement charges — the pair its failure row records. It crosses the
+/// first-byte channel for a failure before commit, and is what a committed
+/// stream keeps once it has written its row.
+struct StreamFailure {
+    error: EngineError,
+    billed: Billed,
 }
 
 type ByteStream = std::pin::Pin<
@@ -2044,6 +2094,7 @@ pub(crate) async fn execute_stream(
                     Some(&req.core.model),
                     &error,
                     start,
+                    &Billed::default(),
                 );
                 return Err(error);
             }
@@ -2076,6 +2127,7 @@ async fn execute_stream_attempt(
             Some(&req.core.model),
             &error,
             start,
+            &Billed::default(),
         );
         return Err(error);
     }
@@ -2097,6 +2149,7 @@ async fn execute_stream_attempt(
                 Some(&req.core.model),
                 &error,
                 start,
+                &Billed::default(),
             );
             return Err(error);
         }
@@ -2117,6 +2170,7 @@ async fn execute_stream_attempt(
                 Some(&req.core.model),
                 &error,
                 start,
+                &Billed::default(),
             );
             return Err(error);
         }
@@ -2157,6 +2211,7 @@ async fn execute_stream_attempt(
                             Some(&req.core.model),
                             &error,
                             start,
+                            &Billed::default(),
                         );
                     }
                     // A vanished leader is not this request's failure: the
@@ -2206,6 +2261,34 @@ async fn execute_stream_attempt(
                 Some(&req.core.model),
                 &error,
                 start,
+                &Billed::default(),
+            );
+            if let Some(lead) = stream_lead.take() {
+                lead.publish(Err(error.clone()));
+            }
+            return Err(error);
+        }
+    };
+
+    // The ladder's deadline (plan 04 step 3), read before the task starts: a
+    // configuration snapshot that cannot be loaded ends the request here the
+    // way a guard refusal does — reserved and refunded, and reaching the
+    // joiners as itself. The pre-call guards ran once before the replay,
+    // lookup and reservation above (`run_request_guards`), so their refusals
+    // count toward rpm/rpd through `refuse_after_reservation` and the guards
+    // judge the client's original words only.
+    let deadline = match ladder_deadline(&inner, &plan, req.start) {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            settle(&inner, &ticket, false, None, None);
+            emit_response_failed(
+                &inner,
+                &req.request_id,
+                Some(&req.provider_name),
+                Some(&req.core.model),
+                &error,
+                start,
+                &Billed::default(),
             );
             if let Some(lead) = stream_lead.take() {
                 lead.publish(Err(error.clone()));
@@ -2229,6 +2312,7 @@ async fn execute_stream_attempt(
         req,
         plan,
         order,
+        deadline,
         ticket,
         first_byte_tx,
         Arc::clone(&failure_recorded),
@@ -2249,13 +2333,15 @@ async fn execute_stream_attempt(
                 Some(&requested_model),
                 &err,
                 start,
+                &Billed::default(),
             );
         }
         err
     })?;
 
     match first_head {
-        FirstByteResult::PreStreamError(error) => {
+        FirstByteResult::PreStreamError(failure) => {
+            let StreamFailure { error, billed } = *failure;
             emit_response_failed(
                 &inner,
                 &request_id,
@@ -2263,6 +2349,7 @@ async fn execute_stream_attempt(
                 Some(&requested_model),
                 &error,
                 start,
+                &billed,
             );
             Err(error)
         }
@@ -2347,22 +2434,48 @@ impl StreamContext {
         ledger_model(&self.core.model, &self.upstream_model)
     }
 
+    /// What settlement charges for this stream as reported so far (plan 05
+    /// step 6): its last usage delta, priced at the serving member's rates
+    /// when the provider reported it and the model is priced.
+    fn billed(&self) -> Billed {
+        Billed {
+            cost: self
+                .pending_usage
+                .as_ref()
+                .and_then(|usage| billed_cost(usage, self.pricing.as_ref())),
+            usage: self.pending_usage.clone(),
+        }
+    }
+
     /// Settles this stream's reservation with whatever usage the provider
     /// reported so far and its billed cost (plan 05 step 6): a stream that
     /// ends early still charges the tokens it consumed; one that reported
     /// nothing charges nothing.
     fn settle(&self, inner: &EngineInner, succeeded: bool) {
-        let cost = self
-            .pending_usage
-            .as_ref()
-            .and_then(|usage| billed_cost(usage, self.pricing.as_ref()));
+        let billed = self.billed();
         settle(
             inner,
             &self.ticket,
             succeeded,
-            self.pending_usage.as_ref(),
-            cost.as_ref(),
+            billed.usage.as_ref(),
+            billed.cost.as_ref(),
         );
+    }
+
+    /// Writes the failure row for `error` with what the stream has been
+    /// billed so far, and returns that failure.
+    fn record_failure_row(&self, inner: &EngineInner, error: EngineError) -> StreamFailure {
+        let billed = self.billed();
+        emit_response_failed(
+            inner,
+            &self.request_id,
+            Some(self.provider_name.as_str()),
+            Some(&self.ledger_model()),
+            &error,
+            self.start,
+            &billed,
+        );
+        StreamFailure { error, billed }
     }
 }
 
@@ -2476,33 +2589,37 @@ fn record_stream_success(inner: &EngineInner, ctx: &StreamContext) {
         }));
 }
 
+/// The cancellation row of a stream that still has its context. It records
+/// what the stream was billed so far: the settlement that follows charges
+/// the same pair.
 fn record_client_cancelled(inner: &EngineInner, ctx: &StreamContext) {
-    inner
-        .usage
-        .record(&ProxyEvent::ResponseFailed(ResponseFailed::new(
-            &ctx.request_id,
-            Some(&ctx.provider_name),
-            Some(&ctx.ledger_model()),
-            "ClientCancelled",
-            "client disconnected before the stream completed",
-            200,
-            Some(ctx.start),
-        )));
+    let billed = ctx.billed();
+    let row = ResponseFailed::new(
+        &ctx.request_id,
+        Some(&ctx.provider_name),
+        Some(&ctx.ledger_model()),
+        "ClientCancelled",
+        "client disconnected before the stream completed",
+        200,
+        Some(ctx.start),
+    )
+    .with_billed(billed.usage, billed.cost);
+    inner.usage.record(&ProxyEvent::ResponseFailed(row));
 }
 
-fn record_client_cancelled_no_ctx(inner: &EngineInner, request_id: &str) {
+fn record_client_cancelled_no_ctx(inner: &EngineInner, request_id: &str, billed: &Billed) {
     inner.metrics.record_client_cancel();
-    inner
-        .usage
-        .record(&ProxyEvent::ResponseFailed(ResponseFailed::new(
-            request_id,
-            None,
-            None,
-            "ClientCancelled",
-            "client disconnected before the stream completed",
-            200,
-            None,
-        )));
+    let row = ResponseFailed::new(
+        request_id,
+        None,
+        None,
+        "ClientCancelled",
+        "client disconnected before the stream completed",
+        200,
+        None,
+    )
+    .with_billed(billed.usage.clone(), billed.cost.clone());
+    inner.usage.record(&ProxyEvent::ResponseFailed(row));
 }
 
 /// The sanitized message of a `CoreEvent::Error`, for ledger rows.
@@ -2548,6 +2665,7 @@ fn build_core_event_stream(
     req: EngineRequest,
     plan: RoutePlan,
     order: Vec<usize>,
+    deadline: Option<Instant>,
     ticket: AdmissionTicket,
     first_byte_tx: tokio::sync::oneshot::Sender<FirstByteResult>,
     failure_recorded: Arc<AtomicBool>,
@@ -2573,7 +2691,7 @@ fn build_core_event_stream(
             let mut stream = StreamLadder {
                 ladder: Ladder {
                     session_id: session_id_of(&req),
-                    deadline: ladder_deadline(&inner, &plan, req.start),
+                    deadline,
                     seq: 0,
                     first_member: None,
                     order,
@@ -2586,7 +2704,7 @@ fn build_core_event_stream(
                 last_error: None,
                 lead,
                 idempotency,
-                last_billed: None,
+                last_billed: Billed::default(),
             };
             let order = stream.ladder.order.clone();
             let io = StreamIo {
@@ -2639,6 +2757,7 @@ fn build_core_event_stream(
                         Some(&supervise_model),
                         &error,
                         supervise_start,
+                        &Billed::default(),
                     );
                 }
                 // The row above is deduplicated with the caller's first-byte
@@ -2695,7 +2814,7 @@ async fn commit_and_stream(
     // The head's usage is captured before the guards see it: a rejected
     // prefix was still billed by the provider, so its settlement charges
     // what was reported (plan 05 step 6).
-    for core_event in head.iter() {
+    for core_event in &head {
         capture_lifecycle(&mut committed.ctx, core_event);
     }
     if let Some(error) = vet_prefix(inner, &head).await {
@@ -2715,8 +2834,9 @@ async fn commit_and_stream(
             attempt_start.elapsed(),
         );
         inner.metrics.record_failure();
-        signal_pre_stream_error(inner, stream, error.clone());
-        committed.ctx.settle(inner, false);
+        let billed = committed.ctx.billed();
+        signal_pre_stream_error(inner, stream, error.clone(), &billed);
+        billed.settle_failed(inner, &committed.ctx.ticket);
         stream.finish_stream(StreamEnd::Failed(error));
         return;
     }
@@ -3011,11 +3131,12 @@ struct StreamLadder {
     /// The last provider-reported usage a failed pre-commit prefix carried,
     /// with the cost it was billed at the reporting attempt's pricing: what
     /// settlement charges when every attempt fails and the task stops (the
-    /// provider billed those tokens; settlement must not drop them). The
-    /// latest report wins and a report-less attempt never erases one that
-    /// had it; an earlier failed attempt's billed prefix is superseded and
-    /// not charged — the serving attempt's usage is charged at success.
-    last_billed: Option<(Usage, Option<Cost>)>,
+    /// provider billed those tokens; settlement must not drop them), and
+    /// what the failure row records. The latest report wins and a
+    /// report-less attempt never erases one that had it; an earlier failed
+    /// attempt's billed prefix is superseded and not charged — the serving
+    /// attempt's usage is charged at success.
+    last_billed: Billed,
 }
 
 /// How a committed or abandoned stream attempt ended, for the single-flight
@@ -3156,21 +3277,37 @@ fn stash_prefix_usage(
 ) {
     if let Some(usage) = prefix_usage(pending) {
         let cost = billed_cost(&usage, pricing);
-        stream_ladder.last_billed = Some((usage, cost));
+        stream_ladder.last_billed = Billed {
+            usage: Some(usage),
+            cost,
+        };
     }
 }
 
 /// Signals a terminal pre-commit failure to the caller (which writes the
 /// request's failure row); when the caller is already gone, records the
-/// cancellation here.
-fn signal_pre_stream_error(inner: &EngineInner, stream: &mut StreamLadder, error: EngineError) {
+/// cancellation here. Either row records `billed`, what the failure's
+/// settlement charges.
+fn signal_pre_stream_error(
+    inner: &EngineInner,
+    stream: &mut StreamLadder,
+    error: EngineError,
+    billed: &Billed,
+) {
     match stream.first_byte_tx.take() {
         Some(tx) => {
-            if tx.send(FirstByteResult::PreStreamError(error)).is_err() {
-                record_client_cancelled_no_ctx(inner, &stream.ladder.request_id);
+            let failure = StreamFailure {
+                error,
+                billed: billed.clone(),
+            };
+            if tx
+                .send(FirstByteResult::PreStreamError(Box::new(failure)))
+                .is_err()
+            {
+                record_client_cancelled_no_ctx(inner, &stream.ladder.request_id, billed);
             }
         }
-        None => record_client_cancelled_no_ctx(inner, &stream.ladder.request_id),
+        None => record_client_cancelled_no_ctx(inner, &stream.ladder.request_id, billed),
     }
 }
 
@@ -3188,15 +3325,9 @@ async fn stop_with(
         error
     };
     inner.metrics.record_failure();
-    signal_pre_stream_error(inner, stream, final_error.clone());
-    let last_billed = stream.last_billed.take();
-    settle(
-        inner,
-        &stream.ticket,
-        false,
-        last_billed.as_ref().map(|(usage, _)| usage),
-        last_billed.as_ref().and_then(|(_, cost)| cost.as_ref()),
-    );
+    let billed = std::mem::take(&mut stream.last_billed);
+    signal_pre_stream_error(inner, stream, final_error.clone(), &billed);
+    billed.settle_failed(inner, &stream.ticket);
     // Joiners receive the same failure — a pre-commit failure reaches them
     // as their own first-byte error; the idempotency claim drops with the
     // task, releasing the key (failures are not stored).
@@ -3269,13 +3400,14 @@ async fn buffer_pre_commit(
         tokio::select! {
             _ = cancel.cancelled() => {
                 inner.metrics.record_client_cancel();
-                let cancelled = EngineError::Internal(
+                let error = EngineError::Internal(
                     "client disconnected before first byte".to_owned(),
                 );
+                let failure = StreamFailure { error, billed: ctx.billed() };
                 let signalled = stream_ladder
                     .first_byte_tx
                     .take()
-                    .map(|tx| tx.send(FirstByteResult::PreStreamError(cancelled.clone())))
+                    .map(|tx| tx.send(FirstByteResult::PreStreamError(Box::new(failure))))
                     .is_some_and(|result| result.is_ok());
                 if !signalled {
                     record_client_cancelled(inner, &ctx);
@@ -3402,17 +3534,9 @@ async fn pre_commit_failure(
         ErrorClass::Terminal => {
             let final_error = error.clone();
             inner.metrics.record_failure();
-            signal_pre_stream_error(inner, stream, final_error.clone());
-            settle(
-                inner,
-                &stream.ticket,
-                false,
-                stream.last_billed.as_ref().map(|(usage, _)| usage),
-                stream
-                    .last_billed
-                    .as_ref()
-                    .and_then(|(_, cost)| cost.as_ref()),
-            );
+            let billed = std::mem::take(&mut stream.last_billed);
+            signal_pre_stream_error(inner, stream, final_error.clone(), &billed);
+            billed.settle_failed(inner, &stream.ticket);
             stream.finish_stream(StreamEnd::Failed(final_error));
             FailureMove::Stop
         }
@@ -3444,22 +3568,17 @@ async fn pre_commit_failure(
                     tokio::time::sleep(wait).await;
                     FailureMove::Retry
                 }
-                // Ladder exhausted (plan 04 step 12): wrap for the client.
+                // Ladder exhausted (plan 04 step 12): wrap for the client. A
+                // spent quota skips this arm and ends through `stop_with`,
+                // which hands the single-candidate route the upstream's own
+                // 429 instead of the wrap.
                 None if !spent && is_last_member_attempt && ladder.is_last_member(member) => {
                     let final_error =
                         exhausted(inner, &ladder.plan, ladder.seq, error.clone()).await;
                     inner.metrics.record_failure();
-                    signal_pre_stream_error(inner, stream, final_error.clone());
-                    settle(
-                        inner,
-                        &stream.ticket,
-                        false,
-                        stream.last_billed.as_ref().map(|(usage, _)| usage),
-                        stream
-                            .last_billed
-                            .as_ref()
-                            .and_then(|(_, cost)| cost.as_ref()),
-                    );
+                    let billed = std::mem::take(&mut stream.last_billed);
+                    signal_pre_stream_error(inner, stream, final_error.clone(), &billed);
+                    billed.settle_failed(inner, &stream.ticket);
                     stream.finish_stream(StreamEnd::Failed(final_error));
                     FailureMove::Stop
                 }
@@ -3485,9 +3604,10 @@ async fn stream_committed(
     cancel_clone: &CancellationToken,
 ) -> StreamEnd {
     // The first failure that marked this stream failed, if one did (in-band
-    // error, decode/framing fault, transport error, truncation). A client
-    // that went away mid-stream returns early instead.
-    let mut failure: Option<EngineError> = None;
+    // error, decode/framing fault, transport error, truncation), with the
+    // row it was recorded on. A client that went away mid-stream returns
+    // early instead.
+    let mut failure: Option<StreamFailure> = None;
     'outer: loop {
         tokio::select! {
             _ = cancel_clone.cancelled() => {
@@ -3513,15 +3633,7 @@ async fn stream_committed(
                                 {
                                     record_client_cancelled(inner, ctx);
                                 }
-                                emit_response_failed(
-                                    inner,
-                                    &ctx.request_id,
-                                    Some(ctx.provider_name.as_str()),
-                                    Some(&ctx.ledger_model()),
-                                    &error,
-                                    ctx.start,
-                                );
-                                failure = Some(error);
+                                failure = Some(ctx.record_failure_row(inner, error));
                                 break 'outer;
                             }
                         };
@@ -3538,15 +3650,7 @@ async fn stream_committed(
                                     {
                                         record_client_cancelled(inner, ctx);
                                     }
-                                    emit_response_failed(
-                                        inner,
-                                        &ctx.request_id,
-                                        Some(ctx.provider_name.as_str()),
-                                        Some(&ctx.ledger_model()),
-                                        &error,
-                                        ctx.start,
-                                    );
-                                    failure = Some(error);
+                                    failure = Some(ctx.record_failure_row(inner, error));
                                     break 'outer;
                                 }
                             };
@@ -3561,16 +3665,8 @@ async fn stream_committed(
                                             &core_event,
                                         )),
                                     );
-                                    failure = Some(error.clone());
                                     inner.metrics.record_failure();
-                                    emit_response_failed(
-                                        inner,
-                                        &ctx.request_id,
-                                        Some(ctx.provider_name.as_str()),
-                                        Some(&ctx.ledger_model()),
-                                        &error,
-                                        ctx.start,
-                                    );
+                                    failure = Some(ctx.record_failure_row(inner, error));
                                     if tx.send(core_event).await.is_err() {
                                         record_client_cancelled(inner, ctx);
                                         ctx.settle(inner, false);
@@ -3600,15 +3696,7 @@ async fn stream_committed(
                         if !emit_in_band_error(ctx, tx, &sanitized).await {
                             record_client_cancelled(inner, ctx);
                         }
-                        emit_response_failed(
-                            inner,
-                            &ctx.request_id,
-                            Some(ctx.provider_name.as_str()),
-                            Some(&ctx.ledger_model()),
-                            &error,
-                            ctx.start,
-                        );
-                        failure = Some(error);
+                        failure = Some(ctx.record_failure_row(inner, error));
                         break 'outer;
                     }
                     None => break 'outer,
@@ -3655,16 +3743,8 @@ async fn stream_committed(
         // the client, and a second terminal error event would duplicate it
         // (the synthetic MessageStop below still keeps the framing valid).
         let error = EngineError::ProviderDecode(TRUNCATED_STREAM_MESSAGE.to_owned());
-        failure = Some(error.clone());
         inner.metrics.record_failure();
-        emit_response_failed(
-            inner,
-            &ctx.request_id,
-            Some(ctx.provider_name.as_str()),
-            Some(&ctx.ledger_model()),
-            &error,
-            ctx.start,
-        );
+        failure = Some(ctx.record_failure_row(inner, error));
         let error = llm_proxy_protocol::core::CoreStreamError::new(
             CoreStreamErrorKind::Upstream,
             TRUNCATED_STREAM_MESSAGE.to_owned(),
@@ -3708,9 +3788,24 @@ async fn stream_committed(
         .await;
     }
     match failure {
-        Some(error) => {
-            ctx.settle(inner, false);
-            StreamEnd::Failed(error)
+        Some(failure) => {
+            // The stream's tail can report usage after the failure row was
+            // written (a trailing frame, or frames after an in-band error).
+            // Settlement charges it, so the row is brought level first.
+            let billed = ctx.billed();
+            if billed != failure.billed {
+                emit_response_failed(
+                    inner,
+                    &ctx.request_id,
+                    Some(ctx.provider_name.as_str()),
+                    Some(&ctx.ledger_model()),
+                    &failure.error,
+                    ctx.start,
+                    &billed,
+                );
+            }
+            billed.settle_failed(inner, &ctx.ticket);
+            StreamEnd::Failed(failure.error)
         }
         None => {
             record_stream_success(inner, ctx);

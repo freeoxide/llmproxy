@@ -17,7 +17,7 @@ mod tests {
         routing::post,
     };
     use llm_proxy_adapters::ProviderAdapterRegistry;
-    use llm_proxy_core::provider_config::OllamaServerConfig;
+    use llm_proxy_core::OllamaServerConfig;
     use llm_proxy_core::{
         AppConfig, AuthStyle, PoolConfig, ProviderAdapterConfig, ProviderCatalogConfig,
         ProviderCatalogMode, ProviderConfig, ProviderRegistry, ProviderRoutesConfig, ServerConfig,

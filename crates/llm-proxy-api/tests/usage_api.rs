@@ -112,6 +112,8 @@ mod tests {
             message: "sanitized failure text".to_owned(),
             http_status: 502,
             latency_ms: 99,
+            usage: None,
+            cost: None,
         })
     }
 

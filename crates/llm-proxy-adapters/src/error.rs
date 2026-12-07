@@ -44,7 +44,7 @@ pub enum ProviderError {
     Utf8(#[from] std::str::Utf8Error),
 
     /// SSE framing error (malformed frame structure, unexpected stream
-    /// termination), constructed by [`SseFramer`](crate::sse::SseFramer).
+    /// termination), constructed by [`SseFramer`](crate::SseFramer).
     #[error("SSE framing error: {0}")]
     SseFraming(String),
 
@@ -71,38 +71,185 @@ fn truncate_with_suffix(s: &str, max_len: usize, suffix: &str) -> String {
     llm_proxy_protocol::util::truncate_with_suffix(s, max_len, suffix)
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "every pattern is a compile-time-constant regex literal; a failure is a programming \
-              error caught the moment this static is first used, not a runtime input"
-)]
-static REDACTION_PATTERNS: std::sync::LazyLock<Vec<regex::Regex>> =
-    std::sync::LazyLock::new(|| {
-        const C: &str = r"A-Za-z0-9_.\-/+=";
-        [
-            format!(r"sk-proj-[{C}]{{10,}}"),
-            format!(r"sk-ant-api03-[{C}]{{10,}}"),
-            format!(r"sk-ant-[{C}]{{10,}}"),
-            format!(r"sk-live-[{C}]{{10,}}"),
-            format!(r"sk-test-[{C}]{{10,}}"),
-            format!(r"sk_live_[{C}]{{10,}}"),
-            format!(r"sk_test_[{C}]{{10,}}"),
-            format!(r"sk-[{C}]{{20,}}"),
-            format!(r"AIza[{C}]{{30,}}"),
-            format!(r"key-[{C}]{{20,}}"),
-            format!(r"Bearer eyJ[{C}]{{10,}}"),
-            format!(r"Bearer [{C}]{{20,}}"),
-            format!(r"(?i)key=[{C}]{{20,}}"),
-            format!(r"(?i)token=[{C}]{{20,}}"),
-        ]
-        .iter()
-        .map(|pat| regex::Regex::new(pat).expect("invalid redaction regex"))
-        .collect()
+/// What a matched secret is replaced with.
+const REDACTED: &str = "***";
+
+/// One secret shape stripped from upstream error bodies: the literal
+/// `prefix` followed by at least `min_run` credential characters is
+/// replaced as a whole; a prefix followed by fewer of them is left alone.
+/// A case-insensitive `prefix` is written in ASCII lower case.
+struct RedactionRule {
+    prefix: &'static str,
+    min_run: usize,
+    case_insensitive: bool,
+}
+
+/// Every secret shape, applied in this order. The marker holds no prefix
+/// and no credential character, so what one rule writes never matches a
+/// later one.
+static REDACTION_PATTERNS: [RedactionRule; 14] = [
+    RedactionRule {
+        prefix: "sk-proj-",
+        min_run: 10,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "sk-ant-api03-",
+        min_run: 10,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "sk-ant-",
+        min_run: 10,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "sk-live-",
+        min_run: 10,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "sk-test-",
+        min_run: 10,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "sk_live_",
+        min_run: 10,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "sk_test_",
+        min_run: 10,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "sk-",
+        min_run: 20,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "AIza",
+        min_run: 30,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "key-",
+        min_run: 20,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "Bearer eyJ",
+        min_run: 10,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "Bearer ",
+        min_run: 20,
+        case_insensitive: false,
+    },
+    RedactionRule {
+        prefix: "key=",
+        min_run: 20,
+        case_insensitive: true,
+    },
+    RedactionRule {
+        prefix: "token=",
+        min_run: 20,
+        case_insensitive: true,
+    },
+];
+
+/// The characters a credential is built from.
+fn is_credential_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/' | '+' | '=')
+}
+
+/// The lower-case form a case-insensitive rule compares with: ASCII case,
+/// plus the two code points whose Unicode case folding is an ASCII letter
+/// (the Kelvin sign folds to `k`, the long s to `s`).
+fn folded(c: char) -> char {
+    match c {
+        '\u{212A}' => 'k',
+        '\u{017F}' => 's',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+/// Whether `c` continues the credential run that follows `rule`'s prefix.
+fn continues_credential(c: char, rule: &RedactionRule) -> bool {
+    if rule.case_insensitive {
+        is_credential_char(folded(c))
+    } else {
+        is_credential_char(c)
+    }
+}
+
+/// Whether `found` is `expected` as `rule` spells it.
+fn same_char(found: char, expected: char, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        folded(found) == expected
+    } else {
+        found == expected
+    }
+}
+
+/// `text` without `rule`'s prefix in front; `None` when it does not start
+/// with that prefix.
+fn strip_rule_prefix<'a>(text: &'a str, rule: &RedactionRule) -> Option<&'a str> {
+    let mut chars = text.char_indices();
+    let mut end = 0;
+    let matched = rule.prefix.chars().all(|expected| match chars.next() {
+        Some((offset, found)) if same_char(found, expected, rule.case_insensitive) => {
+            end = offset + found.len_utf8();
+            true
+        }
+        _ => false,
     });
+    if !matched {
+        return None;
+    }
+    text.get(end..)
+}
+
+/// The first match of `rule` in `body`, as the text before it and the text
+/// after it: the prefix and the whole credential run that follows it.
+fn split_at_match<'a>(body: &'a str, rule: &RedactionRule) -> Option<(&'a str, &'a str)> {
+    body.char_indices().find_map(|(start, _)| {
+        let after_prefix = strip_rule_prefix(body.get(start..)?, rule)?;
+        let run = after_prefix
+            .chars()
+            .take_while(|&c| continues_credential(c, rule))
+            .count();
+        if run < rule.min_run {
+            return None;
+        }
+        let after_run = after_prefix
+            .char_indices()
+            .nth(run)
+            .and_then(|(end, _)| after_prefix.get(end..))
+            .unwrap_or("");
+        Some((body.get(..start)?, after_run))
+    })
+}
+
+/// `body` with every match of `rule` — its prefix and the credential run
+/// after it — replaced by [`REDACTED`].
+fn redact(body: &str, rule: &RedactionRule) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some((before, after)) = split_at_match(rest, rule) {
+        out.push_str(before);
+        out.push_str(REDACTED);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
 
 pub(crate) fn sanitize_api_error_body(mut body: String) -> String {
-    for re in REDACTION_PATTERNS.iter() {
-        body = re.replace_all(&body, "***").into_owned();
+    for rule in &REDACTION_PATTERNS {
+        body = redact(&body, rule);
     }
 
     if body.len() > MAX_API_ERROR_BODY_LEN {
@@ -339,11 +486,6 @@ mod tests {
         let body = "error: key=shortvalue".to_owned();
         let result = sanitize_api_error_body(body.clone());
         assert_eq!(result, body);
-    }
-
-    #[test]
-    fn redaction_patterns_all_compile_successfully() {
-        let _ = &*REDACTION_PATTERNS;
     }
 
     #[test]

@@ -5,21 +5,21 @@
 #![deny(missing_docs)]
 
 /// Provider model catalog merge, filter, and cache-file types.
-pub mod catalog;
+mod catalog;
 /// Shared `${ENV_VAR}` interpolation for config files.
 pub mod env_interpolate;
 /// Crate-level error type.
-pub mod error;
+mod error;
 /// Runtime metrics (counters, latency ring-buffer, per-provider-model counts).
-pub mod metrics;
+mod metrics;
 /// TOML provider configuration types, parsing, and validation.
-pub mod provider_config;
+mod provider_config;
 /// Provider registry: load provider TOML files and resolve route targets.
-pub mod provider_registry;
+mod provider_registry;
 /// Self-loop prevention (egress hop header, config-time upstream checks).
 mod self_loop;
 /// Token counting utilities.
-pub mod token;
+mod token;
 
 /// Shared test utilities (env-var guards, crate-level test mutex).
 #[cfg(test)]
@@ -36,15 +36,18 @@ pub use provider_config::{
     ConfigValidationError, DEFAULT_MAX_BODY_BYTES, EndpointFamilyConfig, GuardAction,
     GuardFailPolicy, GuardRuleConfig, GuardrailsConfig, IdempotencyConfig, KeyBudgetConfig,
     KeyWindowLimits, LogFormat, MAX_PROVIDER_NAME_LEN, McpGatewayConfig, McpUpstreamConfig,
-    MetricsConfig, ModelId, ModelPricing, OtlpMetricsConfig, PoolConfig, PoolFile, PoolStrategy,
+    MetricsConfig, ModelId, ModelPricing, NEVER_FORWARDED_HEADER_PREFIXES, NEVER_FORWARDED_HEADERS,
+    OllamaServerConfig, OtlpMetricsConfig, PoolConfig, PoolFile, PoolHealthConfig, PoolStrategy,
     PreflightConfig, PreflightMode, PricingSyncConfig, PromptCacheConfig, ProviderAdapterConfig,
     ProviderCatalogConfig, ProviderCatalogMode, ProviderConcurrencyConfig, ProviderConfig,
     ProviderDiscoveryConfig, ProviderDiscoveryKind, ProviderEgressConfig, ProviderFile,
     ProviderRouteKind, ProviderRoutesConfig, ReplicaBackend, ReplicaConfig, ResponseCacheConfig,
     RetryConfig, SemanticCacheConfig, ServerConfig, StaticModelCatalogEntry, StorageConfig,
-    UnestimatableCostPolicy, UpstreamTimeoutsConfig, WindowMetric, WindowPeriod,
-    bare_v1_target_problems, family_max_body_bytes, family_request_timeout, is_valid_provider_name,
-    load_app_config, load_provider_config, restart_required_changes, validate_metrics_config,
+    TlsConfig, UnestimatableCostPolicy, UpstreamTimeoutsConfig, WindowMetric, WindowPeriod,
+    bare_v1_target_problems, default_forwarded_inbound_headers, endpoint_for_display,
+    endpoint_without_query, family_max_body_bytes, family_request_timeout,
+    is_never_forwarded_header, is_valid_provider_name, load_app_config, load_provider_config,
+    ollama_target_problems, restart_required_changes, validate_metrics_config,
     validate_passthrough_auth_combination, validate_pool_config, validate_provider_config,
     validate_upstream_timeouts,
 };
@@ -52,4 +55,7 @@ pub use provider_registry::{
     ProviderAdapterTargetConfig, ProviderRegistry, ProviderRouteResolutionError,
 };
 pub use self_loop::{HOP_HEADER, HOP_HEADER_VALUE, self_loop_problems};
-pub use token::{Counter, MessageContent};
+pub use token::counter::{Counter, MessageContent};
+#[cfg(feature = "tiktoken")]
+pub use token::tiktoken::{Encoding, TiktokenTokenizer, encoding_for_model};
+pub use token::tokenizer::{HeuristicTokenizer, Tokenizer};

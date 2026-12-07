@@ -5,7 +5,8 @@
 //!
 //! A cooldown record is two plain string keys with one TTL, written in one
 //! script: the reset (value: unix-ms) and the reason beside it. Reads
-//! delete expired records lazily, so storage stays bounded.
+//! delete expired records lazily, so storage stays bounded. A failed read
+//! is logged and answered as if nothing were cooling.
 
 use std::time::Duration;
 
@@ -92,7 +93,11 @@ impl RedisCooldowns {
         let until_ms: Option<i64> = match conn.get(key).await {
             Ok(until_ms) => until_ms,
             Err(error) => {
-                tracing::warn!(%error, "reading a cooldown from Redis failed");
+                tracing::warn!(
+                    %error,
+                    key = %key,
+                    "reading a cooldown record from Redis failed; treating it as absent"
+                );
                 return None;
             }
         };

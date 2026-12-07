@@ -14,7 +14,7 @@ use axum::body::Body;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use futures::StreamExt;
-use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
     AppConfig, AuthStyle, IdempotencyConfig, ModelId, ModelPricing, PoolConfig,
     ProviderAdapterConfig, ProviderConfig, ProviderRegistry, ProviderRouteKind,

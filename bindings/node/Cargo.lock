@@ -777,7 +777,6 @@ version = "0.1.0"
 dependencies = [
  "llm-proxy-core",
  "llm-proxy-protocol",
- "regex",
  "secrecy",
  "serde_json",
  "thiserror",
@@ -833,7 +832,6 @@ dependencies = [
  "llm-proxy-protocol",
  "llm-proxy-storage",
  "llm-proxy-transport",
- "regex",
  "rust_decimal",
  "secrecy",
  "serde_json",

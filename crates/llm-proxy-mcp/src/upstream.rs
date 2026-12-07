@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use llm_proxy_adapters::request::{AuthHeaders, ProxyRequest};
+use llm_proxy_adapters::{AuthHeaders, ProxyRequest};
 use llm_proxy_core::{AuthStyle, McpUpstreamConfig};
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -211,10 +211,15 @@ async fn list_tools(gateway: &McpGateway) -> Result<Value, ToolFailure> {
             .cloned()
             .unwrap_or_default();
         for mut tool in upstream_tools {
-            if let Some(name) = tool.get("name").and_then(Value::as_str) {
-                tool["name"] = json!(format!("{}__{}", upstream.name, name));
-                tools.push(tool);
-            }
+            let Some(object) = tool.as_object_mut() else {
+                continue;
+            };
+            let Some(name) = object.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let namespaced = format!("{}__{}", upstream.name, name);
+            object.insert("name".to_owned(), Value::String(namespaced));
+            tools.push(tool);
         }
     }
     Ok(json!({ "tools": tools }))
@@ -251,7 +256,20 @@ async fn call_tool(
     // the gateway.
     let request_id = uuid::Uuid::new_v4().to_string();
     let start = std::time::Instant::now();
-    accounting::emit_request(gateway.bus.as_ref(), &request_id, &call);
+    if let Err(error) = accounting::emit_request(gateway.bus.as_ref(), &request_id, &call) {
+        // No request row could be written, but the failed call is still
+        // accounted, like every other server-side failure below.
+        let message = error.to_string();
+        accounting::emit_failed(
+            gateway.bus.as_ref(),
+            &request_id,
+            &call,
+            &message,
+            error.status_code().max(400),
+            start.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        );
+        return Err(ToolFailure::Server(message));
+    }
     let ticket = match accounting::reserve(gateway.admission.as_ref(), &call).await {
         Ok(ticket) => ticket,
         Err(error) => {

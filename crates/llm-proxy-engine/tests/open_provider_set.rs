@@ -10,10 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
-use llm_proxy_adapters::request::ProxyRequest;
 use llm_proxy_adapters::{
-    ProtocolName, ProviderAdapter, ProviderAdapterTarget, ProviderStreamDecoder,
+    ClientWireFormat, ClientWireRequest, ProtocolName, ProviderAdapter, ProviderAdapterTarget,
+    ProviderStreamDecoder, ProxyRequest,
 };
 use llm_proxy_core::{
     AffinityConfig, AppConfig, AuthStyle, ProviderAdapterConfig, ProviderConfig, ProviderRegistry,
@@ -53,7 +52,7 @@ impl ProviderAdapter for EchoAdapter {
         );
         Ok(ProxyRequest {
             url: target.endpoint.clone(),
-            auth: llm_proxy_adapters::request::AuthHeaders {
+            auth: llm_proxy_adapters::AuthHeaders {
                 style: target.auth_style,
                 api_key: target.api_key.clone(),
             },

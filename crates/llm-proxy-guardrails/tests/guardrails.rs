@@ -1188,8 +1188,8 @@ fn engine_request_on(core: CoreRequest, wire: serde_json::Value) -> EngineReques
         InboundRequest {
             auth: None,
             headers: Default::default(),
-            wire: llm_proxy_adapters::client_wire::ClientWireRequest::new(
-                llm_proxy_adapters::client_wire::ClientWireFormat::AnthropicMessages,
+            wire: llm_proxy_adapters::ClientWireRequest::new(
+                llm_proxy_adapters::ClientWireFormat::AnthropicMessages,
                 wire,
             ),
         },

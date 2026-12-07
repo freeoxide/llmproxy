@@ -88,6 +88,7 @@ pub fn decode_request(req: ChatCompletionRequest) -> Result<CoreRequest, Protoco
                 if !text.is_empty() || cache.is_some() {
                     system.push(CoreContent::Text { text, cache });
                 }
+                system.extend(unmodeled_content_parts(&msg.content));
             }
             "user" => {
                 let cache = msg.cache_control.map(|cc| CacheControl {
@@ -141,6 +142,13 @@ pub fn decode_request(req: ChatCompletionRequest) -> Result<CoreRequest, Protoco
                         cache: None,
                     });
                 }
+                // A replayed refusal is part of what the model reads back, so
+                // it rides as its own block rather than vanishing from the
+                // core request.
+                if let Some(refusal) = msg.refusal.filter(|text| !text.is_empty()) {
+                    content.push(CoreContent::Refusal { text: refusal });
+                }
+                content.extend(unmodeled_content_parts(&msg.content));
                 messages.push(CoreMessage {
                     role: CoreRole::Assistant,
                     content,
@@ -154,14 +162,15 @@ pub fn decode_request(req: ChatCompletionRequest) -> Result<CoreRequest, Protoco
                         "tool_call_id is required on tool messages".into(),
                     )
                 })?;
-                let inner_content = if tool_text.is_empty() {
-                    vec![]
+                let mut inner_content: Vec<CoreContent> = if tool_text.is_empty() {
+                    Vec::new()
                 } else {
                     vec![CoreContent::Text {
                         text: tool_text,
                         cache: None,
                     }]
                 };
+                inner_content.extend(unmodeled_content_parts(&msg.content));
                 messages.push(CoreMessage {
                     role: CoreRole::Tool,
                     content: vec![CoreContent::ToolResult {
@@ -270,11 +279,41 @@ pub fn decode_request(req: ChatCompletionRequest) -> Result<CoreRequest, Protoco
     })
 }
 
+/// Records, in a request produced by [`decode_request`], the client input the
+/// typed [`ChatCompletionRequest`] dropped: every key of a tool's function
+/// definition the core [`CoreTool`] has no field for (`strict`), and every
+/// other key of a tool entry. Only the raw body shows it, so a caller that
+/// still holds the body calls this right after the decode. Same-format
+/// passthrough forwards each of them.
+pub fn record_unmodeled_tool_input(body: &serde_json::Value, core: &mut CoreRequest) {
+    let Some(tools) = body.get("tools").and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    for tool in tools.iter().filter_map(serde_json::Value::as_object) {
+        super::record_unconsumed_keys(&mut core.metadata, "tool", tool, &["type", "function"]);
+        if let Some(function) = tool.get("function").and_then(serde_json::Value::as_object) {
+            super::record_unconsumed_keys(
+                &mut core.metadata,
+                "function",
+                function,
+                &["name", "description", "parameters"],
+            );
+        }
+    }
+}
+
 /// Decodes a user message `content` field into core blocks: a bare string, or
 /// an array of structured parts (`text`, `image_url`). `image_url` parts map
 /// to the neutral core image source: `{"type":"url","url":...}` or
 /// `{"type":"base64","media_type":...,"data":...}` (from a `data:` URI), the
 /// shape the Anthropic wire format already uses.
+///
+/// A part the core does not model is carried as [`CoreContent::Opaque`] with
+/// its raw JSON, never dropped: an `input_audio` or `file` part, a type this
+/// adapter does not know, an `image_url` it cannot read, an element that is
+/// not an object, or a `content` that is neither a string nor an array.
+/// Same-format passthrough still forwards such a part, so a request carrying
+/// one is not the text-only request the typed decode would otherwise suggest.
 fn decode_user_content(
     content: &serde_json::Value,
     message_cache: Option<CacheControl>,
@@ -296,8 +335,11 @@ fn decode_user_content(
                 let Some(obj) = part.as_object() else {
                     tracing::warn!(
                         ?part,
-                        "OpenAI Chat: unsupported content part shape; dropping"
+                        "OpenAI Chat: content part is not an object; carrying it as an opaque block"
                     );
+                    blocks.push(CoreContent::Opaque {
+                        block: part.clone(),
+                    });
                     continue;
                 };
                 match obj.get("type").and_then(|v| v.as_str()) {
@@ -311,16 +353,20 @@ fn decode_user_content(
                             cache: cache.take(),
                         });
                     }
-                    Some("image_url") => {
-                        if let Some(image) = decode_image_url_part(obj) {
-                            blocks.push(CoreContent::Image { source: image });
-                        }
-                    }
+                    Some("image_url") => match decode_image_url_part(obj) {
+                        Some(source) => blocks.push(CoreContent::Image { source }),
+                        None => blocks.push(CoreContent::Opaque {
+                            block: part.clone(),
+                        }),
+                    },
                     other => {
                         tracing::warn!(
                             part_type = ?other,
-                            "OpenAI Chat: unsupported content part type in user message; dropping"
+                            "OpenAI Chat: unmodeled content part type; carrying it as an opaque block"
                         );
+                        blocks.push(CoreContent::Opaque {
+                            block: part.clone(),
+                        });
                     }
                 }
             }
@@ -330,16 +376,50 @@ fn decode_user_content(
         other => {
             tracing::warn!(
                 ?other,
-                "OpenAI Chat: user content is neither a string nor an array of parts; dropping"
+                "OpenAI Chat: user content is neither a string nor an array; carrying it as an opaque block"
             );
-            Vec::new()
+            vec![CoreContent::Opaque {
+                block: other.clone(),
+            }]
         }
     }
 }
 
+/// The parts of a system, assistant or tool message's `content` that
+/// [`ChatMessage::content_text`] does not read, each carried as
+/// [`CoreContent::Opaque`]: it takes only the text of `text` parts, so a
+/// media or unmodeled part would otherwise leave the core request while
+/// same-format passthrough still forwards it. A `content` that is neither a
+/// string, an array nor null is carried whole.
+fn unmodeled_content_parts(content: &serde_json::Value) -> Vec<CoreContent> {
+    match content {
+        serde_json::Value::String(_) | serde_json::Value::Null => Vec::new(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter(|part| !is_text_part(part))
+            .map(|part| CoreContent::Opaque {
+                block: part.clone(),
+            })
+            .collect(),
+        other => vec![CoreContent::Opaque {
+            block: other.clone(),
+        }],
+    }
+}
+
+/// Whether `part` is a `text` part whose `text` is a string: the only shape
+/// [`ChatMessage::content_text`] reads in full.
+fn is_text_part(part: &serde_json::Value) -> bool {
+    part.as_object().is_some_and(|obj| {
+        obj.get("type").and_then(|v| v.as_str()) == Some("text")
+            && obj.get("text").is_some_and(serde_json::Value::is_string)
+    })
+}
+
 /// Maps an OpenAI `{"type":"image_url","image_url":{"url":...}}` part to the
 /// neutral core image source. `data:` URIs become base64 sources; http(s)
-/// URLs become url sources. Anything else is dropped with a warning naming
+/// URLs become url sources. Anything else yields `None` — the caller then
+/// carries the whole part as [`CoreContent::Opaque`] — with a warning naming
 /// the problem, never silently.
 fn decode_image_url_part(
     part: &serde_json::Map<String, serde_json::Value>,
@@ -356,7 +436,7 @@ fn decode_image_url_part(
         if !is_base64 || media_type.is_empty() || data.is_empty() {
             tracing::warn!(
                 data_uri_meta = meta,
-                "OpenAI Chat: image_url data URI is not base64 or has no media type; dropping"
+                "OpenAI Chat: image_url data URI is not base64 or has no media type; carrying the part as an opaque block"
             );
             return None;
         }
@@ -369,7 +449,10 @@ fn decode_image_url_part(
     if url.starts_with("http://") || url.starts_with("https://") {
         return Some(serde_json::json!({"type": "url", "url": url}));
     }
-    tracing::warn!(url, "OpenAI Chat: unsupported image_url scheme; dropping");
+    tracing::warn!(
+        url,
+        "OpenAI Chat: unsupported image_url scheme; carrying the part as an opaque block"
+    );
     None
 }
 
@@ -462,7 +545,8 @@ pub fn encode_response(resp: CoreResponse) -> Result<ChatCompletionResponse, Pro
             CoreContent::ToolUse {
                 id, name, input, ..
             } => {
-                let args_str = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_owned());
+                let args_str = serde_json::to_string(&input)
+                    .map_err(|error| ProtocolError::Encode(format!("tool arguments: {error}")))?;
                 tool_calls.push(ToolCall {
                     index: Some(tool_calls.len() as i32),
                     id: Some(id),

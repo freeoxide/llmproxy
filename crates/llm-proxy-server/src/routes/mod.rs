@@ -801,6 +801,8 @@ mod tests {
             ("families.rs", include_str!("families.rs")),
             ("ollama.rs", include_str!("ollama.rs")),
             ("core_pipeline.rs", include_str!("core_pipeline.rs")),
+            ("error_response.rs", include_str!("error_response.rs")),
+            ("health.rs", include_str!("health.rs")),
             ("mod.rs", include_str!("mod.rs")),
         ];
         for (file, source) in modules {

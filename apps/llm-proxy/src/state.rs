@@ -703,10 +703,10 @@ pub fn load_registry_with_checks(
     }
 
     // The root Ollama API's target, for the same reason.
-    let ollama_problems = llm_proxy_core::provider_config::ollama_target_problems(
-        &app_config.server.ollama,
-        |name| registry.contains_route(name),
-    );
+    let ollama_problems =
+        llm_proxy_core::ollama_target_problems(&app_config.server.ollama, |name| {
+            registry.contains_route(name)
+        });
     if !ollama_problems.is_empty() {
         anyhow::bail!(
             "validating [server.ollama] against the loaded providers and pools: {}",
@@ -769,7 +769,7 @@ fn providers_with_family_routes(registry: &ProviderRegistry) -> Vec<String> {
 pub(crate) fn native_route_base(provider: &ProviderConfig) -> Option<String> {
     let native = provider.routes.native.as_deref()?;
     Some(match provider.adapters.get(native) {
-        Some(adapter) => llm_proxy_core::provider_config::endpoint_for_display(&adapter.endpoint),
+        Some(adapter) => llm_proxy_core::endpoint_for_display(&adapter.endpoint),
         None => "<no such adapter>".to_owned(),
     })
 }
@@ -1811,7 +1811,7 @@ verifier = "{phc}"
     }
 
     fn laptop_request() -> llm_proxy_engine::EngineRequest {
-        use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+        use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
         use llm_proxy_engine::{ClientDialect, EngineRequest, InboundRequest};
         use llm_proxy_protocol::core::{
             CoreContent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
@@ -1916,6 +1916,8 @@ verifier = "{phc}"
                 message: "x".to_owned(),
                 http_status: 502,
                 latency_ms: 1,
+                usage: None,
+                cost: None,
             }));
         }
         // The writer flushes on its own task, so the close waits off the

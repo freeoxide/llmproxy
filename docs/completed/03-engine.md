@@ -138,7 +138,10 @@ Every feature takes one of these places, in this order:
   `llm-proxy-engine`'s default `tiktoken` feature (forwarded by
   `llm-proxy-server`, `llm-proxy-sdk` and the app) is the only thing
   enabling it, so `llm-proxy-adapters`, `-transport` and `-protocol`
-  never compile it.
+  never compile it. CI's `feature-closures` job checks the core, adapters
+  and transport: it builds the core with `--no-default-features`, then
+  fails if that build's dependency tree, or the adapters' or transport's
+  tree, names `tiktoken-rs`.
 - **Publishable (step 10).** The `time = "=0.3.44"` pin is gone; all path
   dependencies carry `version = "0.1.0"`. Every crate passes
   `cargo publish --dry-run` (full package + verification build + upload

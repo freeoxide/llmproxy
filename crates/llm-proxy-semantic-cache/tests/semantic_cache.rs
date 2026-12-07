@@ -523,8 +523,8 @@ fn engine_request(core: CoreRequest) -> EngineRequest {
         InboundRequest {
             auth: None,
             headers: Default::default(),
-            wire: llm_proxy_adapters::client_wire::ClientWireRequest::new(
-                llm_proxy_adapters::client_wire::ClientWireFormat::AnthropicMessages,
+            wire: llm_proxy_adapters::ClientWireRequest::new(
+                llm_proxy_adapters::ClientWireFormat::AnthropicMessages,
                 body,
             ),
         },

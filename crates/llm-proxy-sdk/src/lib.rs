@@ -6,7 +6,7 @@
 //!
 //! ```no_run
 //! use std::time::Duration;
-//! use llm_proxy_sdk::prelude::*;
+//! use llm_proxy_sdk::{ProxyBuilder, core};
 //!
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 //! # let app_config = core::AppConfig {
@@ -49,14 +49,20 @@
 //! ```
 //!
 //! Cargo features: `server` (the axum binding, default), `sqlite` (the
-//! persistent ledger, default), `admin` (the usage API), `guardrails`
-//! (request and response pattern guardrails), `semantic-cache` (the optional
-//! semantic cache, plan 09 step 5), `endpoint-families` (the non-chat routes,
-//! plan 09 step 7). With all defaults off you get the engine, adapters and
-//! transport only.
+//! persistent ledger, default), `tiktoken` (real BPE token counting, default),
+//! `admin` (the usage API, queries and the reported-usage ingest),
+//! `guardrails` (request and response pattern guardrails), `semantic-cache`
+//! (the optional semantic cache, plan 09 step 5), `endpoint-families` (the
+//! non-chat routes, plan 09 step 7) and `full` (`server`, `sqlite` and
+//! `admin` together). With all defaults off the axum binding is gone and
+//! `storage` has no persistent ledger; every other layer crate is still
+//! re-exported.
 
 #![deny(missing_docs)]
 
+// Each layer crate is reachable through its module alias alone: an item is
+// `llm_proxy_sdk::engine::Engine`, never also `llm_proxy_sdk::Engine` or a
+// prelude name. Nothing is re-exported from this root a second time.
 pub use llm_proxy_adapters as adapters;
 pub use llm_proxy_core as core;
 pub use llm_proxy_engine as engine;
@@ -66,17 +72,6 @@ pub use llm_proxy_server as server;
 pub use llm_proxy_storage as storage;
 pub use llm_proxy_transport as transport;
 
-pub use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, AllowAllAdmission, Cache,
-    CacheEntry, CacheKey, ClientDialect, ConfigCredentialSource, ConfigSource, Engine,
-    EngineBuilder, EngineError, EngineRequest, EngineResponse, EngineStream, EventBusSink, Guard,
-    GuardDecision, InboundRequest, ModelCatalogService, NoCache, RegistryRouter, ResolvedTarget,
-    RouteQuery, Router, StaticConfigSource, TransportTable, UsageSink, write_catalog_atomic,
-};
-
-#[cfg(feature = "server")]
-pub use llm_proxy_server::{AppState, BuildInfo, build_router};
-
 use std::sync::Arc;
 
 /// Assembles the proxy stack from code (plan 03, step 5): providers,
@@ -84,7 +79,7 @@ use std::sync::Arc;
 /// use, or (with the `server` feature) an axum `Router` to mount.
 ///
 /// TOML configuration remains the `llm-proxy` daemon's path; a builder-made
-/// config is just another [`ConfigSource`].
+/// config is just another [`engine::ConfigSource`].
 #[derive(Debug, Default)]
 pub struct ProxyBuilder {
     inner: EngineBuilderSpec,
@@ -170,17 +165,17 @@ impl ConfiguredProxy {
     ///
     /// # Errors
     ///
-    /// [`EngineError`] when the provider set names protocols no registered
-    /// adapter serves, or the transport client cannot be built from the
-    /// config's `[server.upstream_timeouts]`.
-    pub fn engine(self) -> Result<Engine, EngineError> {
+    /// [`engine::EngineError`] when the provider set names protocols no
+    /// registered adapter serves, or the transport client cannot be built from
+    /// the config's `[server.upstream_timeouts]`.
+    pub fn engine(self) -> Result<engine::Engine, engine::EngineError> {
         let registry = core::ProviderRegistry::from_providers(self.inner.providers)
-            .map_err(|error| EngineError::Internal(error.to_string()))?;
+            .map_err(|error| engine::EngineError::Internal(error.to_string()))?;
         let client =
             transport::ProxyClient::try_with_timeouts(&self.config.server.upstream_timeouts)
-                .map_err(|error| EngineError::Internal(error.to_string()))?;
-        let mut builder = EngineBuilder::from_parts(
-            Arc::new(StaticConfigSource::new(Arc::new(self.config))),
+                .map_err(|error| engine::EngineError::Internal(error.to_string()))?;
+        let mut builder = engine::EngineBuilder::from_parts(
+            Arc::new(engine::StaticConfigSource::new(Arc::new(self.config))),
             Arc::new(registry),
             self.inner.adapters.unwrap_or_else(|| {
                 Arc::new(llm_proxy_adapters::ProviderAdapterRegistry::builtin())
@@ -195,20 +190,4 @@ impl ConfiguredProxy {
         }
         builder.build()
     }
-}
-
-/// The names most embedders need, in one glob.
-pub mod prelude {
-    #[cfg(feature = "server")]
-    pub use crate::{AppState, BuildInfo, build_router, server};
-    pub use crate::{
-        ClientDialect, ConfiguredProxy, Engine, EngineBuilder, EngineError, EngineRequest,
-        InboundRequest, ProxyBuilder, adapters, core, engine, protocol, storage, transport,
-    };
-    pub use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
-    pub use llm_proxy_core::{
-        AppConfig, AuthStyle, ProviderAdapterConfig, ProviderConfig, ProviderRegistry,
-        ProviderRouteKind, ProviderRoutesConfig,
-    };
-    pub use llm_proxy_storage::{EventBus, NoopBus, ProxyEvent};
 }

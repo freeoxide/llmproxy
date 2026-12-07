@@ -48,14 +48,12 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use llm_proxy_adapters::ProviderError;
-use llm_proxy_adapters::request::{AuthHeaders, ProxyRequest};
+use llm_proxy_adapters::{AuthHeaders, ProviderError, ProxyRequest};
 use llm_proxy_core::{ProviderRouteKind, ProviderRouteResolutionError};
 use llm_proxy_engine::EngineError;
 use llm_proxy_protocol::core::{ModelRef, Usage};
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived, ResponseCompleted};
-use llm_proxy_transport::ProxyClient;
-use llm_proxy_transport::client::UpstreamResponse;
+use llm_proxy_transport::{ProxyClient, UpstreamResponse};
 use secrecy::SecretString;
 use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
@@ -258,16 +256,11 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
     // attributed pair of rows (caller, provider, route kind) instead of
     // an unattributable failure row alone.
     let registry = state.providers();
-    let (requested_model, outbound_body, outbound_content_type) =
-        match prepare_body(spec, &body, headers, &registry, provider) {
+    let (outbound_body, outbound_content_type) =
+        match prepare_egress(state, &mut ctx, spec, &body, headers, &registry) {
             Ok(prepared) => prepared,
-            Err(refusal) => {
-                emit_family_request(state.event_bus(), &ctx);
-                return family_error(state.event_bus(), &ctx, &refusal);
-            }
+            Err(refusal) => return family_error(state.event_bus(), &ctx, &refusal),
         };
-    ctx.requested_model = requested_model;
-    emit_family_request(state.event_bus(), &ctx);
 
     if !resource.is_empty() && !is_plain_resource_path(resource) {
         return family_error(
@@ -682,6 +675,10 @@ fn input_estimate(spec: &FamilySpec, outbound_body: &[u8], content_type: Option<
 /// (a `GET`, a `DELETE`, a cancel) stays bodiless. The native route passes
 /// its body verbatim too and only reads the model. Returns the requested
 /// model name (for routing, admission and usage rows).
+///
+/// # Errors
+///
+/// When the aliased body cannot be encoded back as JSON.
 fn prepare_body(
     spec: &FamilySpec,
     body: &Bytes,
@@ -919,6 +916,36 @@ impl<'de> serde::Deserialize<'de> for ModelValue {
         }
         deserializer.deserialize_any(ValueVisitor)
     }
+}
+
+/// Prepares the egress body, then records the requested model on `ctx` and
+/// writes the request row. A body whose model cannot be read (a duplicate
+/// top-level `model` key, an unparseable JSON body) is refused the same way —
+/// request row first — and its refusal is returned for the caller to render.
+///
+/// # Errors
+///
+/// When the body's `model` cannot be read for a verbatim-with-model or
+/// aliased call. The request row is written before the refusal is returned.
+fn prepare_egress(
+    state: &AppState,
+    ctx: &mut FamilyContext<'_>,
+    spec: &FamilySpec,
+    body: &Bytes,
+    headers: &HeaderMap,
+    registry: &llm_proxy_core::ProviderRegistry,
+) -> Result<(Vec<u8>, Option<String>), RouteError> {
+    let (requested_model, outbound_body, outbound_content_type) =
+        match prepare_body(spec, body, headers, registry, ctx.provider) {
+            Ok(prepared) => prepared,
+            Err(refusal) => {
+                emit_family_request(state.event_bus(), ctx);
+                return Err(refusal);
+            }
+        };
+    ctx.requested_model = requested_model;
+    emit_family_request(state.event_bus(), ctx);
+    Ok((outbound_body, outbound_content_type))
 }
 
 /// The provider's answer as the client receives it: its status, the

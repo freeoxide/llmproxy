@@ -111,9 +111,12 @@ async fn handle_chat_completions_inner(
             return Err(err);
         }
     };
-    let core = openai_chat::decode_request(req)
+    let mut core = openai_chat::decode_request(req)
         .map_err(core_pipeline::protocol_error_to_route)
         .inspect_err(&emit_failed)?;
+    // The typed wire request has no field for a function tool's `strict`
+    // flag; the raw body still carries it, and same-format routes forward it.
+    openai_chat::record_unmodeled_tool_input(&raw, &mut core);
     // The raw body rides along so same-format routes can forward it verbatim
     // and the cross-format policy can name leftover fields.
     let wire = llm_proxy_adapters::ClientWireRequest::new(

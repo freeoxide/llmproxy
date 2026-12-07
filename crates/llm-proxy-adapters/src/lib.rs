@@ -1,8 +1,8 @@
 //! llm-proxy-adapters: provider codecs. Translate `llm_proxy_protocol::core`
 //! request, response and event types to and from provider-specific wire
 //! formats, with no network I/O — encoding produces a
-//! [`request::ProxyRequest`] of plain bytes and headers that the transport
-//! crate sends.
+//! [`ProxyRequest`] of plain bytes and headers that the transport crate
+//! sends.
 //!
 //! The provider set is open: built-in adapters register themselves in
 //! [`ProviderAdapterRegistry::builtin`], and an SDK user registers further
@@ -10,16 +10,16 @@
 
 #![deny(missing_docs)]
 
-pub mod anthropic;
-pub mod client_wire;
-pub mod error;
-pub mod gemini;
+mod anthropic;
+mod client_wire;
+mod error;
+mod gemini;
 pub mod mutation;
-pub mod openai_chat;
+mod openai_chat;
 pub mod reasoning;
-pub mod request;
-pub mod responses;
-pub mod sse;
+mod request;
+mod responses;
+mod sse;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -30,13 +30,17 @@ use llm_proxy_protocol::core::{CoreEvent, CoreRequest, CoreResponse, ModelRef, S
 use secrecy::SecretString;
 
 pub use anthropic::{AnthropicAdapter, AnthropicStreamDecoder};
-pub use client_wire::{ClientWireFormat, ClientWireRequest};
+pub use client_wire::{
+    ANTHROPIC_MESSAGES_REQUEST_KEYS, ClientWireFormat, ClientWireRequest, FieldDisposition,
+    OPENAI_CHAT_REQUEST_KEYS, anthropic_body_has_server_tools, apply_field_policy,
+    check_cross_format_content, extra_field_names, field_disposition,
+};
 pub use error::ProviderError;
 pub use gemini::{GeminiAdapter, GeminiStreamDecoder};
 pub use openai_chat::{OpenAiChatAdapter, OpenAiChatStreamDecoder};
-pub use request::{AuthHeaders, ProxyRequest};
+pub use request::{AuthHeaders, ProxyRequest, endpoint_without_query};
 pub use responses::{ResponsesAdapter, ResponsesStreamDecoder};
-pub use sse::{SseFrame, SseFramer};
+pub use sse::{DEFAULT_MAX_BUFFER_BYTES, SseFrame, SseFramer};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 

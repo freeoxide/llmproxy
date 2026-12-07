@@ -19,14 +19,21 @@ crates/llm-proxy-api           admin /usage API: queries; the reported-usage ing
 crates/llm-proxy-server        axum routes and error mapping
 crates/llm-proxy-sdk           facade crate (published as llm-proxy-sdk)
 
-# Optional crates (plan 09) — not in the default build; enable with the
-# daemon feature of the same name:
+# Optional crates (plan 09) — not in the default build; enable one with the
+# daemon feature named under it (cargo build -p llm-proxy-app --features <feature>):
 crates/llm-proxy-store-redis       [replica] shared limits/budgets in Redis
+                                   daemon feature: store-redis
 crates/llm-proxy-store-postgres    [replica] shared limits/budgets in Postgres
+                                   daemon feature: store-postgres
 crates/llm-proxy-admin             admin surface: keys, usage, config, UI, MCP tools
+                                   daemon feature: admin-ui
 crates/llm-proxy-semantic-cache    [server.semantic_cache]
-crates/llm-proxy-guardrails        [server.guardrails]
+                                   daemon feature: semantic-cache
+crates/llm-proxy-guardrails        [server.guardrails]; embedders wire
+                                   guards through EngineBuilder::guard
+                                   daemon feature: guardrails
 crates/llm-proxy-mcp               MCP gateway ([mcp], own tokens)
+                                   daemon feature: mcp-gateway
 
 # Language bindings (plan 10) — standalone workspaces packaged for PyPI/npm:
 bindings/python                 llm-proxy wheel (pyo3 + maturin)

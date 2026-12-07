@@ -33,10 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::StreamExt;
-use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_adapters::{
-    ProtocolName, ProviderAdapterRegistry, ProviderAdapterTarget, ProviderError, ProxyRequest,
-    protocols,
+    ClientWireFormat, ClientWireRequest, ProtocolName, ProviderAdapterRegistry,
+    ProviderAdapterTarget, ProviderError, ProxyRequest, protocols,
 };
 use llm_proxy_core::{
     AppConfig, AuthStyle, ProviderConfig, ProviderRegistry, ProviderRouteKind, ServerConfig,
@@ -311,7 +310,9 @@ fn decode_client(
         ClientWireFormat::OpenAiChatCompletions => {
             let request: ChatCompletionRequest = serde_json::from_value(body.clone())
                 .map_err(|error| BridgeError::invalid(format!("invalid request body: {error}")))?;
-            openai_chat::decode_request(request)?
+            let mut core = openai_chat::decode_request(request)?;
+            openai_chat::record_unmodeled_tool_input(body, &mut core);
+            core
         }
         ClientWireFormat::OpenAiResponses => responses::decode_request(body)?,
         ClientWireFormat::GeminiGenerateContent => {
@@ -372,11 +373,12 @@ fn encode_client_response(spec: DialectSpec, response: CoreResponse) -> Result<V
     }
 }
 
-fn body_hash(body: &Value) -> String {
-    let bytes = serde_json::to_vec(body).unwrap_or_default();
+fn body_hash(body: &Value) -> Result<String, BridgeError> {
+    let bytes = serde_json::to_vec(body)
+        .map_err(|error| BridgeError::invalid(format!("request body is not JSON: {error}")))?;
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Lowercased inbound headers for the forward allowlist.
@@ -393,20 +395,20 @@ fn engine_request(
     decoded: DecodedClient,
     options: &ExecuteOptions,
     body: &Value,
-) -> EngineRequest {
+) -> Result<EngineRequest, BridgeError> {
     let inbound = InboundRequest {
         auth: None,
         headers: normalized_headers(options),
         wire: decoded.wire,
     };
-    EngineRequest::new(
+    Ok(EngineRequest::new(
         provider,
         decoded.spec.route_kind,
         decoded.spec.dialect,
         decoded.core,
         inbound,
     )
-    .with_body_hash(body_hash(body))
+    .with_body_hash(body_hash(body)?))
 }
 
 /// The JSON facade over the engine. Clone is cheap; every clone shares the
@@ -547,7 +549,7 @@ impl Bridge {
     ) -> Result<Value, BridgeError> {
         let spec = dialect_spec(dialect)?;
         let decoded = decode_client(spec, body, options, false)?;
-        let request = engine_request(provider, decoded, options, body);
+        let request = engine_request(provider, decoded, options, body)?;
         let response: EngineResponse = self.engine.execute(request).await?;
         client_visible_response(spec, response)
     }
@@ -568,7 +570,7 @@ impl Bridge {
     ) -> Result<EventStream, BridgeError> {
         let spec = dialect_spec(dialect)?;
         let decoded = decode_client(spec, body, options, true)?;
-        let request = engine_request(provider, decoded, options, body);
+        let request = engine_request(provider, decoded, options, body)?;
         let stream: EngineStream = self.engine.execute_stream(request).await?;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let cancel = Arc::new(StreamCancel::default());
@@ -787,9 +789,19 @@ fn embedded_server_config() -> ServerConfig {
 }
 
 /// Forwards the engine's events into the consumer channel until the stream
-/// ends, the consumer goes away (its receiver drops) or the consumer
-/// cancels. Returning drops the engine stream here, which is what records
-/// the `ClientCancelled` settlement on the cancel and drop paths.
+/// ends, the consumer cancels, or the consumer goes away (its receiver
+/// drops) before the terminal event was delivered. Returning drops the
+/// engine stream here, which is what records the `ClientCancelled`
+/// settlement on the cancel and drop paths.
+///
+/// The terminal event is the same end marker [`EventStream`] honours on
+/// drop, and a provider may still be trailing usage after it (the chat
+/// completions decoder emits the usage-only chunk's `UsageDelta` after the
+/// `MessageStop`), which the consumer need not wait for. A consumer that
+/// goes away only after that event was delivered therefore does not stop
+/// the pump: the engine stream is still read to its end, and the request
+/// settles as completed with that usage rather than as `ClientCancelled`.
+/// A cancel stops the pump wherever the stream stands.
 async fn pump_events(stream: EngineStream, tx: mpsc::Sender<Value>, cancel: Arc<StreamCancel>) {
     if cancel.is_cancelled() {
         return;
@@ -797,8 +809,9 @@ async fn pump_events(stream: EngineStream, tx: mpsc::Sender<Value>, cancel: Arc<
     let mut wake = cancel.wake.subscribe();
     let EngineStream { head, tail } = stream;
     let mut tail = tail;
+    let mut past_terminal = false;
     for event in head {
-        if !send_event(&cancel, &mut wake, &tx, &event).await {
+        if !forward_event(&cancel, &mut wake, &tx, &event, &mut past_terminal).await {
             return;
         }
     }
@@ -816,7 +829,7 @@ async fn pump_events(stream: EngineStream, tx: mpsc::Sender<Value>, cancel: Arc<
             }
             event = tail.next() => match event {
                 Some(event) => {
-                    if !send_event(&cancel, &mut wake, &tx, &event).await {
+                    if !forward_event(&cancel, &mut wake, &tx, &event, &mut past_terminal).await {
                         return;
                     }
                 }
@@ -849,6 +862,27 @@ async fn send_event(
     }
 }
 
+/// Hands one event to the consumer and reports whether the pump goes on.
+/// It stops for a consumer that cancelled, or that went away before the
+/// terminal event was delivered. A send that fails for any other reason
+/// means the receiver is gone, and a consumer that put the stream down only
+/// after the terminal event has read the response to its end: the pump goes
+/// on, so the engine stream is read to its end and the request settles as
+/// completed. `past_terminal` carries that fact from one event to the next.
+async fn forward_event(
+    cancel: &StreamCancel,
+    wake: &mut watch::Receiver<bool>,
+    tx: &mpsc::Sender<Value>,
+    event: &CoreEvent,
+    past_terminal: &mut bool,
+) -> bool {
+    let sent = send_event(cancel, wake, tx, event).await;
+    if sent && matches!(event, CoreEvent::MessageStop { .. }) {
+        *past_terminal = true;
+    }
+    sent || (*past_terminal && !cancel.is_cancelled())
+}
+
 /// Cancellation state shared between an [`EventStream`] and the pump task
 /// feeding it. The flag is the decision; the `watch` channel is the wakeup,
 /// and it is level-triggered (a cancel that lands between a flag check and
@@ -878,7 +912,9 @@ struct ConsumerEnd {
 /// ends, or calling [`EventStream::cancel`], cancels the upstream request;
 /// the engine then settles it as `ClientCancelled`. A stream the consumer
 /// has read to its end — the terminal event or `None` — does not cancel on
-/// drop; the engine settles that request as completed on its own.
+/// drop: whatever the provider still sends after the terminal event (usage,
+/// usually) is read on without the consumer, and the engine settles that
+/// request as completed with it.
 ///
 /// Every method takes `&self`, so a cancel from any thread (a watchdog, a
 /// Python thread) works while another thread is blocked in
@@ -976,6 +1012,9 @@ impl EventStream {
     /// Cancel the stream: stop delivering events and settle the request as
     /// `ClientCancelled`. Idempotent, and safe to call while another thread
     /// is blocked waiting for an event.
+    ///
+    /// A cancel is a cancel even once the terminal event was delivered; only
+    /// dropping the stream after that event leaves the request to complete.
     pub fn cancel(&self) {
         self.cancel.cancelled.store(true, Ordering::Release);
         // Infallible (a `watch` send needs no receiver) and level-triggered,

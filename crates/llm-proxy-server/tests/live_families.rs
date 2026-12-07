@@ -16,7 +16,7 @@
 //! naming a live server: an `--ignored` run without it fails naming the
 //! variable, never passes silently. The pinned reference versions and
 //! containers that CI can run (llama.cpp `server-b7205`, speaches
-//! `0.7.0-cpu`, `@modelcontextprotocol/server-everything` 2.2.1,
+//! `0.8.0-cpu`, `@modelcontextprotocol/server-everything` 2.2.1,
 //! inspector 2.14.0) live in `.github/workflows/live-external.yml`,
 //! which runs these suites on a schedule. The reference setup
 //! (CPU only; GGUF models from Hugging Face in `$MODELS`):

@@ -1363,7 +1363,7 @@ mod tests {
         session: Option<&str>,
         request_id: &str,
     ) -> llm_proxy_engine::EngineRequest {
-        use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+        use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
         use llm_proxy_core::ProviderRouteKind;
         use llm_proxy_engine::{ClientDialect, EngineRequest, InboundRequest};
         use llm_proxy_protocol::core::{

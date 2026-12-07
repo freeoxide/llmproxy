@@ -106,9 +106,13 @@ feature off, nothing it would store exists anywhere.
   complete non-streaming response it produced, bucketed by caller,
   provider, model and request shape. The bucket key additionally carries
   the request's tool definitions, tool choice, sampling parameters,
-  provider hints, route kind and message roles, so only requests of the
-  same shape share a stored response. Requests containing any non-text
-  content (images, documents, audio, tool use or results) are never
+  provider hints, route kind, message roles and a digest of the request
+  input the normalized request keeps without interpreting — unknown
+  request fields and what the client decoders read past, such as a server
+  tool or a thinking budget of zero. Only the digest joins the key, never
+  that input, so only requests of the same shape share a stored response.
+  Requests containing any non-text content (images, documents, audio,
+  tool use or results, opaque blocks, thinking, refusals) are never
   cached and never served. Streaming responses are never stored (a
   streaming lookup misses).
 - **Where:** in process memory. Nothing is written to disk; a restart

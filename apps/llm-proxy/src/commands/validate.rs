@@ -48,7 +48,8 @@ pub fn cmd_validate(config_path: Option<&Path>) -> Result<()> {
     let env = crate::provenance::RuntimeEnvOverrides {
         rust_log_format: std::env::var("RUST_LOG_FORMAT").ok(),
     };
-    let report = crate::provenance::provenance_report(&raw, &app_config, &env);
+    let report = crate::provenance::provenance_report(&raw, &app_config, &env)
+        .with_context(|| format!("reporting the resolved settings of {}", path.display()))?;
     println!();
     println!(
         "=== Resolved settings ({}) ===",

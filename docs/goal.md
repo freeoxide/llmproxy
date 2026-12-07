@@ -42,7 +42,7 @@ be combined without breaking each other.
 - Provider selection stays out of request headers.
 
 This amends locked decisions 1 and 2 in `docs/completed/remodel-proxy.md`. The
-source-guard tests stay in place until pools are built.
+source-guard tests against global model routing stay in place.
 
 ### Deployment
 

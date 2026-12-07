@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::http::{StatusCode, header};
 use axum::routing::post;
-use llm_proxy_adapters::client_wire::{ClientWireFormat, ClientWireRequest};
+use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
     AppConfig, AuthStyle, BudgetWindow, ClientKeySpec, KeyBudgetConfig, KeyWindowLimits,
     PoolConfig, PoolStrategy, ProviderAdapterConfig, ProviderConcurrencyConfig, ProviderConfig,

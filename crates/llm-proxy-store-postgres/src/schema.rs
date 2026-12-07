@@ -100,3 +100,19 @@ CREATE INDEX IF NOT EXISTS admission_leases_created_at_idx ON admission_leases (
 CREATE INDEX IF NOT EXISTS admission_windows_bucket_end_idx ON admission_windows (bucket_end);
 CREATE INDEX IF NOT EXISTS affinity_pins_last_served_idx ON affinity_pins (last_served);
 "#;
+
+/// Every relation [`SCHEMA_SQL`] declares, by name.
+pub(crate) fn relations() -> impl Iterator<Item = &'static str> {
+    SCHEMA_SQL.lines().filter_map(|line| {
+        ["CREATE TABLE IF NOT EXISTS ", "CREATE INDEX IF NOT EXISTS "]
+            .into_iter()
+            .find_map(|prefix| line.trim_start().strip_prefix(prefix))
+            .and_then(|rest| rest.split_whitespace().next())
+    })
+}
+
+/// How many of those relations are missing, each resolved by name the way
+/// the store's own queries resolve it.
+pub(crate) const MISSING_RELATIONS_SQL: &str = "SELECT count(*) \
+     FROM unnest($1::text[]) AS declared (name) \
+     WHERE to_regclass(declared.name) IS NULL";
