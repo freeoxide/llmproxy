@@ -1265,20 +1265,22 @@ async fn run_request_guards(
         .guards
         .iter()
         .any(|guard| guard.may_transform_request());
-    let rendered = |core: &CoreRequest| serde_json::to_vec(core).ok();
-    let before = rewrites.then(|| rendered(&req.core));
+    let rendered = |core: &CoreRequest| {
+        serde_json::to_vec(core).map_err(|error| EngineError::Internal(error.to_string()))
+    };
+    let before = rewrites.then(|| rendered(&req.core)).transpose()?;
     for guard in &inner.guards {
         if let GuardDecision::Reject(message) = guard.inspect_request(&req.core).await? {
             return Err(EngineError::InvalidRequest(message));
         }
         guard.transform_request(&mut req.core).await?;
     }
-    let after = rewrites.then(|| rendered(&req.core));
+    let after = rewrites.then(|| rendered(&req.core)).transpose()?;
     match (before, after) {
         (None, None) => {}
         (Some(before), Some(after)) if before == after => {}
-        // Rewritten, or it does not render: the client's raw bytes are no
-        // longer the truth, so the same-format passthrough must not go on.
+        // Rewritten: the client's raw bytes are no longer the truth, so the
+        // same-format passthrough must not go on.
         _ => req.inbound.wire.force_core_encode = true,
     }
     Ok(())
