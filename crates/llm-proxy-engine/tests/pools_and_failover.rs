@@ -19,14 +19,15 @@ use axum::routing::post;
 use futures::StreamExt;
 use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
-    AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, IdempotencyConfig, ModelId,
-    ModelPricing, PoolConfig, PoolStrategy, ProviderAdapterConfig, ProviderConfig,
+    AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, Counter, IdempotencyConfig,
+    ModelId, ModelPricing, PoolConfig, PoolStrategy, ProviderAdapterConfig, ProviderConfig,
     ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
     UpstreamTimeoutsConfig,
 };
 use llm_proxy_engine::{
-    Affinity, AffinityTable, ClientDialect, CooldownReason, CooldownStore, Cooldowns, Engine,
-    EngineBuilder, EngineError, EngineRequest, Guard, GuardDecision, MemoryCache, RestingCooldown,
+    Admission, AdmissionClaim, AdmissionTicket, Affinity, AffinityTable, ClientDialect,
+    CooldownReason, CooldownStore, Cooldowns, Engine, EngineBuilder, EngineError, EngineRequest,
+    Guard, GuardDecision, MemoryCache, RestingCooldown,
 };
 use llm_proxy_protocol::core::{
     CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreResponse, CoreRole, ModelRef,
@@ -3628,6 +3629,97 @@ async fn cheapest_sends_the_request_to_the_lowest_priced_member() {
         ["from-a"; 3],
         "an unpriced pool keeps the failover order"
     );
+}
+
+/// An admission step that records every reservation's input estimate and
+/// admits everything, so a test can observe exactly what one request
+/// reserved.
+#[derive(Debug, Default)]
+struct RecordingAdmission {
+    estimates: std::sync::Mutex<Vec<u64>>,
+}
+
+impl RecordingAdmission {
+    fn estimates(&self) -> Vec<u64> {
+        self.estimates.lock().expect("estimates lock").clone()
+    }
+}
+
+#[async_trait]
+impl Admission for RecordingAdmission {
+    async fn reserve(&self, claim: &AdmissionClaim<'_>) -> Result<AdmissionTicket, EngineError> {
+        self.estimates
+            .lock()
+            .expect("estimates lock")
+            .push(claim.estimated_input_tokens);
+        Ok(AdmissionTicket::default())
+    }
+}
+
+#[tokio::test]
+async fn the_input_estimate_is_counted_once_per_request_however_many_members_are_candidates() {
+    // Three priced members: `cheapest` prices every one of them with the
+    // request's input estimate, so a count taken per candidate would show.
+    for stream in [false, true] {
+        let (members, calls) = if stream {
+            let mut members = Vec::new();
+            for tag in ["a", "b", "c"] {
+                let endpoint = spawn_upstream(upstream_tagged_stream(tag, 0)).await;
+                members.push(member(tag, endpoint, None));
+            }
+            (members, None)
+        } else {
+            let (members, calls) = tagged_members(&["a", "b", "c"], &[0, 0, 0]).await;
+            (members, Some(calls))
+        };
+        let members: Vec<_> = members
+            .into_iter()
+            .map(|member| priced(member, 2, 10))
+            .collect();
+        let admission = Arc::new(RecordingAdmission::default());
+        let registry = ProviderRegistry::from_parts(
+            members,
+            vec![routed(
+                "cost",
+                &["a", "b", "c"],
+                PoolStrategy::Cheapest,
+                &[],
+                one_attempt(Duration::from_secs(30)),
+            )],
+        )
+        .expect("registry with pools");
+        let engine = EngineBuilder::new(test_config())
+            .providers(Arc::new(registry))
+            .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+            .build()
+            .expect("engine builds");
+
+        let request = saying("cost", "hello", None, stream);
+        let expected =
+            llm_proxy_engine::preflight::estimate_input_tokens(&Counter::new(), &request.core);
+        let served = if stream {
+            let committed = engine
+                .execute_stream(request)
+                .await
+                .expect("the stream commits");
+            stream_text(committed).await
+        } else {
+            response_text(&engine.execute(request).await.expect("served"))
+        };
+        assert_eq!(served, "from-a", "all three price alike, so a serves");
+        assert_eq!(
+            admission.estimates(),
+            vec![expected],
+            "{stream:?}: one request over three candidates reserves exactly one input estimate"
+        );
+        if let Some(calls) = calls {
+            assert_eq!(
+                call_counts(&calls),
+                [1, 0, 0],
+                "{stream:?}: the request went to one member once"
+            );
+        }
+    }
 }
 
 #[tokio::test]
