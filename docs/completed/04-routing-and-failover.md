@@ -169,7 +169,10 @@ Add pools, retries and failover on top of the routing decision in the
   (`an_engine_rebuilt_by_the_state_keeps_the_sessions_pinned`), and the
   replica stores keep them across a restart
   (`a_pin_recorded_by_one_replica_holds_on_another_and_is_kept_for_a_day`
-  in `crates/llm-proxy-store-redis/tests/replica_state.rs`).
+  in `crates/llm-proxy-store-redis/tests/replica_state.rs`). Without a
+  replica store the table lives in memory, so on the default single node
+  a restart drops every pin; after one, each session is pinned again by
+  the same rule once a response is worth a new pin.
 - A pool's `strategy` picks the member a request starts on: `ordered` (the
   default: the failover order), `rotate` (each request starts one healthy
   member further along), `weighted` (smooth weighted round robin by each
