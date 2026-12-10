@@ -4250,6 +4250,53 @@ fn upstream_tagged_stream(tag: &'static str, fail_first: u32) -> Router {
     )
 }
 
+/// An SSE upstream that serves its first `healthy_calls` calls, then always
+/// fails: lets a test pin a session to a member before killing it.
+fn upstream_stream_dies_after(tag: &'static str, healthy_calls: u32) -> Router {
+    let calls = Arc::new(std::sync::Mutex::new(0u32));
+    Router::new().route(
+        "/{*path}",
+        post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                let call = {
+                    let mut calls = calls.lock().expect("call counter");
+                    *calls += 1;
+                    *calls
+                };
+                if call > healthy_calls {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":"died"}"#.to_owned(),
+                    )
+                        .into_response();
+                }
+                let events = vec![
+                    Event::default().event("message_start").data(
+                        r#"{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}}"#,
+                    ),
+                    Event::default().event("content_block_delta").data(format!(
+                        r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"from-{tag}"}}}}"#
+                    )),
+                    Event::default()
+                        .event("message_stop")
+                        .data(r#"{"type":"message_stop"}"#),
+                ];
+                let stream = futures::stream::iter(
+                    events.into_iter().map(Ok::<_, std::convert::Infallible>),
+                );
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Sse::new(stream).into_response(),
+                )
+                    .into_response()
+            }
+        }),
+    )
+}
+
 /// The text a committed stream carries, read to its end.
 async fn stream_text(stream: llm_proxy_engine::EngineStream) -> String {
     let mut text = String::new();
@@ -4378,6 +4425,80 @@ async fn a_pinned_session_stays_on_its_member_in_a_stream_under_rotate() {
             "{on_conflict:?}: streams without a session keep taking the pool's turns in order"
         );
     }
+}
+
+#[tokio::test]
+async fn a_pinned_session_on_a_weighted_pool_fails_over_to_the_rounds_pick_in_a_stream() {
+    // a serves two streams, then fails; b and c always serve.
+    let mut pool = routed(
+        "sticky-stream",
+        &["a", "b", "c"],
+        PoolStrategy::Weighted,
+        &[("a", 9), ("b", 1), ("c", 8)],
+        one_attempt(Duration::from_secs(30)),
+    );
+    pool.affinity = AffinityConfig {
+        sticky: true,
+        on_conflict: AffinityConflictPolicy::Strip,
+        ..Default::default()
+    };
+    let (engine, bus) = build_engine(
+        vec![
+            member(
+                "a",
+                spawn_upstream(upstream_stream_dies_after("a", 2)).await,
+                None,
+            ),
+            member(
+                "b",
+                spawn_upstream(upstream_tagged_stream("b", 0)).await,
+                None,
+            ),
+            member(
+                "c",
+                spawn_upstream(upstream_tagged_stream("c", 0)).await,
+                None,
+            ),
+        ],
+        vec![pool],
+    );
+
+    // a outweighs the rest, so the session's first stream is a's and pins
+    // it there; the pin keeps the second stream on a, ahead of c.
+    for _ in 0..2 {
+        let stream = engine
+            .execute_stream(session_stream("sticky-stream", "sess-weighted-stream"))
+            .await
+            .expect("served by the pinned member");
+        assert_eq!(stream_text(stream).await, "from-a");
+    }
+
+    // a has now paid twice, so c is the pick: once a fails, the ladder
+    // reaches c before b.
+    let third = engine
+        .execute_stream(session_stream("sticky-stream", "sess-weighted-stream"))
+        .await
+        .expect("a fails and the stream fails over");
+    assert_eq!(
+        stream_text(third).await,
+        "from-c",
+        "the pinned member, then the round's pick"
+    );
+    let rows = attempts(&bus);
+    let walked: Vec<(&str, AttemptOutcome)> = rows
+        .iter()
+        .map(|row| (row.provider.as_str(), row.outcome))
+        .collect();
+    assert_eq!(
+        walked,
+        [
+            ("a", AttemptOutcome::Streaming),
+            ("a", AttemptOutcome::Streaming),
+            ("a", AttemptOutcome::Failed),
+            ("c", AttemptOutcome::Streaming),
+        ],
+        "the ladder walks the pinned member, then the pick, and never reaches b"
+    );
 }
 
 /// A stream's `message_start`: seven input tokens and nothing of the
