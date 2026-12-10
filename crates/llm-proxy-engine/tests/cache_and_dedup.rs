@@ -21,11 +21,13 @@ use llm_proxy_core::{
     ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, ClientDialect, Engine,
-    EngineBuilder, EngineError, EngineRequest, EngineStream, InboundRequest, MemoryCache,
+    Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, Cache, CacheEntry, CacheKey,
+    ClientDialect, Engine, EngineBuilder, EngineError, EngineRequest, EngineStream, Guard,
+    GuardDecision, InboundRequest, MemoryCache,
 };
 use llm_proxy_protocol::core::{
-    CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, Cost, ModelRef, SamplingOptions,
+    CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreResponse, CoreRole, Cost, ModelRef,
+    SamplingOptions, StopReason,
 };
 use llm_proxy_storage::{EventBus, ProxyEvent, RecordingBus};
 use rust_decimal::Decimal;
@@ -119,8 +121,11 @@ fn test_config() -> AppConfig {
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
             cache: Default::default(),
             idempotency: Default::default(),
             metrics: Default::default(),
@@ -375,6 +380,51 @@ async fn identical_concurrent_requests_share_one_upstream_call() {
     let misses = rows.len() - hits;
     assert_eq!(misses, 1, "exactly one request made the upstream call");
     assert_eq!(hits, 3, "the three joiners are recorded as served copies");
+}
+
+#[tokio::test]
+async fn a_non_streaming_served_copy_shows_its_own_latency_as_its_ttft() {
+    // One 150 ms upstream call, joined by a second request: the joiner's
+    // answer arrives whole too, when the leader's does.
+    let upstream = CountingUpstream::new(Duration::from_millis(150));
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_engine(endpoint, Arc::clone(&bus), None);
+
+    let (leader, joiner) = futures::future::join(
+        engine.execute(
+            engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-lead"),
+        ),
+        engine.execute(
+            engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-join"),
+        ),
+    )
+    .await;
+    leader.expect("the leader is answered");
+    joiner.expect("the joiner shares the leader's answer");
+
+    let rows: Vec<llm_proxy_storage::ResponseCompleted> = bus
+        .snapshot()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::ResponseCompleted(row) => Some(row),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 2, "one row per request: {rows:?}");
+    assert_eq!(
+        rows.iter().filter(|row| row.cache_hit).count(),
+        1,
+        "the joiner is the served copy: {rows:?}"
+    );
+    for row in &rows {
+        assert!(row.latency_ms > 0, "both waited for the upstream: {row:?}");
+        assert_eq!(
+            row.ttft_ms,
+            Some(row.latency_ms),
+            "an answer that arrives whole shows its first token with its last: {row:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -988,9 +1038,10 @@ async fn without_the_opt_in_the_idempotency_header_is_ignored() {
     );
 }
 
-#[tokio::test]
-async fn a_streaming_outcome_replays_as_a_stream_for_a_matching_retry() {
-    let app = Router::new().route(
+/// A clean three-chunk Anthropic stream whose first chunk comes 40 ms after
+/// the request.
+fn delayed_clean_stream_router() -> Router {
+    Router::new().route(
         "/{*path}",
         axum::routing::post(|| async {
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1016,8 +1067,12 @@ async fn a_streaming_outcome_replays_as_a_stream_for_a_matching_retry() {
             )
                 .into_response()
         }),
-    );
-    let endpoint = spawn_upstream(app).await;
+    )
+}
+
+#[tokio::test]
+async fn a_streaming_outcome_replays_as_a_stream_for_a_matching_retry() {
+    let endpoint = spawn_upstream(delayed_clean_stream_router()).await;
     let bus = Arc::new(RecordingBus::new());
     let admission = Arc::new(CountingAdmission::default());
     let engine = engine_with(
@@ -1076,6 +1131,74 @@ async fn a_streaming_outcome_replays_as_a_stream_for_a_matching_retry() {
     let rows = completed_rows(&bus);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows.iter().filter(|(hit, _)| *hit).count(), 1);
+}
+
+#[tokio::test]
+async fn a_replayed_stream_records_when_its_first_event_was_handed_out() {
+    let endpoint = spawn_upstream(delayed_clean_stream_router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_idempotent_engine(endpoint, Arc::clone(&bus));
+
+    let first = engine
+        .execute_stream(engine_request(
+            true,
+            "stream idem",
+            "caller-a",
+            Some("key-s"),
+        ))
+        .await
+        .expect("first streams");
+    let stored = first.head.len() + first.tail.count().await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let replay = engine
+        .execute_stream(engine_request(
+            true,
+            "stream idem",
+            "caller-a",
+            Some("key-s"),
+        ))
+        .await
+        .expect("matching streaming retry replays the stored events");
+    // The replay's caller takes its first event at once, then stalls.
+    let mut tail = replay.tail;
+    assert!(
+        tail.next().await.is_some(),
+        "the replay hands out its stored events"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rest = tail.count().await;
+    assert_eq!(
+        replay.head.len() + 1 + rest,
+        stored,
+        "the whole stored stream is handed out"
+    );
+
+    let rows: Vec<llm_proxy_storage::ResponseCompleted> = bus
+        .snapshot()
+        .into_iter()
+        .filter_map(|event| match event {
+            ProxyEvent::ResponseCompleted(row) => Some(row),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 2, "the request and its replay each have a row");
+    let replayed = rows
+        .into_iter()
+        .find(|row| row.cache_hit)
+        .expect("the replay's row");
+    let ttft_ms = replayed
+        .ttft_ms
+        .expect("a replay records when its first event was handed out");
+    assert!(
+        ttft_ms < 300,
+        "the first event of a replay is handed out at once, not at its end: ttft {ttft_ms} ms"
+    );
+    assert!(
+        replayed.latency_ms >= 300,
+        "the latency runs to the end of the replay: {} ms",
+        replayed.latency_ms
+    );
 }
 
 /// A streaming upstream that commits the caller with one valid event and
@@ -1557,6 +1680,8 @@ async fn stop_with_charges_the_cost_of_the_member_that_reported_the_prefix() {
         vec![PoolConfig {
             name: "both".to_owned(),
             members: vec!["first".to_owned(), "second".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: RetryConfig {
                 max_attempts: 2,
                 backoff: Duration::from_millis(10),
@@ -2230,10 +2355,9 @@ async fn a_key_reused_across_providers_is_a_client_error() {
     );
 }
 
-/// A pre-call guard that counts its inspections, waits (so a joiner attaches
-/// to the leader's share) and then rejects the request, for the streaming
-/// refusal propagation. A joiner parks on the share before slot 7, so only
-/// the leader's request is inspected.
+/// A pre-call guard that counts its inspections, waits (so two identical
+/// requests are inspected at once) and then rejects the request, for the
+/// streaming refusal propagation.
 #[derive(Debug)]
 struct SlowRejectingGuard {
     inspections: Arc<AtomicUsize>,
@@ -2313,10 +2437,12 @@ async fn a_streaming_leaders_admission_refusal_reaches_its_joiners() {
     );
 }
 
+/// The pre-call guards run before any stream share is joined, so two
+/// identical streaming requests are each refused by their own inspection:
+/// neither starts a flight, neither reaches the upstream, and each records
+/// its own failed row with the same 400.
 #[tokio::test]
-async fn a_streaming_leaders_guard_rejection_reaches_its_joiners() {
-    // Same rule for a pre-call guard rejection: the joiner gets the leader's
-    // 400 with its message, not an internal error.
+async fn a_guard_refused_stream_refuses_its_joiner_too() {
     let upstream = CountingUpstream::new(Duration::ZERO);
     let endpoint = spawn_upstream(upstream.router()).await;
     let bus = Arc::new(RecordingBus::new());
@@ -2329,25 +2455,154 @@ async fn a_streaming_leaders_guard_rejection_reaches_its_joiners() {
         .build()
         .expect("engine builds");
 
-    let leader = engine.execute_stream(engine_request(true, "shared stream", "caller-a", None));
-    let joiner = engine.execute_stream(
-        engine_request(true, "shared stream", "caller-a", None).with_request_id("req-joiner"),
+    let first = engine.execute_stream(engine_request(true, "shared stream", "caller-a", None));
+    let second = engine.execute_stream(
+        engine_request(true, "shared stream", "caller-a", None).with_request_id("req-second"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (first, second) = futures::future::join(first, second).await;
 
-    let leader_err = leader.expect_err("the leader is rejected by the guard");
-    let joiner_err = joiner.expect_err("the joiner is rejected the same way");
+    let first_err = first.expect_err("the first request is rejected by the guard");
+    let second_err = second.expect_err("the second is rejected by its own inspection");
     assert!(
-        matches!(&joiner_err, EngineError::InvalidRequest(message) if message.contains("prompt blocked")),
-        "the joiner must see the leader's guard rejection, got {joiner_err:?}"
+        matches!(&second_err, EngineError::InvalidRequest(message) if message.contains("prompt blocked")),
+        "the second request gets the guard's rejection, got {second_err:?}"
     );
-    assert_eq!(joiner_err.status_code(), 400);
-    assert_eq!(joiner_err.kind_name(), leader_err.kind_name());
+    assert_eq!(second_err.status_code(), 400);
+    assert_eq!(second_err.kind_name(), first_err.kind_name());
     assert_eq!(
         inspections.load(Ordering::SeqCst),
-        1,
-        "the guard inspected the leader's request only; the joiner joined without its own inspection"
+        2,
+        "the guard inspects both requests: neither joins the other's share"
     );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    let refused_rows = failed_rows(&bus);
+    assert_eq!(
+        refused_rows.len(),
+        2,
+        "each refused request records its own failed row"
+    );
+    assert!(refused_rows.contains(&"req-second".to_owned()));
+}
+
+/// A cache that answers every lookup with one stored response and counts
+/// the lookups it is asked.
+#[derive(Debug)]
+struct AnswerEverything {
+    entry: CacheEntry,
+    lookups: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Cache for AnswerEverything {
+    async fn lookup(&self, _key: &CacheKey<'_>) -> Result<Option<CacheEntry>, EngineError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(self.entry.clone()))
+    }
+}
+
+/// A pre-call guard that refuses a prompt naming `forbidden`.
+#[derive(Debug)]
+struct RefuseForbidden;
+
+#[async_trait]
+impl Guard for RefuseForbidden {
+    async fn inspect_request(&self, request: &CoreRequest) -> Result<GuardDecision, EngineError> {
+        let names_forbidden = request.messages.iter().any(|message| {
+            message.content.iter().any(|content| {
+                matches!(content, CoreContent::Text { text, .. } if text.contains("forbidden"))
+            })
+        });
+        Ok(if names_forbidden {
+            GuardDecision::Reject("this request names forbidden content".to_owned())
+        } else {
+            GuardDecision::Allow
+        })
+    }
+}
+
+/// The rule between a pre-call guard and the cache: the guard judges every
+/// request first, so the cache is never even asked about one it refuses.
+#[tokio::test]
+async fn a_cache_hit_never_answers_what_a_pre_call_guard_refuses() {
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
+    let cache = AnswerEverything {
+        entry: CacheEntry {
+            response: CoreResponse {
+                id: Some("msg_cached".to_owned()),
+                model: ModelRef {
+                    requested: "claude-sonnet-4-6".to_owned(),
+                    upstream: None,
+                },
+                content: vec![CoreContent::Text {
+                    text: "the cached answer".to_owned(),
+                    cache: None,
+                }],
+                stop_reason: StopReason::EndTurn,
+                stop_sequence: None,
+                usage: Default::default(),
+                provider_meta: Default::default(),
+                cost: None,
+            },
+            events: Vec::new(),
+        },
+        lookups: Arc::new(AtomicUsize::new(0)),
+    };
+    let lookups = Arc::clone(&cache.lookups);
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .guard(Arc::new(RefuseForbidden))
+        .cache(Arc::new(cache))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+
+    let refused = engine
+        .execute(engine_request(
+            false,
+            "What is the forbidden capital of France?",
+            "caller-a",
+            None,
+        ))
+        .await
+        .expect_err("the guard refuses what the cache would have answered");
+    assert!(matches!(
+        &refused,
+        EngineError::InvalidRequest(message) if message.contains("forbidden")
+    ));
+    assert_eq!(
+        failed_rows(&bus).len(),
+        1,
+        "the refusal is recorded as a failed request"
+    );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        0,
+        "the cache was never asked"
+    );
+
+    let served = engine
+        .execute(engine_request(
+            false,
+            "What is the capital of France?",
+            "caller-a",
+            None,
+        ))
+        .await
+        .expect("a request the guard allows is served");
+    assert_eq!(
+        response_text(&served),
+        "the cached answer",
+        "the cache still answers what the guard allows"
+    );
+    assert_eq!(
+        lookups.load(Ordering::SeqCst),
+        1,
+        "one lookup, for the allowed request"
+    );
+    assert_eq!(engine.metrics().get_snapshot().cache_hits, 1);
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
 }
 

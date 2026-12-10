@@ -17,13 +17,13 @@ use futures::StreamExt;
 use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
     AppConfig, AuthStyle, ProviderAdapterConfig, ProviderConfig, ProviderRegistry,
-    ProviderRouteKind, ProviderRoutesConfig, ServerConfig,
+    ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
 };
 use llm_proxy_engine::{ClientDialect, Engine, EngineBuilder, EngineRequest, InboundRequest};
 use llm_proxy_protocol::core::{
     CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreRole, ModelRef, SamplingOptions,
 };
-use llm_proxy_storage::{EventBus, ProxyEvent, RecordingBus};
+use llm_proxy_storage::{EventBus, ProxyEvent, RecordingBus, ResponseCompleted};
 
 async fn spawn_upstream(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -95,8 +95,11 @@ fn test_config() -> AppConfig {
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
         },
         auth: Default::default(),
         storage: None,
@@ -199,6 +202,25 @@ fn build_engine_for(provider: ProviderConfig, bus: Arc<RecordingBus>) -> Engine 
         .event_bus(bus as Arc<dyn EventBus>)
         .build()
         .expect("engine builds")
+}
+
+/// The one completed row the bus has recorded, once the stream task that
+/// writes it has got there.
+async fn completed_row(bus: &RecordingBus) -> ResponseCompleted {
+    for _ in 0..200 {
+        let recorded = bus.snapshot().into_iter().find_map(|event| match event {
+            ProxyEvent::ResponseCompleted(done) => Some(done),
+            _ => None,
+        });
+        if let Some(done) = recorded {
+            return done;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "no ResponseCompleted row was recorded: {:?}",
+        bus.snapshot()
+    )
 }
 
 /// A fake upstream that records every request body it receives and always
@@ -320,11 +342,18 @@ const START_DEADLINE: Duration = Duration::from_millis(750);
 /// upstream ended would impose on its first event.
 const PER_EVENT_DEADLINE: Duration = Duration::from_millis(600);
 
-#[tokio::test]
-async fn streaming_pipeline_delivers_events_incrementally_not_buffered() {
-    let app = Router::new().route(
+/// A test duration in whole milliseconds.
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).expect("a test duration fits a u64 of milliseconds")
+}
+
+/// A clean four-chunk Anthropic stream (`message_start`, a text delta, the
+/// final usage, `message_stop`), each chunk one [`UPSTREAM_CHUNK_GAP`] after
+/// the last, the first one `silent_for` later still.
+fn chunked_stream_router(silent_for: Duration) -> Router {
+    Router::new().route(
         "/{*path}",
-        post(|| async {
+        post(move || async move {
             let chunks = vec![
                 bytes::Bytes::from(
                     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_i\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
@@ -337,18 +366,27 @@ async fn streaming_pipeline_delivers_events_incrementally_not_buffered() {
                 ),
                 bytes::Bytes::from("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"),
             ];
-            let body_stream = futures::stream::iter(chunks).then(|chunk| async move {
-                tokio::time::sleep(UPSTREAM_CHUNK_GAP).await;
-                Ok::<bytes::Bytes, std::convert::Infallible>(chunk)
-            });
+            let body_stream = futures::stream::iter(chunks)
+                .enumerate()
+                .then(move |(index, chunk)| async move {
+                    if index == 0 {
+                        tokio::time::sleep(silent_for).await;
+                    }
+                    tokio::time::sleep(UPSTREAM_CHUNK_GAP).await;
+                    Ok::<bytes::Bytes, std::convert::Infallible>(chunk)
+                });
             (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "text/event-stream")],
                 Body::from_stream(body_stream).into_response(),
             )
         }),
-    );
-    let upstream = spawn_upstream(app).await;
+    )
+}
+
+#[tokio::test]
+async fn streaming_pipeline_delivers_events_incrementally_not_buffered() {
+    let upstream = spawn_upstream(chunked_stream_router(Duration::ZERO)).await;
     let bus = Arc::new(RecordingBus::new());
     let engine = build_engine(upstream, Arc::clone(&bus));
 
@@ -407,6 +445,103 @@ async fn streaming_pipeline_delivers_events_incrementally_not_buffered() {
             |event| matches!(event, ProxyEvent::ResponseCompleted(c) if c.usage.input_tokens == 3)
         ),
         "the completed row carries provider-reported usage"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_records_when_its_first_event_arrived() {
+    let upstream = spawn_upstream(chunked_stream_router(Duration::ZERO)).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_engine(upstream, Arc::clone(&bus));
+
+    let stream = engine
+        .execute_stream(engine_request(true))
+        .await
+        .expect("stream starts");
+    let events = stream.tail.count().await;
+    assert_eq!(
+        events, 3,
+        "the three later chunks follow the committed head"
+    );
+
+    let done = completed_row(&bus).await;
+    let ttft_ms = done
+        .ttft_ms
+        .expect("a stream that emitted an event records when the first one came");
+    assert!(
+        ttft_ms >= millis(UPSTREAM_CHUNK_GAP),
+        "no event exists before the upstream's first chunk: ttft {ttft_ms} ms"
+    );
+    assert!(
+        ttft_ms < millis(2 * UPSTREAM_CHUNK_GAP),
+        "the ttft is the first chunk's arrival, not a later one's: ttft {ttft_ms} ms"
+    );
+    assert!(
+        done.latency_ms > ttft_ms,
+        "the stream ran on after its first event: ttft {ttft_ms} ms, latency {} ms",
+        done.latency_ms
+    );
+}
+
+#[tokio::test]
+async fn a_non_streaming_answer_records_its_latency_as_its_ttft() {
+    let upstream = spawn_upstream(upstream_router_anthropic_nonstream()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_engine(upstream, Arc::clone(&bus));
+
+    engine
+        .execute(engine_request(false))
+        .await
+        .expect("execute ok");
+
+    let done = completed_row(&bus).await;
+    assert_eq!(
+        done.ttft_ms,
+        Some(done.latency_ms),
+        "an answer that arrives whole shows its first token with its last"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_committed_in_silence_still_records_its_first_event() {
+    // Three gaps of silence from the upstream, well past the hold: the
+    // engine commits with an empty head, and the first event comes later.
+    let silence = 3 * UPSTREAM_CHUNK_GAP;
+    let upstream = spawn_upstream(chunked_stream_router(silence)).await;
+    let bus = Arc::new(RecordingBus::new());
+    let mut held = provider(upstream);
+    held.retry = Some(RetryConfig {
+        max_attempts: 1,
+        backoff: Duration::from_millis(5),
+        cooldown: Duration::from_millis(50),
+        total_timeout: Duration::ZERO,
+        hold: UPSTREAM_CHUNK_GAP,
+    });
+    let engine = build_engine_for(held, Arc::clone(&bus));
+
+    let stream = engine
+        .execute_stream(engine_request(true))
+        .await
+        .expect("the hold commits the silent stream");
+    assert!(
+        stream.head.is_empty(),
+        "silence past the hold commits with an empty head"
+    );
+    let events = stream.tail.count().await;
+    assert_eq!(events, 4, "every chunk still reaches the caller");
+
+    let done = completed_row(&bus).await;
+    let ttft_ms = done
+        .ttft_ms
+        .expect("a first event that comes after the hold is still recorded");
+    assert!(
+        ttft_ms >= millis(silence + UPSTREAM_CHUNK_GAP),
+        "the ttft waits out the silence: ttft {ttft_ms} ms"
+    );
+    assert!(
+        done.latency_ms > ttft_ms,
+        "the stream ran on after its first event: ttft {ttft_ms} ms, latency {} ms",
+        done.latency_ms
     );
 }
 

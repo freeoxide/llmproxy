@@ -728,7 +728,13 @@ pub struct Usage {
     pub reasoning_tokens: Option<i32>,
     /// Tokens written to the cache during this request.
     pub cache_creation_input_tokens: Option<i32>,
-    /// Tokens read from the cache during this request.
+    /// The part of `cache_creation_input_tokens` written to 1-hour cache
+    /// entries, when the provider reports that split (Anthropic's
+    /// `cache_creation` object). `Some` only for a positive count; the rest
+    /// of the total is priced as 5-minute writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<i32>,
+    /// Tokens read from the cache during the request.
     pub cache_read_input_tokens: Option<i32>,
     /// Where the usage numbers came from.
     pub provenance: UsageProvenance,
@@ -1383,6 +1389,7 @@ mod tests {
                 output_tokens: 20,
                 reasoning_tokens: Some(5),
                 cache_creation_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 cache_read_input_tokens: Some(3),
                 provenance: UsageProvenance::ProviderReported,
             },
@@ -1445,6 +1452,7 @@ mod tests {
                     output_tokens: 100,
                     reasoning_tokens: None,
                     cache_creation_input_tokens: None,
+                    cache_creation_1h_input_tokens: None,
                     cache_read_input_tokens: None,
                     provenance: UsageProvenance::ProviderReported,
                 },
@@ -1508,6 +1516,7 @@ mod tests {
             output_tokens: 200,
             reasoning_tokens: Some(42),
             cache_creation_input_tokens: Some(10),
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: Some(20),
             provenance: UsageProvenance::ProviderReported,
         };
@@ -1517,6 +1526,39 @@ mod tests {
         assert_eq!(back.cache_creation_input_tokens, Some(10));
         assert_eq!(back.cache_read_input_tokens, Some(20));
         assert_eq!(back.provenance, UsageProvenance::ProviderReported);
+    }
+
+    #[test]
+    fn usage_carries_the_1h_cache_share_only_when_reported() {
+        // Serialized by a build that had no 1-hour share to write.
+        let written_earlier = r#"{
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "reasoning_tokens": null,
+            "cache_creation_input_tokens": 10,
+            "cache_read_input_tokens": null,
+            "provenance": "ProviderReported"
+        }"#;
+        let back: Usage = serde_json::from_str(written_earlier).expect("deserialize Usage");
+        assert_eq!(back.cache_creation_1h_input_tokens, None);
+
+        let json = serde_json::to_string(&back).expect("serialize Usage");
+        assert!(
+            !json.contains("cache_creation_1h_input_tokens"),
+            "an unreported share adds no key, so the bytes stay as they were: {json}"
+        );
+
+        let reported = Usage {
+            cache_creation_1h_input_tokens: Some(6),
+            ..back
+        };
+        let json = serde_json::to_string(&reported).expect("serialize Usage");
+        assert!(
+            json.contains(r#""cache_creation_1h_input_tokens":6"#),
+            "a reported share is written: {json}"
+        );
+        let round: Usage = serde_json::from_str(&json).expect("deserialize Usage");
+        assert_eq!(round, reported);
     }
 
     #[test]
@@ -1667,6 +1709,7 @@ mod tests {
             output_tokens: i32::MAX,
             reasoning_tokens: Some(i32::MAX),
             cache_creation_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
             provenance: UsageProvenance::ProviderReported,
         };
@@ -1976,6 +2019,7 @@ mod tests {
             output_tokens: 0,
             reasoning_tokens: None,
             cache_creation_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
             cache_read_input_tokens: None,
             provenance: UsageProvenance::SyntheticZero,
         };

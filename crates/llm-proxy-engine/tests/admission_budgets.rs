@@ -17,9 +17,10 @@ use axum::http::{StatusCode, header};
 use axum::routing::post;
 use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
-    AppConfig, AuthStyle, ClientKeySpec, KeyBudgetConfig, KeyWindowLimits, PoolConfig,
-    ProviderAdapterConfig, ProviderConcurrencyConfig, ProviderConfig, ProviderRegistry,
-    ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
+    AppConfig, AuthStyle, BudgetWindow, ClientKeySpec, KeyBudgetConfig, KeyWindowLimits,
+    PoolConfig, PoolStrategy, ProviderAdapterConfig, ProviderConcurrencyConfig, ProviderConfig,
+    ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
+    WindowMetric, WindowPeriod,
 };
 use llm_proxy_engine::{
     Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, Cache, CacheEntry, CacheKey,
@@ -31,6 +32,7 @@ use llm_proxy_protocol::core::{
     SamplingOptions, Usage,
 };
 use llm_proxy_storage::{EventBus, ProxyEvent, RecordingBus};
+use time::OffsetDateTime;
 
 async fn spawn_upstream(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -135,8 +137,11 @@ fn test_config() -> AppConfig {
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
         },
         auth: Default::default(),
         storage: None,
@@ -345,11 +350,97 @@ fn fake_auth_config() -> llm_proxy_core::AuthConfig {
                     unestimatable: llm_proxy_core::UnestimatableCostPolicy::Reject,
                     assumed_max_output_tokens: 5,
                 }),
+                windows: Vec::new(),
             },
         )]),
         admin: None,
         legacy_bare_tokens: false,
     }
+}
+
+#[tokio::test]
+async fn a_cost_window_refuses_with_402_before_the_upstream_and_names_its_boundary() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ok = spawn_upstream(upstream_always_ok_counting(Arc::clone(&calls))).await;
+    // Output at 0.01 USD a token: one answer (10 in, 4 out) bills
+    // 0.0401 USD, and a request reserves 0.05 for its 5 output tokens.
+    let mut priced = provider(ok, None);
+    if let Some(price) = priced
+        .pricing
+        .get_mut(&llm_proxy_core::ModelId::new("claude-sonnet-4-6"))
+    {
+        price.output = "0.01".parse().expect("decimal");
+    }
+    let registry = ProviderRegistry::from_providers(vec![priced]).expect("registry");
+    let mut auth = fake_auth_config();
+    let ClientKeySpec::Policy {
+        budget, windows, ..
+    } = auth.clients.get_mut("laptop").expect("the key")
+    else {
+        panic!("laptop is a policy key");
+    };
+    *budget = None;
+    windows.push(BudgetWindow {
+        period: WindowPeriod::Week,
+        days: None,
+        hours: None,
+        metric: WindowMetric::Cost,
+        max: "0.06".parse().expect("decimal"),
+        models: vec!["claude-*".to_owned()],
+    });
+    // Sunday noon UTC: this week's window ends at Monday 00:00.
+    let sunday = OffsetDateTime::parse(
+        "2026-11-22T12:00:00Z",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("fixed clock");
+    let admission =
+        Arc::new(PolicyAdmission::from_config(&auth, &registry).with_clock(move || sunday));
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+        .build()
+        .expect("engine");
+
+    engine
+        .execute(distinct_engine_request(
+            "laptop",
+            "claude-sonnet-4-6",
+            "one",
+        ))
+        .await
+        .expect("the first request fits the week's window");
+    let error = engine
+        .execute(distinct_engine_request(
+            "laptop",
+            "claude-sonnet-4-6",
+            "two",
+        ))
+        .await
+        .expect_err("0.0401 billed + 0.05 estimated is over the 0.06 window");
+    let EngineError::BudgetExhausted {
+        message,
+        retry_after,
+    } = &error
+    else {
+        panic!("expected BudgetExhausted, got {error:?}");
+    };
+    assert_eq!(error.status_code(), 402);
+    assert!(
+        message.contains("cost limit 0.06 USD per week on claude-*"),
+        "got {message}"
+    );
+    assert_eq!(
+        *retry_after,
+        Some(Duration::from_secs(12 * 3_600)),
+        "Retry-After ends at Monday 00:00 UTC"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the refused request never reached the upstream"
+    );
 }
 
 #[tokio::test]
@@ -623,6 +714,8 @@ async fn capped_spare_pool() -> (
         vec![PoolConfig {
             name: "pooled".to_owned(),
             members: vec!["flaky".to_owned(), "spare".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: RetryConfig {
                 max_attempts: 1,
                 backoff: Duration::from_millis(5),
@@ -807,6 +900,8 @@ async fn a_failover_to_a_pricier_member_never_settles_above_the_budget() {
         vec![PoolConfig {
             name: "pooled".to_owned(),
             members: vec!["cheap".to_owned(), "pricey".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: RetryConfig {
                 max_attempts: 1,
                 backoff: Duration::from_millis(5),
@@ -833,6 +928,7 @@ async fn a_failover_to_a_pricier_member_never_settles_above_the_budget() {
                     unestimatable: llm_proxy_core::UnestimatableCostPolicy::Reject,
                     assumed_max_output_tokens: 5,
                 }),
+                windows: Vec::new(),
             },
         )]),
         admin: None,
@@ -865,6 +961,136 @@ async fn a_failover_to_a_pricier_member_never_settles_above_the_budget() {
         .execute(pool_request_from("cheap-direct", "laptop", "after-refusal"))
         .await
         .expect("the budget still holds the cheap estimate");
+}
+
+/// A `rotate` pool whose first member is capped at one in-flight request and
+/// parked on a gated upstream; its second member is `quick`.
+async fn turned_capped_pool(
+    quick: Router,
+) -> (
+    llm_proxy_engine::Engine,
+    Arc<tokio::sync::watch::Sender<bool>>,
+    Arc<AtomicUsize>,
+) {
+    let release = Arc::new(tokio::sync::watch::Sender::new(false));
+    let arrivals = Arc::new(AtomicUsize::new(0));
+    let parked = spawn_upstream(upstream_held_counting(
+        Arc::new(release.subscribe()),
+        Arc::clone(&arrivals),
+    ))
+    .await;
+    let quick = spawn_upstream(quick).await;
+    let registry = ProviderRegistry::from_parts(
+        vec![
+            pool_member(
+                "parked",
+                parked,
+                Some(ProviderConcurrencyConfig {
+                    total: Some(1),
+                    models: HashMap::new(),
+                }),
+            ),
+            pool_member("quick", quick, None),
+        ],
+        vec![PoolConfig {
+            name: "turned".to_owned(),
+            members: vec!["parked".to_owned(), "quick".to_owned()],
+            strategy: PoolStrategy::Rotate,
+            weights: Default::default(),
+            retry: RetryConfig {
+                max_attempts: 1,
+                backoff: Duration::from_millis(5),
+                cooldown: Duration::ZERO,
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            affinity: Default::default(),
+            health: Default::default(),
+        }],
+    )
+    .expect("registry with pool");
+    let admission = Arc::new(PolicyAdmission::from_config(
+        &llm_proxy_core::AuthConfig::default(),
+        &registry,
+    ));
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+        .build()
+        .expect("engine");
+    (engine, release, arrivals)
+}
+
+/// One request parks on the capped member of a `rotate` pool; a second,
+/// streaming when `stream`, takes the pool's next turn and must be reserved
+/// on the member that serves it.
+async fn assert_reservation_follows_the_turn(quick: Router, stream: bool) {
+    let (engine, release, arrivals) = turned_capped_pool(quick).await;
+
+    // The pool's first turn is "parked": its request holds the member's one
+    // in-flight slot.
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        async move {
+            engine
+                .execute(pool_engine_request("turned", "one", false))
+                .await
+                .expect("held request completes after release")
+        }
+    });
+    await_arrivals(&arrivals, 1).await;
+
+    // The second turn is "quick", and the reservation is made there. One
+    // made on the plan's first member would meet "parked"'s taken slot and
+    // refuse the request before it reaches "quick".
+    let answers_at_once = Duration::from_secs(5);
+    let second = if stream {
+        match tokio::time::timeout(
+            answers_at_once,
+            engine.execute_stream(pool_engine_request("turned", "two", true)),
+        )
+        .await
+        .expect("quick commits at once")
+        {
+            Ok(stream) => {
+                let mut tail = stream.tail;
+                while futures::StreamExt::next(&mut tail).await.is_some() {}
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        tokio::time::timeout(
+            answers_at_once,
+            engine.execute(pool_engine_request("turned", "two", false)),
+        )
+        .await
+        .expect("quick answers at once")
+        .map(|_| ())
+    };
+    assert!(
+        second.is_ok(),
+        "the request is reserved on the member that serves it: {second:?}"
+    );
+    assert_eq!(
+        arrivals.load(Ordering::SeqCst),
+        1,
+        "no second request reached the capped member"
+    );
+
+    release.send_replace(true);
+    first.await.expect("held request joins");
+}
+
+#[tokio::test]
+async fn a_pools_reservation_is_made_on_the_member_its_strategy_picks() {
+    assert_reservation_follows_the_turn(upstream_always_ok(), false).await;
+}
+
+#[tokio::test]
+async fn a_pools_stream_reservation_is_made_on_the_member_its_strategy_picks() {
+    assert_reservation_follows_the_turn(upstream_stream_in_one_body(), true).await;
 }
 
 #[tokio::test]
@@ -1246,10 +1472,10 @@ fn marked_engine_request(request_id: &str, stream: bool) -> EngineRequest {
 
 #[tokio::test]
 async fn a_guard_refused_stream_reserves_then_refunds() {
-    // Behaviour parity with the non-streaming path: the pre-call guards run
-    // after the budget reservation, so a guard-refused request counts toward
-    // rpm/rpd exactly as a guard-refused non-streaming one does today — and
-    // the reservation is refunded with no usage charged.
+    // Behaviour parity with the non-streaming path: a guard-refused request
+    // still goes through admission, so it counts toward rpm/rpd exactly as a
+    // guard-refused non-streaming one does — and the reservation is refunded
+    // with no usage charged.
     let ok = spawn_upstream(upstream_always_ok()).await;
     let registry = ProviderRegistry::from_providers(vec![provider(ok, None)]).expect("registry");
     let log = Arc::new(SettlementLog::default());
@@ -1272,7 +1498,7 @@ async fn a_guard_refused_stream_reserves_then_refunds() {
     assert_eq!(
         log.reserves.load(Ordering::SeqCst),
         1,
-        "the stream reserves before the guards refuse it"
+        "the guard's refusal reserves once, so the request counts toward its caller's windows"
     );
     assert_eq!(
         log.settled.lock().expect("settlement log").as_slice(),
@@ -1292,5 +1518,81 @@ async fn a_guard_refused_stream_reserves_then_refunds() {
     assert_eq!(
         log.settled.lock().expect("settlement log").as_slice(),
         [(false, None, None)]
+    );
+}
+
+/// A guard's refusal goes through admission, so a request that is both
+/// forbidden and over budget gets admission's answer, the 402 an allowed
+/// request gets, on both paths, and its failed row says so.
+#[tokio::test]
+async fn a_forbidden_request_over_budget_is_refused_by_admission_not_by_the_guard() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ok = spawn_upstream(upstream_always_ok_counting(Arc::clone(&calls))).await;
+    let registry = ProviderRegistry::from_providers(vec![provider(ok, None)]).expect("registry");
+    let admission = Arc::new(PolicyAdmission::from_config(&fake_auth_config(), &registry));
+    let bus = Arc::new(RecordingBus::new());
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+        .guard(Arc::new(RejectMarkedRequest) as Arc<dyn Guard>)
+        .build()
+        .expect("engine");
+    let forbidden = |request_id: &str, stream: bool| {
+        marked_engine_request(request_id, stream).with_caller("laptop")
+    };
+
+    // Under the budget the guard's own refusal is the answer.
+    let error = engine
+        .execute(forbidden("marked-under-budget", false))
+        .await
+        .expect_err("the guard refuses the request");
+    assert_eq!(error.status_code(), 400, "got {error:?}");
+
+    // Two answers bill 0.0028 of the day's 0.0032, so nothing more fits.
+    for nonce in ["one", "two"] {
+        engine
+            .execute(distinct_engine_request(
+                "laptop",
+                "claude-sonnet-4-6",
+                nonce,
+            ))
+            .await
+            .expect("the budget fits two requests");
+    }
+
+    for stream in [true, false] {
+        let request_id = if stream { "marked-stream" } else { "marked" };
+        let outcome: Result<(), EngineError> = if stream {
+            engine
+                .execute_stream(forbidden(request_id, true))
+                .await
+                .map(|_| ())
+        } else {
+            engine
+                .execute(forbidden(request_id, false))
+                .await
+                .map(|_| ())
+        };
+        let error = outcome.expect_err("the request is over budget and forbidden");
+        assert_eq!(
+            error.status_code(),
+            402,
+            "admission's refusal is the answer, not the guard's: got {error:?}"
+        );
+        let rows = bus
+            .snapshot()
+            .into_iter()
+            .filter(|event| {
+                matches!(event, ProxyEvent::ResponseFailed(failed)
+                    if failed.request_id.as_str() == request_id && failed.http_status == 402)
+            })
+            .count();
+        assert_eq!(rows, 1, "the failed row carries admission's status");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "no forbidden request reached the upstream"
     );
 }

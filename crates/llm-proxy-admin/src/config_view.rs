@@ -30,11 +30,11 @@ const SECRET_KEY_MARKERS: &[&str] = &[
 /// Exact (lowercased) keys that match a marker by accident and hold no
 /// secret, so the view stays useful. Audited against the serialized
 /// `AppConfig` fields in `crates/llm-proxy-core/src/provider_config.rs`:
-/// `key_store` is the managed-key-store path (`AdminAuthConfig`, line
-/// 1067), `legacy_bare_tokens` is the accept-bare-tokens flag
-/// (`AuthConfig`, line 717) and `margin_tokens` is the preflight
-/// token-count margin (`PreflightConfig`, line 883). Values under these
-/// keys still go through the userinfo pass.
+/// `key_store` is the managed-key-store path (`AdminAuthConfig`),
+/// `legacy_bare_tokens` is the accept-bare-tokens flag (`AuthConfig`)
+/// and `margin_tokens` is the preflight token-count margin
+/// (`PreflightConfig`). Values under these keys still go through the
+/// userinfo pass.
 const ALLOWED_KEYS: &[&str] = &["key_store", "legacy_bare_tokens", "margin_tokens"];
 
 /// The placeholder a redacted value is replaced with.
@@ -123,8 +123,14 @@ mod tests {
                 endpoint_families: Default::default(),
                 upstream_timeouts: Default::default(),
                 bare_v1: Default::default(),
+                ollama: Default::default(),
+                tls: Some(llm_proxy_core::TlsConfig {
+                    cert: "certs/localhost.crt".into(),
+                    key: "key-path-sentinel.pem".into(),
+                }),
                 preflight: Default::default(),
                 semantic_cache: Default::default(),
+                guardrails: Default::default(),
                 cache: Default::default(),
                 idempotency: Default::default(),
                 metrics: Default::default(),
@@ -176,6 +182,7 @@ mod tests {
             "password-sentinel",
             "mcp-sentinel-token",
             "upstream-sentinel",
+            "key-path-sentinel",
         ] {
             assert!(
                 !json.contains(sentinel),
@@ -190,6 +197,7 @@ mod tests {
         assert!(json.contains("sanitize-test"));
         assert!(json.contains("fleet"));
         assert!(json.contains("8080"));
+        assert!(json.contains("certs/localhost.crt"));
     }
 
     #[test]

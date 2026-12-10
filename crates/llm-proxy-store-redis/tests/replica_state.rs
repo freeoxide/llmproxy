@@ -11,15 +11,23 @@ mod support;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use llm_proxy_core::{KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy};
+use redis::AsyncCommands;
+
+use llm_proxy_core::{
+    AffinityConfig, KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy,
+    WindowMetric,
+};
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, Cooldowns, KeyPolicy, PolicyAdmission, Settlement,
+    Admission, AdmissionClaim, AdmissionOutcome, Affinity, CooldownReason, Cooldowns, EngineError,
+    KeyPolicy, LeaseId, LimitWindow, PolicyAdmission, RestingCooldown, Settlement, WindowRule,
 };
 use llm_proxy_storage::{EventBus, ProxyEvent};
 use llm_proxy_store_redis::{
-    RedisAdmissionBackend, RedisCooldowns, RedisEventBus, RedisStore, replica_admission,
+    RedisAdmissionBackend, RedisAffinity, RedisCooldowns, RedisEventBus, RedisStore,
+    replica_admission,
 };
 use support::TestRedis;
 use time::OffsetDateTime;
@@ -404,8 +412,12 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
 
     let now = OffsetDateTime::now_utc();
     assert!(a.provider_available("member", now).await);
-    a.cooldown_provider("member", now + Duration::from_secs(30))
-        .await;
+    a.cooldown_provider(
+        "member",
+        now + Duration::from_secs(30),
+        CooldownReason::RateLimited,
+    )
+    .await;
     assert!(
         !b.provider_available("member", now).await,
         "the other replica sees the cooldown"
@@ -415,8 +427,13 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
             .await
     );
 
-    a.cooldown_credential("member", "key-0", now + Duration::from_secs(10))
-        .await;
+    a.cooldown_credential(
+        "member",
+        "key-0",
+        now + Duration::from_secs(10),
+        CooldownReason::AuthRejected,
+    )
+    .await;
     assert_eq!(
         b.cooling_credentials("member", now).await,
         vec!["key-0".to_owned()],
@@ -424,6 +441,294 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
     );
     b.clear_provider("member").await;
     assert!(a.provider_available("member", now).await);
+}
+
+/// The unix-ms a record stores for `at`, and the instant a record holding
+/// `until_ms` hands back.
+fn unix_ms(at: OffsetDateTime) -> i64 {
+    at.unix_timestamp_nanos().div_euclid(1_000_000) as i64
+}
+
+fn at_ms(until_ms: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(until_ms) * 1_000_000)
+        .expect("a stored reset is an instant")
+}
+
+fn listed(resting: &[RestingCooldown]) -> Vec<(String, Option<String>, Option<CooldownReason>)> {
+    resting
+        .iter()
+        .map(|entry| {
+            (
+                entry.provider.clone(),
+                entry.credential_id.clone(),
+                entry.reason,
+            )
+        })
+        .collect()
+}
+
+/// What one replica rests, the other lists with the reason and the instant
+/// it recovers, earliest first. An earlier reset leaves the later one and
+/// its reason standing; a reset that has passed is not listed.
+#[tokio::test]
+async fn resting_cooldowns_cross_replicas_with_their_reason() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let a = RedisCooldowns::new(store.clone());
+    let b = RedisCooldowns::new(store);
+    let now = OffsetDateTime::now_utc();
+    let second = Duration::from_secs(1);
+
+    a.cooldown_provider("late", now + 30 * second, CooldownReason::RateLimited)
+        .await;
+    a.cooldown_credential(
+        "late",
+        "key-0",
+        now + 10 * second,
+        CooldownReason::AuthRejected,
+    )
+    .await;
+    a.cooldown_provider("gone", now - second, CooldownReason::UpstreamError)
+        .await;
+
+    let resting = b.resting(now).await;
+    assert_eq!(
+        listed(&resting),
+        [
+            (
+                "late".to_owned(),
+                Some("key-0".to_owned()),
+                Some(CooldownReason::AuthRejected)
+            ),
+            ("late".to_owned(), None, Some(CooldownReason::RateLimited)),
+        ],
+        "the member's key recovers first; the passed reset is left out"
+    );
+    assert_eq!(
+        resting.iter().map(|entry| entry.until).collect::<Vec<_>>(),
+        [
+            at_ms(unix_ms(now + 10 * second)),
+            at_ms(unix_ms(now + 30 * second))
+        ]
+    );
+    // A replica from before reasons were kept still reads the reset key.
+    assert_eq!(
+        server
+            .get("test:cd:p:late")
+            .and_then(|value| value.parse::<i64>().ok()),
+        Some(unix_ms(now + 30 * second)),
+        "the reset key holds a bare unix-ms integer"
+    );
+
+    a.cooldown_provider("late", now + 5 * second, CooldownReason::UpstreamError)
+        .await;
+    assert_eq!(
+        listed(&b.resting(now).await),
+        [
+            (
+                "late".to_owned(),
+                Some("key-0".to_owned()),
+                Some(CooldownReason::AuthRejected)
+            ),
+            ("late".to_owned(), None, Some(CooldownReason::RateLimited)),
+        ],
+        "an earlier reset replaces neither the later one nor its reason"
+    );
+
+    assert!(
+        b.resting(now + 31 * second).await.is_empty(),
+        "nothing rests once every reset has passed"
+    );
+}
+
+/// A record that kept no reason, or keeps one this build does not know, is
+/// listed without one. Clearing a member's cooldown drops its reason with
+/// its reset and leaves its keys' cooldowns alone.
+#[tokio::test]
+async fn a_cooldown_without_a_usable_reason_is_listed_without_one() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let a = RedisCooldowns::new(store.clone());
+    let b = RedisCooldowns::new(store);
+    let now = OffsetDateTime::now_utc();
+    let second = Duration::from_secs(1);
+
+    // What a write whose reason half failed leaves: a reset with nothing
+    // beside it, and the name the first half did not get to record.
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: () = raw
+        .set("test:cd:p:legacy", unix_ms(now + 20 * second))
+        .await
+        .expect("a reset with no reason beside it");
+    let _: usize = raw.sadd("test:cd:providers", "legacy").await.expect("SADD");
+    // A reason from a build that knows one this build does not.
+    a.cooldown_provider("spent", now + 25 * second, CooldownReason::RateLimited)
+        .await;
+    let _: () = raw
+        .set("test:cd:why:p:spent", "spent_quota")
+        .await
+        .expect("a reason this build does not know");
+    a.cooldown_credential(
+        "late",
+        "key-0",
+        now + 10 * second,
+        CooldownReason::AuthRejected,
+    )
+    .await;
+    assert_eq!(
+        listed(&b.resting(now).await),
+        [
+            (
+                "late".to_owned(),
+                Some("key-0".to_owned()),
+                Some(CooldownReason::AuthRejected)
+            ),
+            ("legacy".to_owned(), None, None),
+            ("spent".to_owned(), None, None),
+        ],
+        "resting is reported whatever the reason says"
+    );
+
+    b.clear_provider("spent").await;
+    assert_eq!(
+        server.get("test:cd:why:p:spent"),
+        None,
+        "the reason goes with the reset it belonged to"
+    );
+    assert_eq!(
+        listed(&b.resting(now).await),
+        [
+            (
+                "late".to_owned(),
+                Some("key-0".to_owned()),
+                Some(CooldownReason::AuthRejected)
+            ),
+            ("legacy".to_owned(), None, None),
+        ],
+        "a cleared member is no longer listed"
+    );
+}
+
+/// A cooldown's reset and its reason are written together or not at all: a
+/// connection dropped inside the write leaves neither key behind.
+#[tokio::test]
+async fn a_cooldown_write_is_whole_or_nothing() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let cooldowns = RedisCooldowns::new(
+        RedisStore::connect(&server.url(), "test")
+            .await
+            .expect("connect"),
+    );
+    let now = OffsetDateTime::now_utc();
+    // The write, one script for the reset and the reason, is where the
+    // connection goes.
+    server.drop_next("EVAL", ":cd:why:p:member");
+
+    cooldowns
+        .cooldown_provider(
+            "member",
+            now + Duration::from_secs(30),
+            CooldownReason::RateLimited,
+        )
+        .await;
+
+    assert_eq!(
+        server.get("test:cd:p:member"),
+        None,
+        "a reset never stands without the reason it was written with"
+    );
+    assert_eq!(server.get("test:cd:why:p:member"), None);
+    assert!(
+        cooldowns.resting(now).await.is_empty(),
+        "nothing rests after a write that did not land"
+    );
+}
+
+#[tokio::test]
+async fn a_pin_recorded_by_one_replica_holds_on_another_and_is_kept_for_a_day() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let url = server.url();
+    // Two connections to one server: what another replica, or this one
+    // after a restart, reads.
+    let connect = || RedisStore::connect(&url, "test");
+    let before = RedisAffinity::new(connect().await.expect("connect"));
+    let after = RedisAffinity::new(connect().await.expect("connect"));
+    let worth = AffinityConfig {
+        sticky: true,
+        pin_after_cache_tokens: Some(1024),
+        ..Default::default()
+    };
+    let now = OffsetDateTime::now_utc();
+    let now_ms = || {
+        u64::try_from(
+            OffsetDateTime::now_utc()
+                .unix_timestamp_nanos()
+                .div_euclid(1_000_000),
+        )
+        .expect("the clock fits")
+    };
+    const DAY_MS: u64 = 24 * 3600 * 1000;
+    let key = "test:aff:sess-shared";
+
+    assert_eq!(after.pinned("sess-shared", &worth, now).await, None);
+    let written_at = now_ms();
+    before.record("sess-shared", "member", 2000, now).await;
+    assert_eq!(
+        after.pinned("sess-shared", &worth, now).await.as_deref(),
+        Some("member"),
+        "the other replica holds the session to the member"
+    );
+    let expiry = server.expiry_ms(key).expect("the pin carries an expiry");
+    assert!(
+        (written_at + DAY_MS - 5_000..=now_ms() + DAY_MS).contains(&expiry),
+        "a pin expires a day after it was recorded, not at {expiry}"
+    );
+
+    // A later record renews the expiry, and replaces what was recorded.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    before
+        .record("sess-shared", "member", 10, OffsetDateTime::now_utc())
+        .await;
+    let renewed = server.expiry_ms(key).expect("the pin is kept");
+    assert!(
+        renewed >= expiry + 1_000,
+        "the record moved the expiry on: {renewed} after {expiry}"
+    );
+    assert_eq!(
+        before.pinned("sess-shared", &worth, now).await,
+        None,
+        "ten cache tokens replaced two thousand: no longer worth a pin"
+    );
+
+    // The pool's cold window is read by whichever replica asks.
+    let cold = AffinityConfig {
+        sticky: true,
+        cold_after: Some(Duration::from_secs(300)),
+        ..Default::default()
+    };
+    let still_warm = OffsetDateTime::now_utc();
+    assert_eq!(
+        after
+            .pinned("sess-shared", &cold, still_warm)
+            .await
+            .as_deref(),
+        Some("member")
+    );
+    assert_eq!(
+        after
+            .pinned("sess-shared", &cold, still_warm + Duration::from_secs(301),)
+            .await,
+        None,
+        "past the cold window the session is not pinned"
+    );
 }
 
 /// Fix 09-3: cooldown writes are monotonic across concurrent replicas.
@@ -463,7 +768,9 @@ async fn concurrent_cooldown_writers_never_shorten_the_stored_reset() {
         };
         let until = untils[*index];
         handles.push(tokio::spawn(async move {
-            cooldowns.cooldown_provider("p", until).await;
+            cooldowns
+                .cooldown_provider("p", until, CooldownReason::RateLimited)
+                .await;
         }));
     }
     for handle in handles {
@@ -510,10 +817,18 @@ async fn a_shorter_cooldown_never_replaces_a_longer_one() {
     let cooldowns = RedisCooldowns::new(store);
     let now = OffsetDateTime::now_utc();
     cooldowns
-        .cooldown_provider("p", now + Duration::from_secs(10))
+        .cooldown_provider(
+            "p",
+            now + Duration::from_secs(10),
+            CooldownReason::RateLimited,
+        )
         .await;
     cooldowns
-        .cooldown_provider("p", now + Duration::from_secs(5))
+        .cooldown_provider(
+            "p",
+            now + Duration::from_secs(5),
+            CooldownReason::UpstreamError,
+        )
         .await;
 
     assert!(
@@ -658,6 +973,771 @@ async fn settlement_charges_shared_spend_in_micro_usd() {
     tokio::time::timeout(Duration::from_secs(5), charge_lands)
         .await
         .expect("0.1 USD lands as 100000 micro-USD on the shared counter");
+}
+
+fn with_windows(windows: Vec<WindowRule>) -> HashMap<String, KeyPolicy> {
+    HashMap::from([(
+        "key".to_owned(),
+        KeyPolicy {
+            windows,
+            ..KeyPolicy::default()
+        },
+    )])
+}
+
+fn window(period: LimitWindow, metric: WindowMetric, max: u64) -> WindowRule {
+    WindowRule::new(period, metric, max, Vec::new())
+}
+
+/// A policy clock several admissions share, reading Sunday 2026-11-22
+/// 12:00:00 UTC until the test moves it.
+fn sunday_clock() -> (
+    Arc<AtomicI64>,
+    Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+) {
+    let at = at("2026-11-22T12:00:00Z");
+    let now = Arc::new(AtomicI64::new(at));
+    let reader = Arc::clone(&now);
+    let clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync> = Arc::new(move || {
+        OffsetDateTime::from_unix_timestamp(reader.load(Ordering::SeqCst)).expect("timestamp")
+    });
+    (now, clock)
+}
+
+/// Unix seconds of an RFC 3339 instant.
+fn at(iso: &str) -> i64 {
+    OffsetDateTime::parse(iso, &time::format_description::well_known::Rfc3339)
+        .expect("rfc 3339 instant")
+        .unix_timestamp()
+}
+
+/// A refusal's message and advised wait.
+fn refusal_of(
+    result: Result<llm_proxy_engine::AdmissionTicket, EngineError>,
+) -> (String, Option<Duration>) {
+    let error = result.expect_err("the request must be refused");
+    match &error {
+        EngineError::RateLimited {
+            message,
+            retry_after,
+        }
+        | EngineError::BudgetExhausted {
+            message,
+            retry_after,
+        } => (message.clone(), *retry_after),
+        other => panic!("expected a window refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn windows_are_shared_across_instances_and_roll_over() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let (now, clock) = sunday_clock();
+    let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Requests, 2)]);
+    let over = |store: RedisStore| {
+        replica_admission(keys.clone(), pricing(), HashMap::new(), store).with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        })
+    };
+    let replica_a = over(store.clone());
+    let replica_b = over(store);
+
+    replica_a
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("1/2 this week on replica a");
+    replica_b
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("2/2 this week on replica b");
+    let (message, wait) = refusal_of(replica_a.reserve(&claim("key", "p", "m")).await);
+    assert!(
+        message.contains("requests limit 2 per week"),
+        "got {message}"
+    );
+    assert_eq!(wait, Some(Duration::from_secs(12 * 3_600)));
+
+    // Monday 00:00 UTC: a new week, for both replicas.
+    now.store(at("2026-11-23T00:00:00Z"), Ordering::SeqCst);
+    replica_a
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the new week's first request");
+    replica_b
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the new week's second request");
+    refusal_of(replica_b.reserve(&claim("key", "p", "m")).await);
+}
+
+#[tokio::test]
+async fn a_window_hold_settled_on_one_replica_is_released_for_the_other() {
+    // 1,000 tokens per 5-hour cycle: one claim of 500 in + 500 out fills
+    // it, and only its settlement gives the tokens back.
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let (_now, clock) = sunday_clock();
+    let keys = with_windows(vec![window(
+        LimitWindow::Cycle { seconds: 5 * 3_600 },
+        WindowMetric::Tokens,
+        1_000,
+    )]);
+    let over = |store: RedisStore| {
+        replica_admission(keys.clone(), pricing(), HashMap::new(), store).with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        })
+    };
+    let replica_a = over(store.clone());
+    let replica_b = over(store);
+
+    let held = replica_a
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("a holds the cycle's 1,000 tokens");
+    let (message, _) = refusal_of(replica_b.reserve(&claim("key", "p", "m")).await);
+    assert!(
+        message.contains("tokens limit 1000 per 5-hour cycle"),
+        "got {message}"
+    );
+    replica_a.settle(
+        &held,
+        &AdmissionOutcome {
+            succeeded: false,
+            usage: None,
+            cost: None,
+        },
+    );
+    let released = async {
+        loop {
+            if replica_b.reserve(&claim("key", "p", "m")).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), released)
+        .await
+        .expect("a's refund releases the tokens for b");
+}
+
+#[tokio::test]
+async fn a_request_reserving_no_tokens_is_refused_once_the_tokens_window_is_over() {
+    // A route with no token estimator reserves nothing. Over the shared
+    // counters too, the window refuses it once the reported tokens have
+    // taken it over.
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let (_now, clock) = sunday_clock();
+    let keys = with_windows(vec![window(
+        LimitWindow::Cycle { seconds: 5 * 3_600 },
+        WindowMetric::Tokens,
+        100,
+    )]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let held = admission
+        .reserve(&claim_with_tokens("key", 50, Some(50)))
+        .await
+        .expect("100 of 100 tokens estimated");
+    admission
+        .reserve(&claim_with_tokens("key", 0, None))
+        .await
+        .expect("nothing is over while the hold is exactly at the cap");
+    let billed = llm_proxy_protocol::core::Usage {
+        input_tokens: 150,
+        output_tokens: 0,
+        ..llm_proxy_protocol::core::Usage::default()
+    };
+    admission.settle(
+        &held,
+        &AdmissionOutcome {
+            succeeded: true,
+            usage: Some(&billed),
+            cost: None,
+        },
+    );
+    // The cycle holding Sunday noon: the test clock's instant, back to the
+    // last multiple of five hours.
+    let noon = at("2026-11-22T12:00:00Z");
+    let cycle = noon - noon.rem_euclid(5 * 3_600);
+    let charge_lands = async {
+        loop {
+            if server
+                .get(&format!("test:ad:win:key:cycle-18000::{cycle}:tok"))
+                .as_deref()
+                == Some("150")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), charge_lands)
+        .await
+        .expect("the reported 150 tokens land on the shared counter");
+    let (message, _) = refusal_of(admission.reserve(&claim_with_tokens("key", 0, None)).await);
+    assert!(
+        message.contains("tokens limit 100 per 5-hour cycle"),
+        "got {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_window_refusal_rolls_back_the_windows_before_it() {
+    // "A refusal leaves no counter behind": a request the tokens window
+    // refuses has already been counted by the requests window and by rpd,
+    // and neither may keep that count.
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let (_now, clock) = sunday_clock();
+    let keys = HashMap::from([(
+        "key".to_owned(),
+        KeyPolicy {
+            limits: KeyWindowLimits {
+                rpd: Some(5),
+                ..KeyWindowLimits::default()
+            },
+            windows: vec![
+                window(LimitWindow::Day, WindowMetric::Requests, 2),
+                window(
+                    LimitWindow::Cycle { seconds: 5 * 3_600 },
+                    WindowMetric::Tokens,
+                    100,
+                ),
+            ],
+            ..KeyPolicy::default()
+        },
+    )]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let oversized = || claim_with_tokens("key", 500, Some(500));
+
+    for _ in 0..3 {
+        let (message, _) = refusal_of(admission.reserve(&oversized()).await);
+        assert!(
+            message.contains("tokens limit 100"),
+            "the third refusal would name the requests window had the first two counted: {message}"
+        );
+    }
+    let day = OffsetDateTime::from_unix_timestamp(at("2026-11-22T12:00:00Z"))
+        .expect("clock")
+        .date();
+    let requests = server.get(&format!(
+        "test:ad:win:key:day::{}:rq",
+        at("2026-11-22T00:00:00Z")
+    ));
+    assert!(
+        requests.as_deref().is_none_or(|count| count == "0"),
+        "no refused request may stay counted, got {requests:?}"
+    );
+    assert_eq!(
+        server
+            .get(&format!(
+                "test:ad:rq:d:key:{:04}{:02}{:02}",
+                day.year(),
+                u8::from(day.month()),
+                day.day()
+            ))
+            .as_deref(),
+        Some("0"),
+        "the rpd count is undone as well"
+    );
+
+    // A cost window refusing last undoes a requests window before it: one
+    // request (1 USD estimated) against 0.5 USD a week.
+    let keys = with_windows(vec![
+        window(LimitWindow::Day, WindowMetric::Requests, 5),
+        window(LimitWindow::Week, WindowMetric::Cost, 500_000),
+    ]);
+    let admission = replica_admission(
+        keys,
+        pricing(),
+        HashMap::new(),
+        RedisStore::connect(&server.url(), "test")
+            .await
+            .expect("connect"),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let (message, wait) = refusal_of(admission.reserve(&oversized()).await);
+    assert!(
+        message.contains("cost limit 0.5 USD per week"),
+        "got {message}"
+    );
+    assert_eq!(wait, Some(Duration::from_secs(12 * 3_600)));
+    assert!(
+        server
+            .get(&format!(
+                "test:ad:win:key:day::{}:rq",
+                at("2026-11-22T00:00:00Z")
+            ))
+            .as_deref()
+            .is_none_or(|count| count == "0"),
+        "the requests window gave its count back"
+    );
+}
+
+/// A hold rolled back by a later refusal leaves nothing listed: the cost
+/// window refuses after the tokens window took the week's 1,000 tokens. Had
+/// that hold stayed listed with its lease gone, the next check would release
+/// it a second time and hand the week more tokens than it holds.
+#[tokio::test]
+async fn a_rolled_back_hold_is_not_released_a_second_time() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let keys = with_windows(vec![
+        window(LimitWindow::Week, WindowMetric::Tokens, 1_000),
+        window(LimitWindow::Week, WindowMetric::Cost, 500_000),
+    ]);
+    let admission = replica_admission(
+        keys,
+        pricing(),
+        HashMap::new(),
+        RedisStore::connect(&server.url(), "test")
+            .await
+            .expect("connect"),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+
+    let (message, _) = refusal_of(admission.reserve(&claim("key", "p", "m")).await);
+    assert!(
+        message.contains("cost limit 0.5 USD per week"),
+        "got {message}"
+    );
+    let (message, _) = refusal_of(
+        admission
+            .reserve(&claim_with_tokens("key", 950, Some(950)))
+            .await,
+    );
+    assert!(
+        message.contains("tokens limit 1000 per week"),
+        "a hold released twice would have let this through: {message}"
+    );
+}
+
+#[tokio::test]
+async fn a_lease_written_before_windows_existed_still_settles() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    // A lease as a binary from before windows wrote it: no `windows` key.
+    let now = OffsetDateTime::now_utc();
+    let minute = now.unix_timestamp().div_euclid(60);
+    let day = format!(
+        "{:04}{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    );
+    let lease = serde_json::json!({
+        "caller": "key",
+        "member": "p",
+        "model": "m",
+        "minute": minute,
+        "day": day,
+        "reserved_tokens": 400,
+        "reserved_usd": 1_500_000,
+        "holds_member_slot": false,
+        "holds_model_slot": false
+    });
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: () = raw
+        .set_ex(
+            "test:lease:old-lease",
+            serde_json::to_string(&lease).expect("json"),
+            3600,
+        )
+        .await
+        .expect("write the old lease");
+    let _: () = raw
+        .set_ex(format!("test:ad:tok:key:{minute}"), "1000", 120)
+        .await
+        .expect("seed the minute's tokens");
+    let _: () = raw
+        .set_ex(format!("test:ad:resv:key:{day}"), "2000000", 172_800)
+        .await
+        .expect("seed the day's reservation");
+
+    RedisAdmissionBackend::new(store)
+        .settle_async(
+            &LeaseId::new("old-lease"),
+            &Settlement {
+                now,
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("a lease from an older binary settles");
+
+    assert_eq!(
+        server.get(&format!("test:ad:tok:key:{minute}")).as_deref(),
+        Some("600"),
+        "its token reservation is released"
+    );
+    assert_eq!(
+        server.get(&format!("test:ad:resv:key:{day}")).as_deref(),
+        Some("500000"),
+        "its budget reservation is released"
+    );
+    assert_eq!(
+        server.get("test:lease:old-lease"),
+        None,
+        "a settled lease is gone"
+    );
+}
+
+#[tokio::test]
+async fn a_cost_window_charges_the_shared_counter_in_micro_usd() {
+    // What was billed lands on the window's spent counter in the bucket
+    // current at settlement, and the hold leaves the bucket it was made in.
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let (now, clock) = sunday_clock();
+    let keys = with_windows(vec![window(
+        LimitWindow::Week,
+        WindowMetric::Cost,
+        2_500_000,
+    )]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let held = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("1 USD estimated of 2.5");
+    let last_week = at("2026-11-16T00:00:00Z");
+    assert_eq!(
+        server
+            .get(&format!("test:ad:win:key:week::{last_week}:resv"))
+            .as_deref(),
+        Some("1000000"),
+        "the hold sits on last week's bucket"
+    );
+
+    // Settled the next morning, in the new week.
+    now.store(at("2026-11-23T09:00:00Z"), Ordering::SeqCst);
+    let usage = llm_proxy_protocol::core::Usage {
+        input_tokens: 50,
+        output_tokens: 50,
+        ..llm_proxy_protocol::core::Usage::default()
+    };
+    let cost = llm_proxy_protocol::core::Cost {
+        input: "0".parse().expect("decimal"),
+        output: "0".parse().expect("decimal"),
+        cache_creation: "0".parse().expect("decimal"),
+        cache_read: "0".parse().expect("decimal"),
+        reasoning: "0".parse().expect("decimal"),
+        total: "0.1".parse().expect("decimal"),
+    };
+    admission.settle(
+        &held,
+        &AdmissionOutcome {
+            succeeded: true,
+            usage: Some(&usage),
+            cost: Some(&cost),
+        },
+    );
+    let this_week = at("2026-11-23T00:00:00Z");
+    let charge_lands = async {
+        loop {
+            if server
+                .get(&format!("test:ad:win:key:week::{this_week}:spent"))
+                .as_deref()
+                == Some("100000")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), charge_lands)
+        .await
+        .expect("0.1 USD lands as 100000 micro-USD on the week's counter");
+    assert_eq!(
+        server
+            .get(&format!("test:ad:win:key:week::{last_week}:resv"))
+            .as_deref(),
+        Some("0"),
+        "the hold is released where it was taken"
+    );
+    assert_eq!(
+        server.get(&format!("test:ad:win:key:week::{last_week}:spent")),
+        None,
+        "nothing is charged to a bucket that has ended"
+    );
+}
+
+/// A lease whose record is gone holds nothing against a later request: a
+/// crashed replica's lease has its record claimed by the reaper at its
+/// deadline, an hour after it was made, and whatever release did not land
+/// is given back by the next request on either window. A late settlement
+/// of that lease takes nothing from the lease that holds the window now.
+#[tokio::test]
+async fn an_expired_lease_releases_its_window_holds() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let keys = with_windows(vec![
+        window(LimitWindow::Week, WindowMetric::Tokens, 1_000),
+        window(LimitWindow::Month, WindowMetric::Cost, 1_000_000),
+    ]);
+    let connect = || async {
+        RedisStore::connect(&server.url(), "test")
+            .await
+            .expect("connect")
+    };
+    let (_now, clock) = sunday_clock();
+    let admission =
+        replica_admission(keys, pricing(), HashMap::new(), connect().await).with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        });
+    let backend = RedisAdmissionBackend::new(connect().await);
+    let request = claim("key", "p", "m");
+    let lease_of =
+        |ticket: &llm_proxy_engine::AdmissionTicket| ticket.lease.clone().expect("a lease");
+    let tokens = format!("test:ad:win:key:week::{}:tok", at("2026-11-16T00:00:00Z"));
+    let reserved = format!("test:ad:win:key:month::{}:resv", at("2026-11-01T00:00:00Z"));
+
+    // One claim takes the week's 1,000 tokens and the month's 1 USD.
+    let stranded = admission
+        .reserve(&request)
+        .await
+        .expect("the week's tokens and the month's dollar");
+    let (message, _) = refusal_of(admission.reserve(&request).await);
+    assert!(
+        message.contains("tokens limit 1000 per week"),
+        "got {message}"
+    );
+    // A tokenless claim still estimates its output, so only the cost window can refuse it.
+    let (message, _) = refusal_of(admission.reserve(&claim_with_tokens("key", 0, None)).await);
+    assert!(
+        message.contains("cost limit 1 USD per month"),
+        "got {message}"
+    );
+
+    // The reaper has claimed the dead lease's record; the holds it listed
+    // are still counted, as when their release did not land.
+    let record = format!("test:lease:{}", lease_of(&stranded).as_str());
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: i64 = raw.del(&record).await.expect("claim the lease record");
+    assert_eq!(server.get(&record), None);
+
+    // The next request finds both windows free, and holds them itself.
+    let retaken = admission
+        .reserve(&request)
+        .await
+        .expect("the expired lease holds nothing against a new request");
+    assert_eq!(
+        server.get(&tokens).as_deref(),
+        Some("1000"),
+        "the dead lease's hold left the counter once"
+    );
+    assert_eq!(server.get(&reserved).as_deref(), Some("1000000"));
+    let refunded = Settlement {
+        now: OffsetDateTime::now_utc(),
+        succeeded: false,
+        usage_tokens: None,
+        charged_usd: None,
+    };
+    backend
+        .settle_async(&lease_of(&stranded), &refunded)
+        .await
+        .expect("a late settlement of the expired lease");
+    assert_eq!(
+        server.get(&tokens).as_deref(),
+        Some("1000"),
+        "it takes nothing from the lease holding the window now"
+    );
+    backend
+        .settle_async(&lease_of(&retaken), &refunded)
+        .await
+        .expect("settle the new lease");
+    assert_eq!(server.get(&tokens).as_deref(), Some("0"));
+    assert_eq!(server.get(&reserved).as_deref(), Some("0"));
+    admission
+        .reserve(&request)
+        .await
+        .expect("both windows are free again");
+}
+
+/// A connection dropped while a hold is being taken must leave the window
+/// as it was: neither a second hold (a listed hold over a counter that was
+/// already decremented is released again by the next check) nor one that
+/// no request holds (an increment nothing lists is never given back). So
+/// the failed check gives the increment back only once the entry is
+/// confirmed away, and gives it back whenever nothing lists the hold. Cut
+/// off before that, the hold stays listed and counted until the next check
+/// gives it back.
+#[tokio::test]
+async fn a_hold_left_half_taken_by_a_dropped_connection_is_taken_back_once() {
+    // The commands that go unanswered and the keys they name, then what
+    // the failed check leaves: the counter, and how many holds are listed.
+    for (dropped, left) in [
+        (vec![("HSET", ":held")], (Some("0"), 0)),
+        (vec![("EXPIRE", ":held")], (Some("0"), 0)),
+        (vec![("EXPIRE", ":tok")], (Some("0"), 0)),
+        (
+            vec![("EXPIRE", ":held"), ("HDEL", ":held")],
+            (Some("1000"), 1),
+        ),
+    ] {
+        let server = TestRedis::start().expect("bind the in-process test Redis");
+        let (_now, clock) = sunday_clock();
+        // 1,000 tokens a week: one claim of 500 in and 500 out fills it.
+        let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Tokens, 1_000)]);
+        let admission = replica_admission(
+            keys,
+            pricing(),
+            HashMap::new(),
+            RedisStore::connect(&server.url(), "test")
+                .await
+                .expect("connect"),
+        )
+        .with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        });
+        let request = claim("key", "p", "m");
+        let tokens = format!("test:ad:win:key:week::{}:tok", at("2026-11-16T00:00:00Z"));
+        let client = redis::Client::open(server.url()).expect("client");
+        let inspect = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("raw connection");
+        let state = || async {
+            let mut conn = inspect.clone();
+            let listed: HashMap<String, i64> = conn
+                .hgetall(format!("{tokens}:held"))
+                .await
+                .expect("hold list");
+            (server.get(&tokens), listed)
+        };
+
+        let failure = format!(
+            "{} dropped",
+            dropped
+                .iter()
+                .map(|(command, on)| format!("{command} on {on}"))
+                .collect::<Vec<_>>()
+                .join(", then ")
+        );
+        for (command, on) in &dropped {
+            server.drop_next(command, on);
+        }
+        let error = admission
+            .reserve(&request)
+            .await
+            .expect_err("the check fails on the dropped connection");
+        assert!(
+            matches!(error, EngineError::Internal(_)),
+            "{failure}: got {error:?}"
+        );
+        let (counter, listed) = state().await;
+        assert_eq!(
+            (counter.as_deref(), listed.len()),
+            left,
+            "{failure}: got {counter:?} and {listed:?}"
+        );
+
+        // The window still fits exactly one hold.
+        admission
+            .reserve(&request)
+            .await
+            .expect("the window is as free as before the failure");
+        let (counter, listed) = state().await;
+        assert_eq!(
+            (counter.as_deref(), listed.len()),
+            (Some("1000"), 1),
+            "{failure}: got {counter:?} and {listed:?}"
+        );
+        let (message, _) = refusal_of(admission.reserve(&request).await);
+        assert!(
+            message.contains("tokens limit 1000 per week")
+                && message.contains("(held 1000, this request 1000)"),
+            "{failure}: a hold given back twice would have let this through: {message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn window_only_key_settlement_does_not_decrement_unincremented_minute_token_key() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (now, clock) = sunday_clock();
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Requests, 10)]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store.clone()).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let backend = RedisAdmissionBackend::new(store);
+    let request = claim("key", "p", "m");
+    let minute = now.load(Ordering::SeqCst).div_euclid(60);
+    let token_key = format!("test:ad:tok:key:{minute}");
+
+    // Reserve and settle two requests in the same minute with usage_tokens = 100
+    // (while estimated/reserved_tokens is 1000). Without tpm, token_key was never
+    // incremented on admit, so settling must not DECR it by 1000 and drive it negative.
+    for _ in 0..2 {
+        let ticket = admission.reserve(&request).await.expect("admitted");
+        let lease = ticket.lease.as_ref().expect("lease issued");
+        backend
+            .settle_async(
+                lease,
+                &Settlement {
+                    now: clock(),
+                    succeeded: true,
+                    usage_tokens: Some(100),
+                    charged_usd: None,
+                },
+            )
+            .await
+            .expect("settle succeeds");
+    }
+
+    let recorded: i64 = server
+        .get(&token_key)
+        .expect("token key recorded")
+        .parse()
+        .expect("integer counter");
+    assert_eq!(
+        recorded, 200,
+        "window-only key must not DECR minute token_key by unreserved estimate"
+    );
 }
 
 /// The settle-ordering invariant: a settle running against admissions on
@@ -850,6 +1930,281 @@ async fn an_unsettled_lease_releases_its_budget_and_slots_when_reaped() {
             "the slot counter holds only the new claim's slot"
         );
     }
+}
+
+/// The reaper releases a dead lease's budget windows' holds as it releases
+/// the rest of what the lease holds: nothing before the deadline, and the
+/// next request on either window is admitted after it.
+#[tokio::test]
+async fn a_reaped_lease_releases_its_window_holds() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "reapwin")
+        .await
+        .expect("connect");
+    let backend = RedisAdmissionBackend::new(store.clone()).with_lease_ttl(Duration::from_secs(60));
+    let keys = with_windows(vec![
+        window(LimitWindow::Week, WindowMetric::Tokens, 1_000),
+        window(LimitWindow::Month, WindowMetric::Cost, 1_000_000),
+    ]);
+    let admission =
+        PolicyAdmission::over_backend(keys, pricing(), HashMap::new(), Arc::new(backend.clone()));
+    let request = claim("key", "p", "m");
+
+    admission
+        .reserve(&request)
+        .await
+        .expect("the week's tokens and the month's dollar");
+    let (message, _) = refusal_of(admission.reserve(&request).await);
+    assert!(
+        message.contains("tokens limit 1000 per week"),
+        "got {message}"
+    );
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let week = LimitWindow::Week
+        .bucket_containing(now)
+        .expect("the week holds now")
+        .start;
+    let tokens = format!("reapwin:ad:win:key:week::{week}:tok");
+    let month = LimitWindow::Month
+        .bucket_containing(now)
+        .expect("the month holds now")
+        .start;
+    let reserved = format!("reapwin:ad:win:key:month::{month}:resv");
+
+    let reaped = backend
+        .reap_expired(OffsetDateTime::now_utc())
+        .await
+        .expect("reap before the deadline");
+    assert_eq!(reaped, 0, "a lease before its deadline is not reaped");
+    assert_eq!(server.get(&tokens).as_deref(), Some("1000"));
+
+    let reaped = backend
+        .reap_expired(OffsetDateTime::now_utc() + Duration::from_secs(120))
+        .await
+        .expect("reap past the deadline");
+    assert_eq!(reaped, 1, "the lease is reaped once");
+    assert_eq!(
+        server.get(&tokens).as_deref(),
+        Some("0"),
+        "the hold left the counter it was taken in"
+    );
+    assert_eq!(server.get(&reserved).as_deref(), Some("0"));
+    admission
+        .reserve(&request)
+        .await
+        .expect("the reaped lease's holds are free again");
+}
+
+/// A lease is written before its checks run, so a hold can be listed under
+/// it; a refusal then takes the lease back out, record and index entry, so
+/// the reaper has nothing of a refused request to release.
+#[tokio::test]
+async fn a_refused_admission_leaves_no_lease_in_the_reapers_index() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Requests, 1)]);
+    let admission = replica_admission(
+        keys,
+        pricing(),
+        HashMap::new(),
+        RedisStore::connect(&server.url(), "refused-lease")
+            .await
+            .expect("connect"),
+    );
+    let admitted = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("1/1 this week");
+    refusal_of(admission.reserve(&claim("key", "p", "m")).await);
+
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let indexed: Vec<String> = raw
+        .zrangebyscore("refused-lease:leases", "-inf", "+inf")
+        .await
+        .expect("the lease index");
+    assert_eq!(
+        indexed,
+        vec![
+            admitted
+                .lease
+                .as_ref()
+                .expect("the redis backend issues a lease")
+                .as_str()
+                .to_owned()
+        ],
+        "only the admitted request's lease waits for the reaper"
+    );
+}
+
+/// A lease is written before any counter moves, so a replica that dies
+/// in between leaves a lease that holds nothing. The reaper must give
+/// nothing back on its account: the day's reservation, the minute's tokens
+/// and the in-flight slot that a live request holds stay as they were, and
+/// that request's own settlement is what brings them down.
+#[tokio::test]
+async fn a_lease_reaped_before_its_counters_moved_releases_nothing() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = OffsetDateTime::from_unix_timestamp(at("2026-11-22T12:00:00Z")).expect("sunday");
+    let mut keys = budgeted("3");
+    if let Some(policy) = keys.get_mut("key") {
+        policy.limits.tpm = Some(3_000);
+    }
+    let url = server.url();
+    let connect = || RedisStore::connect(&url, "midcrash");
+    let live = RedisAdmissionBackend::new(connect().await.expect("connect"));
+    let dying = RedisAdmissionBackend::new(connect().await.expect("connect"))
+        .with_lease_ttl(Duration::from_secs(60));
+    let admission_of = |backend: RedisAdmissionBackend| {
+        let clock = Arc::clone(&clock);
+        PolicyAdmission::over_backend(keys.clone(), pricing(), caps(2), Arc::new(backend))
+            .with_clock(move || clock())
+    };
+    let day = day_stamp(sunday);
+    let minute = sunday.unix_timestamp().div_euclid(60);
+    let reserved = format!("midcrash:ad:resv:key:{day}");
+    let tokens = format!("midcrash:ad:tok:key:{minute}");
+    let slot = "midcrash:ad:infl:m:p";
+    let held = |server: &TestRedis| (server.get(&reserved), server.get(&tokens), server.get(slot));
+
+    // A live request holds one claim: 1 USD of the day, 1,000 tokens of the
+    // minute and one of the two slots.
+    let live_ticket = admission_of(live.clone())
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the live request is admitted");
+    let held_now = (
+        Some("1000000".to_owned()),
+        Some("1000".to_owned()),
+        Some("1".to_owned()),
+    );
+    assert_eq!(held(&server), held_now);
+
+    // The dying replica's connection goes down on the first counter it
+    // moves, and again on the delete that would take its lease back out.
+    // The lease's id is not known ahead, so that fault names any key.
+    server.drop_next("INCRBY", &format!(":ad:tok:key:{minute}"));
+    server.drop_next("DEL", "");
+    let error = admission_of(dying.clone())
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect_err("the admission fails on the dropped connection");
+    assert!(matches!(error, EngineError::Internal(_)), "got {error:?}");
+    assert_eq!(
+        held(&server),
+        held_now,
+        "no counter moved before the connection went down"
+    );
+
+    let reaped = dying
+        .reap_expired(sunday + Duration::from_secs(120))
+        .await
+        .expect("reap past the dead lease's deadline");
+    assert_eq!(reaped, 1, "the dead lease is reaped");
+    assert_eq!(
+        held(&server),
+        held_now,
+        "the reaper gave back a reservation, tokens or a slot the dead lease never took"
+    );
+
+    live.settle_async(
+        live_ticket
+            .lease
+            .as_ref()
+            .expect("the live request's lease"),
+        &Settlement {
+            now: sunday,
+            succeeded: false,
+            usage_tokens: None,
+            charged_usd: None,
+        },
+    )
+    .await
+    .expect("the live request settles");
+    assert_eq!(
+        held(&server),
+        (
+            Some("0".to_owned()),
+            Some("0".to_owned()),
+            Some("0".to_owned())
+        ),
+        "the live request's settlement releases exactly its own hold"
+    );
+}
+
+/// A lease whose record cannot be completed gives back everything its
+/// admission took: a live request's counters are as they were, nothing of
+/// it waits for the reaper, and the next request is admitted as if nothing
+/// had been reserved.
+#[tokio::test]
+async fn a_lease_whose_record_cannot_be_completed_takes_back_what_it_took() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = OffsetDateTime::from_unix_timestamp(at("2026-11-22T12:00:00Z")).expect("sunday");
+    let store = RedisStore::connect(&server.url(), "unrecorded")
+        .await
+        .expect("connect");
+    let backend = RedisAdmissionBackend::new(store.clone()).with_lease_ttl(Duration::from_secs(60));
+    let admission =
+        PolicyAdmission::over_backend(budgeted("3"), pricing(), caps(2), Arc::new(backend))
+            .with_clock({
+                let clock = Arc::clone(&clock);
+                move || clock()
+            });
+    let reserved = format!("unrecorded:ad:resv:key:{}", day_stamp(sunday));
+    let slot = "unrecorded:ad:infl:m:p";
+    let held = || (server.get(&reserved), server.get(slot));
+
+    let live = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the live request is admitted");
+    let one_claim = (Some("1000000".to_owned()), Some("1".to_owned()));
+    assert_eq!(held(), one_claim);
+
+    // The record is written twice: pending, then completed once every
+    // counter has moved. The second write is the one that goes unanswered.
+    server.drop_nth("SET", "", 2);
+    let error = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect_err("the completing write fails on the dropped connection");
+    assert!(matches!(error, EngineError::Internal(_)), "got {error:?}");
+    assert_eq!(
+        held(),
+        one_claim,
+        "the failed admission's estimate and slot went back, and the live request's stayed"
+    );
+
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let indexed: Vec<String> = raw
+        .zrangebyscore("unrecorded:leases", "-inf", "+inf")
+        .await
+        .expect("the lease index");
+    assert_eq!(
+        indexed,
+        vec![
+            live.lease
+                .as_ref()
+                .expect("the redis backend issues a lease")
+                .as_str()
+                .to_owned()
+        ],
+        "only the live request's lease waits for the reaper"
+    );
+
+    admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the budget and the slots are as free as before the failure");
+    assert_eq!(held(), (Some("2000000".to_owned()), Some("2".to_owned())));
 }
 
 /// Two reapers racing over the same expired lease must release its

@@ -229,4 +229,4 @@ jobs:
         run: cargo test -p llm-proxy-store-redis --test live_server --locked -- --ignored
 
       - name: Postgres live suite
-        run: cargo test -p llm-proxy-store-postgres --locked -- --ignored
+        run: cargo test -p llm-proxy-store-postgres --locked -- --ignored --test-threads=1

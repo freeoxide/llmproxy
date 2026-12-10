@@ -24,12 +24,13 @@ rate_limit_rpm = 100
 # trusted reverse proxy that overwrites these headers.
 trust_forwarded_headers = false
 server_name = "llm-proxy"
-# Dedicated listener for the read-only admin /usage API. Only read when
+# Dedicated listener for the admin /usage API. Only read when
 # [auth.admin] is configured. Defaults to "127.0.0.1" on the port after
 # `bind` (loopback-only); set it explicitly to point at a tunnel interface
 # or a different port. Must differ from `bind`.
 # admin_bind = "127.0.0.1:3457"
-# Also serve /usage on the main listener behind the same admin token.
+# Also serve /usage on the main listener behind the same admin token: the
+# queries only, since `POST /usage/requests` lives on the admin listener.
 # Off by default; enabling it names a distinct security posture
 # ("admin-on-main-listener") that startup warns about loudly: the admin
 # surface then reaches every network the main listener does. With no
@@ -37,6 +38,15 @@ server_name = "llm-proxy"
 # only (no dedicated socket) — the option for setups where a second port
 # is not available.
 # admin_on_main_listener = false
+# TLS on every socket the daemon binds: the main listener, the dedicated
+# admin listener and the MCP gateway. Both files are PEM, the certificate
+# chain leaf first; the paths are as given. Needs the tls feature
+# (cargo build --features tls); a build without it refuses to start when
+# the section is set. Off by default: plain TCP. The certificate is read
+# once at startup, so a change here needs a restart.
+# [server.tls]
+# cert = "certs/localhost.crt"
+# key = "certs/localhost.key"
 
 # Context-window preflight. "warn" (default) logs when the request may
 # not fit; "enforce" also rejects (400), but only when the estimated
@@ -61,8 +71,8 @@ margin_tokens = 512
 # Metrics export (plan 07). The proxy's counters (requests, streams,
 # failures, upstream calls, rate limits, cache hits, cancellations,
 # latency quantiles, per-provider-model counts) are always kept in
-# process. The read-only admin listener serves them at /metrics in
-# Prometheus text format behind the admin token; this section adds an
+# process. The admin listener serves them at /metrics in Prometheus
+# text format behind the admin token; this section adds an
 # opt-in OTLP push to a collector.
 # [server.metrics.otlp]
 # endpoint = "http://127.0.0.1:4318/v1/metrics"
@@ -78,6 +88,82 @@ margin_tokens = 512
 # enabled = true
 # ttl = "24h"
 # max_entries = 1000
+
+# Guardrails (plan 09 step 4): pattern rules over the text of a chat
+# request, run in the order listed, each over what the earlier rules left.
+# `deny` refuses the request with its `reason`, which it requires. `warn`
+# logs its label (the `reason`, or else the rule's position) and the number
+# of matches, never the matched text, and changes nothing. `mask` replaces
+# each match: with `placeholder`, by that text; without, by a digest of the
+# match, [REDACTED:<16 hex digits>], so the same value always becomes the
+# same text and the provider's prompt cache still hits. A mask rule placed
+# before a deny or warn rule hides its matches from it.
+# A digest needs `key_file`: a 32-byte key created with mode 0600 when the
+# file is missing. A relative path is taken from the config file's
+# directory. A file of another length is refused and left alone, because a
+# new key would change every placeholder. One that group or others can
+# read is used, with a warning.
+# Rules judge every request before any cache is consulted, so a cache hit
+# never answers what a rule refuses. A mask rule refuses streamed requests,
+# since a match can straddle two chunks.
+# Rules read text blocks, tool results included, and nothing else: thinking
+# blocks, tool-call input, images and documents pass unread. Guards run on
+# chat routes only: the other endpoint families are not guarded, and
+# count_tokens never leaves the proxy.
+# fail_policy is "closed" (a failing guard refuses the request) or "open".
+# Off by default: no section, no rules. Needs the guardrails feature
+# (cargo build --features guardrails); rules in a build without it refuse
+# to start. A change here needs a restart.
+# [server.guardrails]
+# fail_policy = "closed"
+# key_file = "guardrails.key"
+# [[server.guardrails.rules]]
+# pattern = 'sk-[A-Za-z0-9_-]{16,}'
+# action = "mask"
+# [[server.guardrails.rules]]
+# pattern = 'ghp_[A-Za-z0-9]{36}'
+# action = "mask"
+# placeholder = "[REDACTED]"
+# [[server.guardrails.rules]]
+# pattern = '\bmalware\b'
+# action = "deny"
+# reason = "this request names forbidden content"
+
+# The Ollama server API at the root (plan 13), for a client that can be
+# pointed only at an Ollama server: GET /api/version, GET /api/tags,
+# POST /api/show, POST /api/chat and POST /api/generate, answered by one
+# provider or pool through the same client auth, limits and usage ledger as
+# every other route. `target` must name a loaded provider or pool; startup
+# and `llm-proxy validate` refuse one that does not. Off by default: those
+# paths 404. A change here needs a restart.
+# GET /api/tags and POST /api/show read the target's catalog, so the target
+# needs [provider.catalog] models or a discovery endpoint; with neither the
+# list is empty and a client that picks its model from the list sees none,
+# although /api/chat still answers for any model the target serves.
+# The section mounts no /v1 route: a client that also chats on
+# /v1/chat/completions needs [server.bare_v1] with `default_target` (or a
+# `models` entry) naming the same provider or pool.
+# A client that sends an Ollama-engine field no other protocol has (Zed
+# sends keep_alive and options.num_ctx on every chat) needs lossy = true on
+# the target's chat adapter, or its chats are refused naming the fields.
+# [server.ollama]
+# enabled = true
+# target = "ollama-upstream"
+
+# A provider's own API (plan 14), for a feature no modelled route carries.
+# In the provider's file, map `native` to an adapter whose endpoint is a
+# base URL: every request under /providers/<name>/native/ then goes to that
+# base with the provider's key on GET, POST, PUT, PATCH and DELETE, its
+# body as sent. The proxy reads the whole answer before it sends any, so a
+# stream arrives in one piece. Startup warns and names the base: the key
+# reaches every path under it. Needs the endpoint-families feature.
+# [provider.adapters.native]
+# protocol = "openai_chat_completions"
+# endpoint = "https://api.openai.com/v1"
+# [provider.routes]
+# native = "native"
+# The route's body limit and timeout are [server.endpoint_families.native],
+# as for any endpoint family.
 
 # Client authentication for proxy routes.
 #
@@ -127,6 +213,22 @@ mode = "none"
 # usd_per_day = "10.00"
 # # unestimatable = "reject"
 # # unestimatable = { reserve_usd = { usd = "0.50" } }
+# # Further windows beside limits and budget, each its own period and cap.
+# # period is "day", "week" (from Monday), "month", "days" or "hours" (a
+# # cycle from the unix epoch, with days = N or hours = N); metric is
+# # "requests", "tokens" or "cost"; models scopes a window to globs of the
+# # requested model name. A request must fit every window that counts it.
+# # On a single node these survive a restart only with [storage] set.
+# [[auth.clients.laptop.windows]]
+# period = "hours"
+# hours = 5
+# metric = "tokens"
+# max = 200_000
+# [[auth.clients.laptop.windows]]
+# period = "week"
+# metric = "cost"
+# max = "50.00"
+# models = ["claude-*"]
 
 # Usage ledger persistence. Absent (the default) disables persistence:
 # usage events go to an in-memory no-op sink and nothing is written to disk.

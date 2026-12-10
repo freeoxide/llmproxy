@@ -549,6 +549,7 @@ impl GeminiAdapter {
         // leftover client fields first.
         let carried = super::client_wire::apply_field_policy(
             client,
+            &target.provider_name,
             &ProtocolName::new(protocols::GEMINI_GENERATE_CONTENT),
             target.lossy,
         )?;
@@ -908,6 +909,7 @@ fn build_gemini_usage(usage: &GeminiUsage) -> Usage {
         output_tokens: usage.candidates_token_count,
         reasoning_tokens: None,
         cache_creation_input_tokens: None,
+        cache_creation_1h_input_tokens: None,
         cache_read_input_tokens: None,
         provenance: UsageProvenance::ProviderReported,
     }

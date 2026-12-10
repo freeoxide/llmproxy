@@ -57,8 +57,8 @@ impl Guard for ResponseMaskingGuard {
     }
 }
 
-/// The request-side secret: a masking guard rewrites it before egress, but
-/// the rejecting guard must see it first (slot 7 before slot 8).
+/// The request-side secret: a masking guard rewrites it before egress, and a
+/// rejecting guard sees it only when it comes before that masker.
 const REQUEST_SECRET: &str = "sk-requestsecret42";
 
 /// A Buffered request-masking guard: it replaces [`REQUEST_SECRET`] in the
@@ -171,8 +171,11 @@ fn test_config() -> AppConfig {
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
         },
         auth: Default::default(),
         storage: None,
@@ -434,19 +437,18 @@ async fn without_a_guard_the_same_format_fast_path_stays_byte_identical() {
     );
 }
 
-/// A rejecting guard judges the client's words, not an earlier masker's
-/// output: the pre-call guard pass (slot 7) runs before any request rewrite
-/// (slot 8), so a secret the rejector blocks is refused — before routing,
-/// admission or any upstream attempt — even though the masking guard
-/// installed before it would have redacted it.
+/// Each guard inspects the request as the guards before it left it, so a
+/// rejecting guard sees the client's words only when it comes before a
+/// masking guard: listed first, it refuses the secret before any cache
+/// lookup, single-flight join or upstream attempt.
 #[tokio::test]
-async fn a_rejecting_guard_sees_the_unmasked_request() {
+async fn a_rejecting_guard_ahead_of_a_masking_guard_sees_the_unmasked_request() {
     let (endpoint, calls) = spawn_secret_upstream().await;
     let engine = build_engine_with_guards_and_cache(
         endpoint,
         vec![
-            Arc::new(RequestMaskingGuard) as Arc<dyn Guard>,
             Arc::new(RejectSecretRequestGuard) as Arc<dyn Guard>,
+            Arc::new(RequestMaskingGuard) as Arc<dyn Guard>,
         ],
         None,
     );
@@ -467,11 +469,12 @@ async fn a_rejecting_guard_sees_the_unmasked_request() {
     );
 }
 
-/// The guards' request rewrite (slot 8) runs on the ladder path only: an
-/// identical retry answered from the cache (slot 5) never re-runs it, and
-/// cache identity is what the client sent — not what a guard rewrote.
+/// The guards run once per request before the cache is asked, so a cache
+/// hit runs the request rewrite too, and the cache answers the request as
+/// the guards left it: the identical retry is a hit that makes no second
+/// upstream call and serves the first request's stored response.
 #[tokio::test]
-async fn a_cache_hit_is_served_without_running_request_transforms() {
+async fn a_cache_hit_runs_the_request_transforms_and_serves_the_stored_response() {
     let (endpoint, calls) = spawn_secret_upstream().await;
     let transforms = Arc::new(AtomicUsize::new(0));
     let engine = build_engine_with_guards_and_cache(
@@ -498,8 +501,8 @@ async fn a_cache_hit_is_served_without_running_request_transforms() {
     );
     assert_eq!(
         transforms.load(Ordering::SeqCst),
-        1,
-        "only the cache-missing request runs the guards' request rewrite"
+        2,
+        "each request runs the guards' request rewrite once, the cache hit included"
     );
     assert_eq!(
         first.core.content, second.core.content,

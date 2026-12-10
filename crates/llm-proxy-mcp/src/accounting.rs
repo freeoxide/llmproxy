@@ -120,6 +120,7 @@ pub(crate) fn emit_completed(
         cost: Some(Cost::default()),
         stop_reason: StopReason::EndTurn,
         latency_ms,
+        ttft_ms: None,
         credential_id: None,
         cache_hit: false,
     }));

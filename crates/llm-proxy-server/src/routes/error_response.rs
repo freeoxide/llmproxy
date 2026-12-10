@@ -59,6 +59,10 @@ pub(super) enum RouteError {
     ModelNotAllowed(String),
     #[error("unknown provider: {0}")]
     UnknownProvider(String),
+    /// A model the route's catalog does not list (`/api/show` of the root
+    /// Ollama API): 404 naming the model.
+    #[error("model not found: {0}")]
+    UnknownModel(String),
     #[error("unsupported route: {0}")]
     UnsupportedRoute(String),
     #[error("invalid provider name: {0}")]
@@ -325,6 +329,9 @@ impl From<llm_proxy_engine::EngineError> for RouteError {
     fn from(error: llm_proxy_engine::EngineError) -> Self {
         use llm_proxy_engine::EngineError as E;
         let secs = |wait: Option<std::time::Duration>| wait.map(|w| w.as_secs().max(1));
+        // For an upstream error this is the longer of its header's advice
+        // and the reset a 429's body named.
+        let advised = error.retry_after();
         match error {
             E::InvalidProviderName(m) => Self::InvalidProviderName(m),
             E::UnknownProvider(m) => Self::UnknownProvider(m),
@@ -337,7 +344,7 @@ impl From<llm_proxy_engine::EngineError> for RouteError {
                 status,
                 body,
                 auth_owner,
-                retry_after,
+                ..
             } => {
                 let owner = match auth_owner {
                     llm_proxy_engine::AuthOwner::Client => AuthOwner::Client,
@@ -348,7 +355,7 @@ impl From<llm_proxy_engine::EngineError> for RouteError {
                     status: code,
                     body,
                     auth_owner: owner,
-                    retry_after_secs: secs(retry_after),
+                    retry_after_secs: secs(advised),
                 }
             }
             E::UpstreamTimeout(m) => Self::UpstreamTimeout(m),
@@ -393,6 +400,7 @@ pub(crate) fn route_error_variant_name(error: &RouteError) -> &'static str {
         RouteError::InvalidRequest(_) => "InvalidRequest",
         RouteError::ModelNotAllowed(_) => "ModelNotAllowed",
         RouteError::UnknownProvider(_) => "UnknownProvider",
+        RouteError::UnknownModel(_) => "UnknownModel",
         RouteError::UnsupportedRoute(_) => "UnsupportedRoute",
         RouteError::InvalidProviderName(_) => "InvalidProviderName",
         RouteError::Upstream { .. } => "Upstream",
@@ -433,6 +441,11 @@ pub(crate) fn extract_error_fields(error: &RouteError) -> (StatusCode, &'static 
             StatusCode::NOT_FOUND,
             "not_found_error",
             format!("unknown provider: {provider}"),
+        ),
+        RouteError::UnknownModel(model) => (
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            format!("model '{model}' not found"),
         ),
         RouteError::UnsupportedRoute(msg) => {
             (StatusCode::NOT_FOUND, "not_found_error", msg.clone())
@@ -1266,28 +1279,29 @@ mod tests {
             RouteError::InvalidRequest(_) => 0,
             RouteError::ModelNotAllowed(_) => 1,
             RouteError::UnknownProvider(_) => 2,
-            RouteError::UnsupportedRoute(_) => 3,
-            RouteError::InvalidProviderName(_) => 4,
-            RouteError::Upstream { .. } => 5,
-            RouteError::UpstreamTimeout(_) => 6,
-            RouteError::RetryExhausted { .. } => 7,
-            RouteError::AffinityRefused => 8,
-            RouteError::ProviderDecode(_) => 9,
-            RouteError::Internal(_) => 10,
-            RouteError::RateLimited { .. } => 11,
-            RouteError::BudgetExhausted { .. } => 12,
-            RouteError::Overloaded { .. } => 13,
-            RouteError::Forbidden(_) => 14,
-            RouteError::IdempotencyInFlight => 15,
-            RouteError::NotFound => 16,
-            RouteError::RequestTimeout => 17,
-            RouteError::PayloadTooLarge => 18,
-            RouteError::MethodNotAllowed => 19,
-            RouteError::Unauthorized => 20,
+            RouteError::UnknownModel(_) => 3,
+            RouteError::UnsupportedRoute(_) => 4,
+            RouteError::InvalidProviderName(_) => 5,
+            RouteError::Upstream { .. } => 6,
+            RouteError::UpstreamTimeout(_) => 7,
+            RouteError::RetryExhausted { .. } => 8,
+            RouteError::AffinityRefused => 9,
+            RouteError::ProviderDecode(_) => 10,
+            RouteError::Internal(_) => 11,
+            RouteError::RateLimited { .. } => 12,
+            RouteError::BudgetExhausted { .. } => 13,
+            RouteError::Overloaded { .. } => 14,
+            RouteError::Forbidden(_) => 15,
+            RouteError::IdempotencyInFlight => 16,
+            RouteError::NotFound => 17,
+            RouteError::RequestTimeout => 18,
+            RouteError::PayloadTooLarge => 19,
+            RouteError::MethodNotAllowed => 20,
+            RouteError::Unauthorized => 21,
         }
     }
 
-    const VARIANT_COUNT: usize = 21;
+    const VARIANT_COUNT: usize = 22;
 
     /// One representative per `RouteError` variant: the status table the
     /// server renders is exactly the engine's policy table (plan 05 step 1).
@@ -1296,6 +1310,7 @@ mod tests {
             RouteError::InvalidRequest("x".into()),
             RouteError::ModelNotAllowed("x".into()),
             RouteError::UnknownProvider("x".into()),
+            RouteError::UnknownModel("x".into()),
             RouteError::UnsupportedRoute("x".into()),
             RouteError::InvalidProviderName("x".into()),
             RouteError::Upstream {
@@ -1493,6 +1508,7 @@ mod tests {
                 body: String::new(),
                 auth_owner: llm_proxy_engine::AuthOwner::Operator,
                 retry_after: None,
+                quota_reset: None,
             },
             EngineError::Internal("x".into()),
         ];

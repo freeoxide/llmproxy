@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Read-only authenticated /usage query surface for the llm-proxy usage ledger."
+description = "Admin-authenticated /usage surface for the llm-proxy usage ledger: queries, and an ingest for usage an app reports."
 repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 llm-proxy-core = { workspace = true }
+llm-proxy-engine = { workspace = true }
 llm-proxy-storage = { workspace = true, features = ["sqlite"] }
 axum = { workspace = true }
 serde = { workspace = true }

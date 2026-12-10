@@ -26,8 +26,11 @@
 //! #         endpoint_families: Default::default(),
 //! #         upstream_timeouts: Default::default(),
 //! #         bare_v1: Default::default(),
+//! #         ollama: Default::default(),
+//! #         tls: None,
 //! #         preflight: Default::default(),
 //! #         semantic_cache: Default::default(),
+//! #         guardrails: Default::default(),
 //! #         cache: Default::default(),
 //! #         idempotency: Default::default(),
 //! #         metrics: Default::default(),
@@ -47,11 +50,13 @@
 //!
 //! Cargo features: `server` (the axum binding, default), `sqlite` (the
 //! persistent ledger, default), `tiktoken` (real BPE token counting, default),
-//! `admin` (the read-only usage API), `semantic-cache` (the optional semantic
-//! cache, plan 09 step 5), `endpoint-families` (the non-chat routes, plan 09
-//! step 7) and `full` (`server`, `sqlite` and `admin` together). With all
-//! defaults off the axum binding is gone and `storage` has no persistent
-//! ledger; every other layer crate is still re-exported.
+//! `admin` (the usage API, queries and the reported-usage ingest),
+//! `guardrails` (request and response pattern guardrails), `semantic-cache`
+//! (the optional semantic cache, plan 09 step 5), `endpoint-families` (the
+//! non-chat routes, plan 09 step 7) and `full` (`server`, `sqlite` and
+//! `admin` together). With all defaults off the axum binding is gone and
+//! `storage` has no persistent ledger; every other layer crate is still
+//! re-exported.
 
 #![deny(missing_docs)]
 

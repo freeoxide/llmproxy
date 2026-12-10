@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
@@ -17,13 +18,14 @@ use llm_proxy_core::{
 };
 use llm_proxy_engine::{
     Cache, CacheEntry, CacheKey, ClientDialect, Engine, EngineBuilder, EngineError, EngineRequest,
-    InboundRequest,
+    Guard, GuardDecision, InboundRequest,
 };
 use llm_proxy_protocol::core::{
     CoreContent, CoreMessage, CoreRequest, CoreResponse, CoreRole, CoreTool,
 };
 use llm_proxy_semantic_cache::{Embedder, Embedding, NgramEmbedder, SemanticCache};
 use llm_proxy_storage::{EventBus, NoopBus};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Mutex;
 
 fn config(threshold: f32, ttl: Duration, max_entries: usize) -> SemanticCacheConfig {
@@ -550,8 +552,11 @@ fn test_config() -> AppConfig {
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
             cache: Default::default(),
             idempotency: Default::default(),
             metrics: Default::default(),
@@ -566,7 +571,8 @@ fn test_config() -> AppConfig {
 #[tokio::test]
 async fn a_paraphrase_is_answered_without_a_second_upstream_call() {
     let (endpoint, counter) = spawn_upstream().await;
-    let engine = engine_over(endpoint, config(0.6, Duration::from_secs(600), 16)).await;
+    let (engine, _cache) =
+        engine_over(endpoint, config(0.6, Duration::from_secs(600), 16), None).await;
 
     let first = engine
         .execute(engine_request(core_request(
@@ -610,7 +616,11 @@ async fn a_paraphrase_is_answered_without_a_second_upstream_call() {
     );
 }
 
-async fn engine_over(endpoint: String, semantic: SemanticCacheConfig) -> Engine {
+async fn engine_over(
+    endpoint: String,
+    semantic: SemanticCacheConfig,
+    guard: Option<Arc<dyn Guard>>,
+) -> (Engine, Arc<SemanticCache>) {
     let mut adapters = std::collections::HashMap::new();
     adapters.insert(
         "messages".to_owned(),
@@ -644,13 +654,111 @@ async fn engine_over(endpoint: String, semantic: SemanticCacheConfig) -> Engine 
         prompt_cache: None,
     };
     let registry = ProviderRegistry::from_providers(vec![provider]).expect("registry");
-    EngineBuilder::new(test_config())
+    let cache = Arc::new(SemanticCache::new(semantic, Box::new(NgramEmbedder::new())));
+    let mut builder = EngineBuilder::new(test_config())
         .providers(Arc::new(registry))
-        .cache(Arc::new(SemanticCache::new(
-            semantic,
-            Box::new(NgramEmbedder::new()),
+        .cache(Arc::clone(&cache) as Arc<dyn Cache>)
+        .event_bus(Arc::new(NoopBus) as Arc<dyn EventBus>);
+    if let Some(guard) = guard {
+        builder = builder.guard(guard);
+    }
+    let engine = builder.build().expect("engine builds");
+    (engine, cache)
+}
+
+// ---------------------------------------------------------------------------
+// A pre-call guard and the cache in one engine: the two features disagree
+// on what answers a request, so the rule is pinned here.
+
+/// A pre-call guard that refuses a prompt naming `forbidden` and counts
+/// the requests it is shown.
+#[derive(Debug)]
+struct RefuseForbidden(AtomicUsize);
+
+#[async_trait]
+impl Guard for RefuseForbidden {
+    async fn inspect_request(&self, request: &CoreRequest) -> Result<GuardDecision, EngineError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let names_forbidden = request.messages.iter().any(|message| {
+            message.content.iter().any(|content| {
+                matches!(content, CoreContent::Text { text, .. } if text.contains("forbidden"))
+            })
+        });
+        Ok(if names_forbidden {
+            GuardDecision::Reject("this request names forbidden content".to_owned())
+        } else {
+            GuardDecision::Allow
+        })
+    }
+}
+
+/// The stated rule: a pre-call guard judges every request before the cache
+/// is consulted, so a hit never answers what the guard refuses and a
+/// refusal is never counted as a hit.
+#[tokio::test]
+async fn a_request_a_pre_call_guard_refuses_is_never_answered_from_the_cache() {
+    let (endpoint, counter) = spawn_upstream().await;
+    let guard = Arc::new(RefuseForbidden(AtomicUsize::new(0)));
+    let (engine, cache) = engine_over(
+        endpoint,
+        config(0.6, Duration::from_secs(600), 16),
+        Some(Arc::clone(&guard) as Arc<dyn Guard>),
+    )
+    .await;
+
+    engine
+        .execute(engine_request(core_request(
+            "What is the capital of France?",
         )))
-        .event_bus(Arc::new(NoopBus) as Arc<dyn EventBus>)
-        .build()
-        .expect("engine builds")
+        .await
+        .expect("the clean prompt is served and cached");
+    assert_eq!(*counter.requests.lock().await, 1);
+
+    let refused = |prompt: &'static str, why: &'static str| {
+        let engine = engine.clone();
+        async move {
+            engine
+                .execute(engine_request(core_request(prompt)))
+                .await
+                .expect_err(why)
+        }
+    };
+    let unrelated = refused(
+        "Explain the forbidden topic in one line.",
+        "a prompt the guard refuses is refused",
+    )
+    .await;
+    assert!(
+        matches!(unrelated, EngineError::InvalidRequest(ref message) if message.contains("forbidden"))
+    );
+
+    let near_duplicate = refused(
+        "What is the forbidden capital of France?",
+        "a cache hit must not answer what the guard refuses",
+    )
+    .await;
+    assert!(
+        matches!(near_duplicate, EngineError::InvalidRequest(_)),
+        "got {near_duplicate:?}"
+    );
+    assert_eq!(
+        guard.0.load(Ordering::SeqCst),
+        3,
+        "every request was judged, the one a cache would have answered included"
+    );
+    assert_eq!(cache.hits(), 0, "a refused request is no hit");
+    assert_eq!(
+        *counter.requests.lock().await,
+        1,
+        "nothing but the clean prompt reached the upstream"
+    );
+
+    engine
+        .execute(engine_request(core_request(
+            "What is France's capital city?",
+        )))
+        .await
+        .expect("a clean paraphrase is still served from the cache");
+    assert_eq!(cache.hits(), 1);
+    assert_eq!(*counter.requests.lock().await, 1);
 }

@@ -313,4 +313,59 @@ path = "usage.db"
             "error should explain the socket conflict: {msg}"
         );
     }
+
+    #[test]
+    #[cfg(feature = "endpoint-families")]
+    fn validate_cli_prints_a_warning_for_a_provider_mapping_native() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            dir.path().join("providers/vendor.toml"),
+            r#"[provider]
+name = "vendor"
+api_key = "k"
+auth_style = "bearer"
+[provider.adapters.native]
+protocol = "openai_chat_completions"
+endpoint = "https://api.example.com/v1?key=query-secret-0d1f"
+[provider.routes]
+native = "native"
+"#,
+        )
+        .unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            r#"[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "test"
+"#,
+        )
+        .unwrap();
+
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_llm-proxy"))
+            .args(["validate", "--config"])
+            .arg(&config)
+            .output()
+            .expect("llm-proxy validate runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "validate exits cleanly with a warning:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("NATIVE ROUTE")
+                && stdout.contains("vendor")
+                && stdout.contains("https://api.example.com/v1"),
+            "validate prints the native route warning naming provider and base:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("query-secret"),
+            "validate must strip the query string from the warned base:\n{stdout}"
+        );
+    }
 }

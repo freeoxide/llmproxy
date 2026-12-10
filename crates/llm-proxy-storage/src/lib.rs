@@ -11,17 +11,24 @@ use std::time::Instant;
 use time::OffsetDateTime;
 
 #[cfg(feature = "sqlite")]
+mod reported;
+#[cfg(feature = "sqlite")]
 mod sqlite;
 #[cfg(feature = "sqlite")]
 mod usage_query;
 
 #[cfg(feature = "sqlite")]
+pub use reported::{
+    IngestInvalid, IngestOutcome, MAX_REPORTED_BODY_BYTES, MAX_REPORTED_RECORDS, ReportedUsage,
+    UsageIngest,
+};
+#[cfg(feature = "sqlite")]
 pub use sqlite::{RetentionPolicy, SqliteEventBus, StorageError, run_retention_pass};
 #[cfg(feature = "sqlite")]
 pub use usage_query::{
-    CallerDaySpend, CallerSummary, CostTotals, GroupBy, MAX_PAGE_LIMIT, RequestFilter, RequestRow,
-    RequestsPage, SummaryGroup, TokenCounts, UsageQueryError, UsageReader, now_unix_millis,
-    spend_since,
+    CallerDaySpend, CallerModelUsage, CallerSummary, CostTotals, GroupBy, MAX_PAGE_LIMIT,
+    RequestFilter, RequestRow, RequestsPage, RowSource, SourceFilter, SummaryGroup, TokenCounts,
+    UsageQueryError, UsageReader, now_unix_millis, spend_since,
 };
 
 /// One request/response lifecycle event, ready to persist or emit.
@@ -102,6 +109,12 @@ pub struct ResponseCompleted {
     pub stop_reason: StopReason,
     /// Request latency in milliseconds.
     pub latency_ms: u64,
+    /// Milliseconds from the request's start to its first token: on a stream
+    /// the first core event that was not an error, on a non-streaming answer
+    /// the whole latency. `None` where nothing is generated (token counting,
+    /// the non-chat families, MCP tool calls).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
     /// Which credential from the provider's pool served the request (its
     /// id, never the secret), when the provider has more than one key
     /// (plan 04 step 5).
@@ -351,6 +364,7 @@ mod tests {
             cost: None,
             stop_reason: StopReason::EndTurn,
             latency_ms: 123,
+            ttft_ms: None,
             credential_id: None,
             cache_hit: false,
         });
@@ -504,6 +518,7 @@ mod tests {
             cost: None,
             stop_reason: StopReason::EndTurn,
             latency_ms: 1,
+            ttft_ms: None,
             credential_id: None,
             cache_hit: false,
         });
@@ -557,5 +572,44 @@ mod tests {
         let back: ProxyEvent = serde_json::from_str(&json).expect("deserialize");
         assert!(matches!(back, ProxyEvent::ResponseFailed(_)));
         let _ = UsageProvenance::Unknown;
+    }
+
+    #[test]
+    fn response_completed_carries_a_ttft_only_when_one_was_recorded() {
+        let event = |ttft_ms| {
+            ProxyEvent::ResponseCompleted(ResponseCompleted {
+                request_id: "req-3".to_owned(),
+                timestamp: OffsetDateTime::from_unix_timestamp(1_700_000_000)
+                    .expect("valid unix timestamp"),
+                provider: "p".to_owned(),
+                upstream_message_id: None,
+                model: ModelRef {
+                    requested: "claude".to_owned(),
+                    upstream: None,
+                },
+                usage: Usage::default(),
+                cost: None,
+                stop_reason: StopReason::EndTurn,
+                latency_ms: 4321,
+                ttft_ms,
+                credential_id: None,
+                cache_hit: false,
+            })
+        };
+        let with_ttft = serde_json::to_value(event(Some(321))).expect("serialize");
+        assert_eq!(with_ttft["ttft_ms"], 321);
+        assert_eq!(with_ttft["latency_ms"], 4321);
+
+        let without = serde_json::to_value(event(None)).expect("serialize");
+        assert!(
+            without.get("ttft_ms").is_none(),
+            "an unrecorded ttft adds no key: {without}"
+        );
+        // A row serialized by a build that had no ttft still deserializes.
+        let back: ProxyEvent = serde_json::from_value(without).expect("deserialize");
+        let ProxyEvent::ResponseCompleted(done) = back else {
+            panic!("round-trips as ResponseCompleted");
+        };
+        assert_eq!(done.ttft_ms, None);
     }
 }

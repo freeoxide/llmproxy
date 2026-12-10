@@ -35,13 +35,19 @@ store-postgres = ["dep:llm-proxy-store-postgres"]
 admin-ui = ["dep:llm-proxy-admin"]
 # The semantic response cache (plan 09 step 5).
 semantic-cache = ["llm-proxy-server/semantic-cache"]
+# The pattern guardrails (plan 09 step 4): [server.guardrails]. Rules
+# configured without the feature refuse to start.
+guardrails = ["llm-proxy-server/guardrails"]
 # The MCP gateway (plan 09 step 6): `[mcp]` starts it on its own
 # listener with its own tokens.
 mcp-gateway = ["dep:llm-proxy-mcp"]
 # The non-chat endpoint families (plan 09 step 7): embeddings, rerank,
-# audio, images, files and batches. Provider routes naming a family
-# refuse to start without it.
+# audio, images, files and batches, and the native route (plan 14).
+# Provider routes naming a family refuse to start without it.
 endpoint-families = ["llm-proxy-server/endpoint-families"]
+# Listener TLS (plan 16): `[server.tls]` serves every socket the daemon
+# binds over TLS. Set without the feature, it refuses to start.
+tls = ["dep:tokio-rustls"]
 
 [dependencies]
 llm-proxy-server = { workspace = true, features = ["admin"] }
@@ -62,6 +68,13 @@ llm-proxy-store-redis = { workspace = true, optional = true }
 llm-proxy-store-postgres = { workspace = true, optional = true }
 llm-proxy-admin = { workspace = true, optional = true }
 llm-proxy-mcp = { workspace = true, optional = true }
+# Listener TLS (plan 16). The crate's defaults add rustls's aws-lc-rs
+# provider, a second crypto stack with a C build; ring stays the only one,
+# as in the transport crate.
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "ring",
+    "tls12",
+], optional = true }
 
 anyhow = { workspace = true }
 thiserror = { workspace = true }
@@ -86,7 +99,8 @@ vergen-gix = { workspace = true }
 [dev-dependencies]
 insta = { version = "1.42", features = ["yaml", "filters"] }
 axum = { workspace = true }
-tokio = { workspace = true }
+# io-util: read_to_string/write_all for the listener TLS tests' clients.
+tokio = { workspace = true, features = ["io-util"] }
 llm-proxy-protocol = { workspace = true }
 secrecy = { workspace = true }
 tower = { workspace = true, features = ["util"] }
@@ -95,3 +109,6 @@ tower = { workspace = true, features = ["util"] }
 # production builds.
 llm-proxy-store-redis = { workspace = true, features = ["test-server"] }
 tempfile = "3"
+# Self-signed certificates for the listener TLS tests (src/tls.rs and
+# tests/cli_serve.rs); test-only.
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }

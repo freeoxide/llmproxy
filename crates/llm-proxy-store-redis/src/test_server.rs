@@ -1,14 +1,16 @@
 //! A minimal in-process Redis server for tests: the command subset the
-//! store actually issues, executed with real Redis command semantics
-//! (single-threaded per command, integer counters, lazy key expiry) over a
-//! real TCP socket on loopback, speaking RESP2.
+//! store actually issues (strings, hashes, sets, sorted sets and streams),
+//! plus `MULTI`/`EXEC` transactions, executed with real Redis command
+//! semantics (one command or one transaction at a time, integer counters,
+//! lazy key expiry) over a real TCP socket on loopback, speaking RESP2.
 //!
 //! Limitation: this server cannot interpret Lua. `EVAL` runs only the
 //! crate's own cooldown set-if-greater script
-//! ([`crate::cooldowns::SET_IF_GREATER`]), executed natively — compare and
-//! `SET EX` under one lock, matching a real server's script atomicity —
-//! and rejects every other script with an error. The real Lua script is
-//! exercised by the ignored live suite (`tests/live_server.rs`).
+//! ([`crate::cooldowns::SET_IF_GREATER`]), executed natively — the compare
+//! and the writes of the reset and its reason under one lock, matching a
+//! real server's script atomicity — and rejects every other script with an
+//! error. The real Lua script is exercised by the ignored live suite
+//! (`tests/live_server.rs`).
 //!
 //! This exists so the store's client code runs against the real wire
 //! protocol, not a mock of the client library, in environments that have
@@ -37,13 +39,28 @@ pub struct TestRedis {
     _threads: Vec<std::thread::JoinHandle<()>>,
 }
 
+#[derive(Default)]
 struct Db {
     strings: Mutex<HashMap<String, (String, Option<u64>)>>,
+    hashes: Mutex<HashMap<String, (Vec<(String, String)>, Option<u64>)>>,
     sets: Mutex<HashMap<String, Vec<String>>>,
     zsets: Mutex<HashMap<String, Vec<(f64, String)>>>,
     streams: Mutex<HashMap<String, Vec<String>>>,
     stream_seq: Mutex<u64>,
     trace: Mutex<Option<Vec<KeySnapshot>>>,
+    /// Held while one command, or one transaction's queued commands, run.
+    gate: Mutex<()>,
+    /// The faults a test armed, in the order they fire.
+    drops: Mutex<Vec<Dropped>>,
+}
+
+/// Close the connection instead of answering the `nth` `command` whose key
+/// ends with `key_suffix`, counting from 1.
+struct Dropped {
+    command: String,
+    key_suffix: String,
+    /// Matching commands still to answer before this one fires.
+    earlier: usize,
 }
 
 fn now_ms() -> u64 {
@@ -71,14 +88,7 @@ impl TestRedis {
     pub fn start() -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        let db = Arc::new(Db {
-            strings: Mutex::new(HashMap::new()),
-            sets: Mutex::new(HashMap::new()),
-            zsets: Mutex::new(HashMap::new()),
-            streams: Mutex::new(HashMap::new()),
-            stream_seq: Mutex::new(0),
-            trace: Mutex::new(None),
-        });
+        let db = Arc::new(Db::default());
         let mut threads = Vec::new();
         // A bounded pool of connection threads is plenty for tests.
         for _ in 0..4 {
@@ -109,6 +119,30 @@ impl TestRedis {
         format!("redis://{}", self.addr)
     }
 
+    /// Close the connection instead of answering the next `command` whose
+    /// key ends with `key_suffix` (`EVAL`'s keys follow its script and
+    /// their count): what a dropped connection looks like to the client,
+    /// with every command before it already applied, unless it sat in a
+    /// transaction that never reached `EXEC`. Armed faults fire one at a
+    /// time, each on the next command that matches.
+    pub fn drop_next(&self, command: &str, key_suffix: &str) {
+        self.drop_nth(command, key_suffix, 1);
+    }
+
+    /// Like [`Self::drop_next`], on the `nth` command that matches, counting
+    /// from 1: the ones before it are answered as usual.
+    pub fn drop_nth(&self, command: &str, key_suffix: &str, nth: usize) {
+        self.db
+            .drops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Dropped {
+                command: command.to_ascii_uppercase(),
+                key_suffix: key_suffix.to_owned(),
+                earlier: nth.saturating_sub(1),
+            });
+    }
+
     /// Number of entries in a stream (XLEN equivalent).
     #[must_use]
     pub fn stream_len(&self, key: &str) -> usize {
@@ -131,6 +165,19 @@ impl TestRedis {
             .and_then(|(value, expiry)| {
                 (expiry.is_none_or(|at| now_ms() < at)).then(|| value.clone())
             })
+    }
+
+    /// The unix-ms instant a live string key expires at, as `PEXPIRETIME`
+    /// reports it; `None` when the key is gone or never expires.
+    #[must_use]
+    pub fn expiry_ms(&self, key: &str) -> Option<u64> {
+        self.db
+            .strings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+            .and_then(|(_, expiry)| *expiry)
     }
 
     /// Begin recording a snapshot of the live string keyspace after every
@@ -163,15 +210,103 @@ fn serve_connection(stream: TcpStream, db: &Arc<Db>) {
         Err(_) => return,
     });
     let mut writer = stream;
+    // What a `MULTI` on this connection queued, run at its `EXEC`.
+    let mut queued: Option<Vec<Vec<String>>> = None;
     loop {
         let args = match read_command(&mut reader) {
             Some(args) => args,
             None => return,
         };
-        let reply = handle(&args, db);
+        if drops(db, &args) {
+            return;
+        }
+        let reply = {
+            let _one_at_a_time = db
+                .gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            step(&mut queued, &args, db)
+        };
         if writer.write_all(reply.as_bytes()).is_err() {
             return;
         }
+    }
+}
+
+/// One command's reply for a connection whose open transaction, if any,
+/// holds `queued`: a command inside one waits there, and `EXEC` runs the
+/// queue one command after another and answers with their replies.
+fn step(queued: &mut Option<Vec<Vec<String>>>, args: &[String], db: &Arc<Db>) -> String {
+    let name = args.first().map(String::as_str).unwrap_or_default();
+    if name.eq_ignore_ascii_case("MULTI") {
+        if queued.is_some() {
+            return error("MULTI calls can not be nested");
+        }
+        *queued = Some(Vec::new());
+        return simple("OK");
+    }
+    if name.eq_ignore_ascii_case("EXEC") {
+        let Some(batch) = queued.take() else {
+            return error("EXEC without MULTI");
+        };
+        let replies: Vec<String> = batch.iter().map(|args| handle(args, db)).collect();
+        return format!("*{}\r\n{}", replies.len(), replies.concat());
+    }
+    match queued {
+        Some(batch) => {
+            batch.push(args.to_vec());
+            simple("QUEUED")
+        }
+        None => handle(args, db),
+    }
+}
+
+/// Whether an armed fault is for this command; that fault then fires. A
+/// fault with commands still to answer first counts one off and stands.
+fn drops(db: &Arc<Db>, args: &[String]) -> bool {
+    let mut armed = db
+        .drops
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let fired = armed.iter_mut().position(
+        |Dropped {
+             command,
+             key_suffix,
+             earlier,
+         }| {
+            args.first()
+                .is_some_and(|name| name.eq_ignore_ascii_case(command))
+                && keys_of(args)
+                    .iter()
+                    .any(|key| key.ends_with(key_suffix.as_str()))
+                && if *earlier == 0 {
+                    true
+                } else {
+                    *earlier -= 1;
+                    false
+                }
+        },
+    );
+    if let Some(at) = fired {
+        armed.swap_remove(at);
+    }
+    fired.is_some()
+}
+
+/// A command's keys: what follows its name, except for `EVAL`, whose keys
+/// follow its script and their count.
+fn keys_of(args: &[String]) -> &[String] {
+    match args.first().map(String::as_str) {
+        Some(name) if name.eq_ignore_ascii_case("EVAL") => {
+            let count = args
+                .get(2)
+                .and_then(|count| count.parse::<usize>().ok())
+                .unwrap_or(0);
+            let keys = 3..3_usize.saturating_add(count);
+            args.get(keys).unwrap_or(&[])
+        }
+        Some(_) => args.get(1..).unwrap_or(&[]),
+        None => &[],
     }
 }
 
@@ -240,6 +375,78 @@ fn live(map: &HashMap<String, (String, Option<u64>)>, key: &str) -> Option<Strin
         .and_then(|(value, expiry)| (expiry.is_none_or(|at| now_ms() < at)).then(|| value.clone()))
 }
 
+fn hash_live(map: &HashMap<String, (Vec<(String, String)>, Option<u64>)>, key: &str) -> bool {
+    map.get(key)
+        .is_some_and(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+}
+
+fn handle_hash_set(db: &Arc<Db>, rest: &[String]) -> String {
+    let (Some(key), Some(field), Some(value)) = (rest.first(), rest.get(1), rest.get(2)) else {
+        return error("HSET needs a key, a field and a value");
+    };
+    let mut map = db
+        .hashes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !hash_live(&map, key) {
+        map.remove(key);
+    }
+    let entry = map.entry(key.clone()).or_default();
+    match entry.0.iter_mut().find(|(name, _)| name == field) {
+        Some((_, stored)) => {
+            *stored = value.clone();
+            integer(0)
+        }
+        None => {
+            entry.0.push((field.clone(), value.clone()));
+            integer(1)
+        }
+    }
+}
+
+fn handle_hash_del(db: &Arc<Db>, rest: &[String]) -> String {
+    let Some(key) = rest.first() else {
+        return error("HDEL needs a key");
+    };
+    let fields = rest.get(1..).unwrap_or(&[]);
+    let mut map = db
+        .hashes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = map
+        .get_mut(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+    else {
+        return integer(0);
+    };
+    let before = entry.0.len();
+    entry.0.retain(|(name, _)| !fields.contains(name));
+    let removed = before - entry.0.len();
+    // As in Redis, a hash with no fields left does not exist.
+    if entry.0.is_empty() {
+        map.remove(key);
+    }
+    integer(i64::try_from(removed).unwrap_or(i64::MAX))
+}
+
+fn handle_hash_get_all(db: &Arc<Db>, rest: &[String]) -> String {
+    let key = rest.first().map(String::as_str).unwrap_or_default();
+    let map = db
+        .hashes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let fields = map
+        .get(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+        .map_or(&[][..], |(fields, _)| fields.as_slice());
+    let mut payload = format!("*{}\r\n", fields.len() * 2);
+    for (field, value) in fields {
+        payload.push_str(&bulk(Some(field)));
+        payload.push_str(&bulk(Some(value)));
+    }
+    payload
+}
+
 fn handle_get(db: &Arc<Db>, rest: &[String]) -> String {
     let key = rest.first().map(String::as_str).unwrap_or_default();
     let map = db
@@ -293,19 +500,26 @@ fn handle_set(db: &Arc<Db>, rest: &[String]) -> String {
     simple("OK")
 }
 
-/// `EVAL script numkeys key arg ...` — only the crate's cooldown
-/// set-if-greater script is run, natively (compare and `SET EX` under one
-/// lock, the atomicity a real server gives every script); any other
-/// script is refused, because this server cannot interpret Lua.
+/// `EVAL script numkeys key ... arg ...` — only the crate's cooldown
+/// set-if-greater script is run, natively (the compare and the writes of
+/// the reset and its reason under one lock, the atomicity a real server
+/// gives every script); any other script is refused, because this server
+/// cannot interpret Lua.
 fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(script), Some(numkeys)) = (rest.first(), rest.get(1)) else {
         return error("EVAL needs a script and the number of keys");
     };
-    if script != crate::cooldowns::SET_IF_GREATER || numkeys != "1" {
+    if script != crate::cooldowns::SET_IF_GREATER || numkeys != "2" {
         return error("this test server only runs the crate's own scripts");
     }
-    let (Some(key), Some(until), Some(ttl)) = (rest.get(2), rest.get(3), rest.get(4)) else {
-        return error("EVAL needs one key and two arguments");
+    let (Some(key), Some(why_key), Some(until), Some(ttl), Some(reason)) = (
+        rest.get(2),
+        rest.get(3),
+        rest.get(4),
+        rest.get(5),
+        rest.get(6),
+    ) else {
+        return error("EVAL needs two keys and three arguments");
     };
     let (Ok(until), Ok(ttl)) = (until.parse::<i64>(), ttl.parse::<u64>()) else {
         return error("EVAL arguments are not numbers");
@@ -318,13 +532,10 @@ fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     if stored.is_some_and(|current| current >= until) {
         return integer(0);
     }
-    map.insert(
-        key.to_owned(),
-        (
-            until.to_string(),
-            Some(now_ms() + ttl.saturating_mul(1_000)),
-        ),
-    );
+    // One expiry for both keys, so the reason goes with its reset.
+    let expiry = Some(now_ms() + ttl.saturating_mul(1_000));
+    map.insert(key.to_owned(), (until.to_string(), expiry));
+    map.insert(why_key.to_owned(), (reason.to_owned(), expiry));
     integer(1)
 }
 
@@ -449,40 +660,78 @@ fn handle(args: &[String], db: &Arc<Db>) -> String {
         "HELLO" => error("unknown command 'HELLO'"),
         "GET" => handle_get(db, rest),
         "SET" => handle_set(db, rest),
+        "HSET" => handle_hash_set(db, rest),
+        "HDEL" => handle_hash_del(db, rest),
+        "HGETALL" => handle_hash_get_all(db, rest),
         "EVAL" => handle_eval(db, rest),
         "DEL" => {
             let mut removed = 0_i64;
+            {
+                let mut map = db
+                    .strings
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for key in rest {
+                    if map.remove(key).is_some() {
+                        removed += 1;
+                    }
+                }
+            }
             let mut map = db
-                .strings
+                .hashes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for key in rest {
-                if map.remove(key).is_some() {
+                if hash_live(&map, key) {
+                    map.remove(key);
                     removed += 1;
                 }
             }
             integer(removed)
         }
         "EXISTS" => {
-            let key = rest.first().map(String::as_str).unwrap_or_default();
-            let map = db
+            let strings = db
                 .strings
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            integer(i64::from(live(&map, key).is_some()))
+            let hashes = db
+                .hashes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let existing = rest
+                .iter()
+                .filter(|key| live(&strings, key).is_some() || hash_live(&hashes, key))
+                .count();
+            integer(i64::try_from(existing).unwrap_or(i64::MAX))
         }
         "EXPIRE" => {
             let (Some(key), Some(secs)) = (rest.first(), rest.get(1)) else {
                 return error("EXPIRE needs a key and seconds");
             };
             let secs: u64 = secs.parse().unwrap_or(0);
+            let until = Some(now_ms() + secs * 1000);
             let mut map = db
                 .strings
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match map.get_mut(key) {
+            if let Some((_, at)) = map
+                .get_mut(key)
+                .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+            {
+                *at = until;
+                return integer(1);
+            }
+            drop(map);
+            let mut map = db
+                .hashes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match map
+                .get_mut(key)
+                .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+            {
                 Some((_, at)) => {
-                    *at = Some(now_ms() + secs * 1000);
+                    *at = until;
                     integer(1)
                 }
                 None => integer(0),
@@ -635,4 +884,55 @@ fn trace_snapshot(db: &Arc<Db>) {
             .collect()
     };
     trace.push(snapshot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    /// A transaction answers its commands at `EXEC`, every one of them, and
+    /// they are in place for the next command.
+    #[test]
+    fn a_multi_exec_transaction_runs_its_queue_whole() {
+        let db = Arc::new(Db::default());
+        let mut queued = None;
+        assert_eq!(
+            step(&mut queued, &command(&["EXEC"]), &db),
+            "-ERR EXEC without MULTI\r\n"
+        );
+        assert_eq!(step(&mut queued, &command(&["MULTI"]), &db), "+OK\r\n");
+        assert_eq!(
+            step(&mut queued, &command(&["MULTI"]), &db),
+            "-ERR MULTI calls can not be nested\r\n"
+        );
+        assert_eq!(
+            step(&mut queued, &command(&["SETEX", "reset", "9", "42"]), &db),
+            "+QUEUED\r\n"
+        );
+        assert_eq!(
+            step(
+                &mut queued,
+                &command(&["SETEX", "why", "9", "rate_limited"]),
+                &db
+            ),
+            "+QUEUED\r\n"
+        );
+        assert_eq!(
+            step(&mut queued, &command(&["EXEC"]), &db),
+            "*2\r\n+OK\r\n+OK\r\n"
+        );
+        assert!(queued.is_none(), "EXEC closes the transaction");
+        assert_eq!(
+            step(&mut queued, &command(&["GET", "reset"]), &db),
+            "$2\r\n42\r\n"
+        );
+        assert_eq!(
+            step(&mut queued, &command(&["GET", "why"]), &db),
+            "$12\r\nrate_limited\r\n"
+        );
+    }
 }

@@ -324,6 +324,46 @@ async fn a_cross_format_response_drops_unknown_fields() {
 }
 
 #[tokio::test]
+async fn an_ollama_request_that_does_not_say_stream_follows_the_method_called() {
+    // Ollama streams unless the body says otherwise. Over the bridge the
+    // caller picks the framing by calling `execute` or `translate_request`,
+    // so a body that does not say follows that choice.
+    let upstream = spawn_fake_upstream().await;
+    let bridge = Bridge::from_json(&bridge_config(&upstream, false)).expect("bridge builds");
+    let body = json!({
+        "model": "gpt-4o",
+        "messages": [{ "role": "user", "content": "hi" }],
+        "tools": [{
+            "type": "function",
+            "function": {"name": "ping", "parameters": {"type": "object"}}
+        }]
+    });
+
+    let response = bridge
+        .execute(
+            "openai-co",
+            "ollama_chat",
+            &body,
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect("a non-streaming execute answers one object");
+    assert_eq!(response["message"]["content"], "hello from the fake");
+    assert_eq!(response["done"], true);
+    let (_, upstream_body) = captured(&upstream).await;
+    assert_ne!(
+        upstream_body["stream"], true,
+        "a non-streaming execute never asks the upstream to stream"
+    );
+    assert_eq!(upstream_body["tools"][0]["type"], "function");
+
+    let translated = bridge
+        .translate_request(&body, "ollama_chat", "openai_chat_completions", None)
+        .expect("translates");
+    assert_ne!(translated["stream"], true);
+}
+
+#[tokio::test]
 async fn forwarded_headers_reach_the_upstream_and_credentials_do_not() {
     let upstream = spawn_fake_upstream().await;
     let bridge = Bridge::from_json(&bridge_config(&upstream, false)).expect("bridge builds");

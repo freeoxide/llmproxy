@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use regex::Regex;
 use rust_decimal::Decimal;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -278,6 +279,12 @@ pub struct ServerConfig {
     /// listener ONLY — no dedicated socket is attempted.
     #[serde(default)]
     pub admin_on_main_listener: bool,
+    /// TLS on every socket the standalone daemon binds (the main listener,
+    /// the dedicated admin listener and the MCP gateway). `None` (the
+    /// default) is plain TCP. Needs the daemon's `tls` feature: with the
+    /// feature off the section is refused at startup.
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
     /// Per-endpoint-family overrides (audit conflict 16): a chat family and
     /// an audio/file family do not share one body limit or one timeout. Keys
     /// are family names (`"messages"`, `"chat_completions"`, `"models"`,
@@ -293,6 +300,11 @@ pub struct ServerConfig {
     /// a model name resolves to a provider or pool.
     #[serde(default)]
     pub bare_v1: BareV1Config,
+    /// The Ollama server API at the root (`/api/version`, `/api/tags`,
+    /// `/api/show`, `/api/chat`, `/api/generate`): off by default; when
+    /// enabled, one provider or pool answers them.
+    #[serde(default)]
+    pub ollama: OllamaServerConfig,
     /// Context-window preflight (plan 05 step 8): warn by default.
     #[serde(default)]
     pub preflight: PreflightConfig,
@@ -313,6 +325,24 @@ pub struct ServerConfig {
     /// `docs/data-class-policy.md`.
     #[serde(default)]
     pub semantic_cache: SemanticCacheConfig,
+    /// Guardrails (plan 09 step 4): off by default, no rules. Needs the
+    /// server crate's `guardrails` feature; with the feature off,
+    /// configured rules refuse to start.
+    #[serde(default)]
+    pub guardrails: GuardrailsConfig,
+}
+
+/// Listener TLS (`[server.tls]`): one certificate and key for every socket
+/// the standalone daemon binds. Both files are PEM; the certificate chain
+/// lists its leaf first. The paths are used as given, like
+/// [`StorageConfig::path`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// PEM file holding the certificate chain, leaf first.
+    pub cert: PathBuf,
+    /// PEM file holding the leaf certificate's private key.
+    pub key: PathBuf,
 }
 
 /// Semantic cache settings (`[server.semantic_cache]`, plan 09 step 5):
@@ -357,6 +387,174 @@ fn default_semantic_max_entries() -> usize {
 
 fn default_semantic_threshold() -> f32 {
     0.95
+}
+
+/// Guardrail settings (`[server.guardrails]`, plan 09 step 4): pattern
+/// rules over the text of a chat request. Guards run before egress in the
+/// chat lifecycle alone; the non-chat endpoint families and token counting
+/// are not guarded.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardrailsConfig {
+    /// What every guard does when its own machinery fails.
+    #[serde(default)]
+    pub fail_policy: GuardFailPolicy,
+    /// The file holding the 32-byte key that digest placeholders are
+    /// derived under, created with mode 0600 when missing. A mask rule
+    /// that sets no `placeholder` needs it. The daemon takes a relative
+    /// path from its config file's directory; an embedder that names no
+    /// config directory gets the working directory's.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+    /// The rules, each running as its own guard, in the order listed: a
+    /// rule judges the request as the rules before it left it, so a mask
+    /// rule hides its matches from the rules after it. At most 64.
+    #[serde(default)]
+    pub rules: Vec<GuardRuleConfig>,
+}
+
+/// What a guard does when its own machinery fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardFailPolicy {
+    /// Serve the request and log the failure.
+    Open,
+    /// Refuse the request.
+    #[default]
+    Closed,
+}
+
+/// One rule of `[server.guardrails]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardRuleConfig {
+    /// The regular expression a text is matched against.
+    pub pattern: String,
+    /// What a match does.
+    pub action: GuardAction,
+    /// For `deny`, the rejection the client receives: required. For `warn`,
+    /// the label the warning names; the rule's position when absent.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// For `mask`, the text a match becomes, taken literally. Absent means
+    /// a digest of the match under `key_file`: the same value always
+    /// becomes the same text.
+    #[serde(default)]
+    pub placeholder: Option<String>,
+}
+
+/// What a match of a `[server.guardrails]` rule does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardAction {
+    /// Refuse the request with the rule's `reason`.
+    Deny,
+    /// Log the rule's label and the number of matches, never the matched
+    /// text, and change nothing.
+    Warn,
+    /// Replace the match. While any mask rule is configured, a streamed
+    /// request is refused.
+    Mask,
+}
+
+/// At most this many rules in `[server.guardrails]`.
+const MAX_GUARD_RULES: usize = 64;
+
+/// What a digest placeholder looks like, tried against every pattern: the
+/// key does not exist while the config loads, so a real digest cannot be
+/// computed.
+const DIGEST_PLACEHOLDER_PROBES: [&str; 2] =
+    ["[REDACTED:0000000000000000]", "[REDACTED:ffffffffffffffff]"];
+
+/// Validation of `[server.guardrails]` at config load: every pattern
+/// compiles and matches something, a deny rule names its rejection, a
+/// digest mask rule has a key file, `placeholder` is read by mask rules
+/// alone, and no placeholder matches any pattern of the section (each pass
+/// would mask the placeholder again).
+fn validate_guardrails(guardrails: &GuardrailsConfig) -> Result<(), CoreError> {
+    let refuse = |message: String| CoreError::ConfigValidation {
+        message,
+        source: None,
+    };
+    if guardrails.rules.len() > MAX_GUARD_RULES {
+        return Err(refuse(format!(
+            "server.guardrails.rules holds {} rules; at most {MAX_GUARD_RULES}",
+            guardrails.rules.len()
+        )));
+    }
+    if guardrails
+        .key_file
+        .as_deref()
+        .is_some_and(|path| path.as_os_str().is_empty())
+    {
+        return Err(refuse(
+            "server.guardrails.key_file must not be empty".to_owned(),
+        ));
+    }
+    let patterns = guardrails
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(index, rule)| {
+            let name = format!("server.guardrails.rules[{index}]");
+            if rule.pattern.is_empty() {
+                return Err(refuse(format!("{name}.pattern must not be empty")));
+            }
+            let pattern = Regex::new(&rule.pattern)
+                .map_err(|error| refuse(format!("{name}.pattern does not compile: {error}")))?;
+            // Such a pattern matches at every position of every text.
+            if pattern.is_match("") {
+                return Err(refuse(format!(
+                    "{name}.pattern matches the empty text, so every request would match"
+                )));
+            }
+            Ok(pattern)
+        })
+        .collect::<Result<Vec<Regex>, CoreError>>()?;
+    for (index, rule) in guardrails.rules.iter().enumerate() {
+        let name = format!("server.guardrails.rules[{index}]");
+        if rule.action == GuardAction::Mask {
+            if rule.placeholder.is_none() && guardrails.key_file.is_none() {
+                return Err(refuse(format!(
+                    "{name} sets no placeholder, so it uses digest placeholders, but \
+                     server.guardrails.key_file is not set"
+                )));
+            }
+        } else if rule.placeholder.is_some() {
+            return Err(refuse(format!(
+                "{name}.placeholder is read by mask rules only; remove it or set \
+                 action = \"mask\""
+            )));
+        }
+        if rule.action == GuardAction::Deny && rule.reason.as_deref().is_none_or(str::is_empty) {
+            return Err(refuse(format!(
+                "{name}.reason is required when action = \"deny\": it is the rejection the \
+                 client receives"
+            )));
+        }
+        let placeholders: Vec<&str> = match (rule.action, rule.placeholder.as_deref()) {
+            (GuardAction::Mask, None) => DIGEST_PLACEHOLDER_PROBES.to_vec(),
+            (_, Some(placeholder)) => vec![placeholder],
+            (_, None) => Vec::new(),
+        };
+        for (other, pattern) in patterns.iter().enumerate() {
+            if placeholders
+                .iter()
+                .any(|placeholder| pattern.is_match(placeholder))
+            {
+                let what = if rule.placeholder.is_some() {
+                    format!("{name}.placeholder")
+                } else {
+                    format!("{name}'s digest placeholder")
+                };
+                return Err(refuse(format!(
+                    "{what} is matched by the pattern of server.guardrails.rules[{other}]; \
+                     each pass would mask the placeholder again"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Per-endpoint-family settings (audit conflict 16): the body limit and
@@ -469,8 +667,8 @@ pub fn validate_upstream_timeouts(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BareV1Config {
-    /// Serve the bare `/v1/messages` and `/v1/chat/completions` routes.
-    /// Default `false`: those routes 404.
+    /// Serve the bare `/v1/messages`, `/v1/chat/completions`, `/v1/responses`
+    /// and `/v1/models` routes. Default `false`: those routes 404.
     #[serde(default)]
     pub enabled: bool,
     /// Model name to provider or pool name.
@@ -480,6 +678,22 @@ pub struct BareV1Config {
     /// model a 404 naming the model.
     #[serde(default)]
     pub default_target: Option<String>,
+}
+
+/// The Ollama server API at the root (`[server.ollama]`): off by default.
+/// When enabled, `/api/version`, `/api/tags`, `/api/show`, `/api/chat` and
+/// `/api/generate` answer from the catalog of one provider or pool, for
+/// clients that can be pointed only at an Ollama server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OllamaServerConfig {
+    /// Serve the Ollama API routes at the root. Default `false`: those
+    /// paths 404.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The provider or pool that answers them. Required when enabled.
+    #[serde(default)]
+    pub target: Option<String>,
 }
 
 /// The retry/failover ladder for one route (plan 04 steps 2-3, 6). Present
@@ -552,6 +766,17 @@ pub struct AffinityConfig {
     /// What happens when the pinned member has to be switched away from.
     #[serde(default)]
     pub on_conflict: AffinityConflictPolicy,
+    /// Pin a session only once its last response reported this many prompt
+    /// cache tokens, read or written; a session below it follows the pool's
+    /// order like any other. Unset, the first response pins.
+    #[serde(default)]
+    pub pin_after_cache_tokens: Option<u64>,
+    /// How long after its member last served the session a pin holds; past
+    /// it the session follows the pool's order again until a response is
+    /// worth a new pin. Unset, a pin holds for as long as the table keeps
+    /// it.
+    #[serde(default, with = "humantime_serde::option")]
+    pub cold_after: Option<Duration>,
 }
 
 impl Default for AffinityConfig {
@@ -559,6 +784,8 @@ impl Default for AffinityConfig {
         Self {
             sticky: false,
             on_conflict: AffinityConflictPolicy::Strip,
+            pin_after_cache_tokens: None,
+            cold_after: None,
         }
     }
 }
@@ -575,6 +802,41 @@ pub struct PoolHealthConfig {
     pub probe_interval: Option<Duration>,
 }
 
+/// How a pool chooses the member a request starts on (plan 04 step 4).
+///
+/// A member still cooling down is left out while another can serve, and a
+/// session a sticky pool is pinned to stays on its member. `rotate` and
+/// `weighted` keep a turn and running weights in the engine, and `fastest`
+/// keeps each member's time to its first event there. All of it starts
+/// afresh at a reload or a restart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PoolStrategy {
+    /// The members in their configured order: the first healthy one serves.
+    #[default]
+    Ordered,
+    /// Each request starts one healthy member further along, in configured
+    /// order.
+    Rotate,
+    /// Smooth weighted round robin: a member takes a share of the requests
+    /// matching its weight, spread out rather than in bursts. A sticky
+    /// pool charges a pinned request to the pinned member, and the picks
+    /// after it make up the difference, so they can run longer than a
+    /// weight.
+    Weighted,
+    /// The member whose price for the model makes the request cost least:
+    /// its input price times the estimated input tokens, plus its output
+    /// price times `max_tokens` (1024 when unset). Members without a price
+    /// for the model follow the priced ones, and with none priced the
+    /// configured order stands.
+    Cheapest,
+    /// The member that reached its first event soonest lately. Only a
+    /// stream measures a member; the rest follow the measured ones, and one
+    /// request in five starts on one left unmeasured. With nothing measured
+    /// the configured order stands.
+    Fastest,
+}
+
 /// A named pool of providers served at `/providers/{pool}/v1/...`
 /// (plan 04 step 4, conflict 1): fallback inside the pool, same URL shape as
 /// a single provider. A pool name may not collide with a provider name.
@@ -586,6 +848,13 @@ pub struct PoolConfig {
     /// Member provider names, in failover order. Duplicates and unknown
     /// names are rejected at config validation.
     pub members: Vec<String>,
+    /// How a request picks the member it starts on. Default `ordered`.
+    #[serde(default)]
+    pub strategy: PoolStrategy,
+    /// Each member's weight under `strategy = "weighted"`, by member name.
+    /// A member without an entry weighs 1.
+    #[serde(default)]
+    pub weights: HashMap<String, u32>,
     /// Retry ladder applied to the pool and inherited as the per-member
     /// attempt policy.
     #[serde(default)]
@@ -701,8 +970,8 @@ pub struct AuthConfig {
     #[serde(default, skip_serializing)]
     pub clients: HashMap<String, ClientKeySpec>,
     /// Admin API authentication (`[auth.admin]` section). When present, the
-    /// read-only `/usage` query surface is enabled and every `/usage` route
-    /// on every mount requires its bearer token.
+    /// `/usage` surface is enabled and every `/usage` route on every mount
+    /// requires its bearer token.
     #[serde(default)]
     pub admin: Option<AdminAuthConfig>,
     /// Accept tokens without a `<key-id>.` prefix (pre-prefix behaviour).
@@ -735,12 +1004,17 @@ pub struct AuthConfig {
 /// rpd = 5_000
 /// [auth.clients.laptop.budget]
 /// usd_per_day = "10.00"
+///
+/// # more windows, each its own period, metric and cap
+/// [[auth.clients.laptop.windows]]
+/// period = "week"
+/// metric = "requests"
+/// max = 5_000
 /// ```
 /// `Serialize` is deliberately not implemented: verifiers must not be
 /// serializable, and the `[auth.clients]` map is `skip_serializing` on
 /// [`AuthConfig`] anyway.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
 pub enum ClientKeySpec {
     /// A bare PHC verifier string: no policy fields.
     Verifier(
@@ -754,19 +1028,89 @@ pub enum ClientKeySpec {
         /// Model globs this key may request (`["*"]` or empty allows all).
         /// An empty or missing model in the request fails closed (backlog
         /// 18): a restricted key may not run unattributable work.
-        #[serde(default)]
         allow_models: Vec<String>,
         /// Provider (or pool) name globs this key may address. Empty allows
         /// all.
-        #[serde(default)]
         allow_providers: Vec<String>,
         /// Rate windows for this key (plan 05 step 5).
-        #[serde(default)]
         limits: Option<KeyWindowLimits>,
         /// Spend budget for this key (plan 05 step 4).
-        #[serde(default)]
         budget: Option<KeyBudgetConfig>,
+        /// More windows for this key, each with its own period, metric and
+        /// maximum: `[[auth.clients.<id>.windows]]`. Enforced beside
+        /// `limits` and `budget`.
+        windows: Vec<BudgetWindow>,
     },
+}
+
+/// The table half of [`ClientKeySpec`], as it reads from a config file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyTable {
+    verifier: SecretString,
+    #[serde(default)]
+    allow_models: Vec<String>,
+    #[serde(default)]
+    allow_providers: Vec<String>,
+    #[serde(default)]
+    limits: Option<KeyWindowLimits>,
+    #[serde(default)]
+    budget: Option<KeyBudgetConfig>,
+    #[serde(default)]
+    windows: Vec<BudgetWindow>,
+}
+
+// By hand rather than `#[serde(untagged)]`: an untagged enum answers every
+// bad field with "did not match any variant" and drops the error naming it,
+// so a misspelled period or metric inside a window would go unexplained.
+impl<'de> Deserialize<'de> for ClientKeySpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Spec;
+
+        impl<'de> serde::de::Visitor<'de> for Spec {
+            type Value = ClientKeySpec;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a verifier string or a key table")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(ClientKeySpec::Verifier(SecretString::from(value)))
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let table =
+                    PolicyTable::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let PolicyTable {
+                    verifier,
+                    allow_models,
+                    allow_providers,
+                    limits,
+                    budget,
+                    windows,
+                } = table;
+                Ok(ClientKeySpec::Policy {
+                    verifier,
+                    allow_models,
+                    allow_providers,
+                    limits,
+                    budget,
+                    windows,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Spec)
+    }
 }
 
 impl ClientKeySpec {
@@ -796,6 +1140,172 @@ pub struct KeyWindowLimits {
     /// Requests per UTC day.
     #[serde(default)]
     pub rpd: Option<u64>,
+}
+
+/// The period a [`BudgetWindow`] counts in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowPeriod {
+    /// Each UTC day, from 00:00.
+    Day,
+    /// Each week, from Monday 00:00 UTC.
+    Week,
+    /// Each calendar month, from the first day at 00:00 UTC.
+    Month,
+    /// A cycle of `days` days, counted from the unix epoch so no anchor is
+    /// stored and a restart cannot move it.
+    Days,
+    /// A cycle of `hours` hours, counted from the unix epoch.
+    Hours,
+}
+
+impl WindowPeriod {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Day => "day",
+            Self::Week => "week",
+            Self::Month => "month",
+            Self::Days => "days",
+            Self::Hours => "hours",
+        }
+    }
+}
+
+/// What a [`BudgetWindow`] caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMetric {
+    /// Admitted requests: one per request, counted when it is admitted.
+    Requests,
+    /// Tokens: the estimate is reserved at admission and replaced by the
+    /// provider-reported total at settlement.
+    Tokens,
+    /// Spend in USD: the estimated cost is reserved and replaced by what
+    /// the provider billed.
+    Cost,
+}
+
+impl std::fmt::Display for WindowMetric {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Requests => "requests",
+            Self::Tokens => "tokens",
+            Self::Cost => "cost",
+        })
+    }
+}
+
+/// One budget window of a client key: a maximum of one metric per period,
+/// over the whole key or over some models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetWindow {
+    /// The period the window counts in.
+    pub period: WindowPeriod,
+    /// Days per cycle; set exactly when `period = "days"`.
+    #[serde(default)]
+    pub days: Option<u32>,
+    /// Hours per cycle; set exactly when `period = "hours"`.
+    #[serde(default)]
+    pub hours: Option<u32>,
+    /// What the window caps.
+    pub metric: WindowMetric,
+    /// The maximum per period: above zero, a whole number of requests or
+    /// tokens, a decimal for cost.
+    pub max: Decimal,
+    /// Model globs the window counts, matched against the model the client
+    /// asked for; empty counts every model. A glob may not contain a comma,
+    /// the separator the counters are named by.
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+/// Windows one client key may carry. Each is one more counter per request
+/// in every admission backend.
+const MAX_KEY_WINDOWS: usize = 8;
+/// Model globs one window may count.
+const MAX_WINDOW_MODELS: usize = 50;
+
+/// Refuses a key's windows that could not be enforced as written: a cap
+/// that is zero or not whole, a cycle length missing where its period needs
+/// one or set where it does not, a comma in a model glob, or too many of
+/// either.
+fn validate_key_windows(key_id: &str, windows: &[BudgetWindow]) -> Result<(), CoreError> {
+    let refuse = |message: String| CoreError::ConfigValidation {
+        message: format!("[auth.clients.{key_id}.windows] {message}"),
+        source: None,
+    };
+    if windows.len() > MAX_KEY_WINDOWS {
+        return Err(refuse(format!(
+            "{} windows listed, at most {MAX_KEY_WINDOWS}",
+            windows.len()
+        )));
+    }
+    for (index, window) in windows.iter().enumerate() {
+        let refuse = |message: String| refuse(format!("window {}: {message}", index + 1));
+        if window.max <= Decimal::ZERO {
+            return Err(refuse("max must be above 0".to_owned()));
+        }
+        match window.metric {
+            WindowMetric::Cost => {
+                if window.max < Decimal::new(1, 6) {
+                    return Err(refuse(format!(
+                        "max {} is below 0.000001 USD (1 micro-USD)",
+                        window.max.normalize()
+                    )));
+                }
+            }
+            WindowMetric::Requests | WindowMetric::Tokens => {
+                if !window.max.fract().is_zero() {
+                    return Err(refuse(format!(
+                        "max {} is not a whole number of {}",
+                        window.max.normalize(),
+                        window.metric
+                    )));
+                }
+                if window.max > Decimal::from(u64::MAX) {
+                    return Err(refuse(format!(
+                        "max {} exceeds the largest count of {} ({})",
+                        window.max.normalize(),
+                        window.metric,
+                        u64::MAX
+                    )));
+                }
+            }
+        }
+        for (field, period, length) in [
+            ("days", WindowPeriod::Days, window.days),
+            ("hours", WindowPeriod::Hours, window.hours),
+        ] {
+            match (length, window.period == period) {
+                (None, true) => {
+                    return Err(refuse(format!(
+                        "period \"{}\" needs {field} = <at least 1>",
+                        window.period.name()
+                    )));
+                }
+                (Some(0), true) => {
+                    return Err(refuse(format!("{field} must be at least 1")));
+                }
+                (Some(_), false) => {
+                    return Err(refuse(format!(
+                        "{field} is set, but the period is \"{}\"",
+                        window.period.name()
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if window.models.len() > MAX_WINDOW_MODELS {
+            return Err(refuse(format!("at most {MAX_WINDOW_MODELS} model globs")));
+        }
+        if let Some(glob) = window.models.iter().find(|glob| glob.contains(',')) {
+            return Err(refuse(format!(
+                "model glob {glob:?} may not contain a comma"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// How a key's budget treats a request whose cost cannot be estimated (no
@@ -1315,7 +1825,8 @@ impl ModelId {
 ///
 /// All fields are USD per token as [`Decimal`] to avoid floating-point money. A
 /// price of `0` means "unmetered". `cache_creation`, `cache_read`, and
-/// `reasoning` default to `0` and may be omitted.
+/// `reasoning` default to `0` and may be omitted. `cache_creation_1h` is
+/// optional too: unset, 1-hour cache writes are priced at `cache_creation`.
 ///
 /// **Operators must always quote decimal values in TOML** (e.g.
 /// `input = "0.0000014"`). An unquoted `0.0000014` is parsed by TOML as an
@@ -1331,6 +1842,11 @@ pub struct ModelPricing {
     /// USD per cache-creation input token.
     #[serde(default)]
     pub cache_creation: Decimal,
+    /// USD per cache-creation input token written to a 1-hour cache entry,
+    /// for the providers that report that split. `None` prices every cache
+    /// write at `cache_creation`.
+    #[serde(default)]
+    pub cache_creation_1h: Option<Decimal>,
     /// USD per cache-read input token.
     #[serde(default)]
     pub cache_read: Decimal,
@@ -1562,11 +2078,15 @@ pub enum ProviderRouteKind {
     Files,
     /// `/v1/batches` and `/v1/batches/{id}` (plan 09 step 7).
     Batches,
+    /// A provider's own API under `/native/{...}` (plan 14): the adapter's
+    /// endpoint is a base URL and the path after `/native/` is appended to
+    /// it as sent.
+    Native,
 }
 
 impl ProviderRouteKind {
     /// Every route kind, in `[provider.routes]` declaration order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::ChatCompletions,
         Self::Messages,
         Self::Responses,
@@ -1578,6 +2098,7 @@ impl ProviderRouteKind {
         Self::ImagesGenerations,
         Self::Files,
         Self::Batches,
+        Self::Native,
     ];
 
     /// This kind's key in `[provider.routes]`.
@@ -1595,6 +2116,7 @@ impl ProviderRouteKind {
             Self::ImagesGenerations => "images_generations",
             Self::Files => "files",
             Self::Batches => "batches",
+            Self::Native => "native",
         }
     }
 }
@@ -1648,6 +2170,12 @@ pub struct ProviderRoutesConfig {
     /// Route kind: adapter name for the `batches` family.
     #[serde(default)]
     pub batches: Option<String>,
+    /// Route kind: adapter name for the `native` family (plan 14; requires
+    /// the server's `endpoint-families` feature). The adapter's endpoint is
+    /// a base URL: every path under `/providers/{provider}/native/` is
+    /// forwarded below it with the provider's credential.
+    #[serde(default)]
+    pub native: Option<String>,
 }
 
 impl ProviderRoutesConfig {
@@ -1665,6 +2193,7 @@ impl ProviderRoutesConfig {
             ProviderRouteKind::ImagesGenerations => self.images_generations.as_deref(),
             ProviderRouteKind::Files => self.files.as_deref(),
             ProviderRouteKind::Batches => self.batches.as_deref(),
+            ProviderRouteKind::Native => self.native.as_deref(),
         }
     }
 }
@@ -2382,7 +2911,13 @@ fn validate_pricing(provider: &ProviderConfig, name: &str) -> Result<(), ConfigV
             ("cache_creation", pricing.cache_creation),
             ("cache_read", pricing.cache_read),
             ("reasoning", pricing.reasoning),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            pricing
+                .cache_creation_1h
+                .map(|value| ("cache_creation_1h", value)),
+        ) {
             if value < Decimal::ZERO {
                 return Err(ConfigValidationError::InvalidPricing {
                     provider: name.to_owned(),
@@ -2904,6 +3439,7 @@ pub fn load_app_config(path: impl AsRef<Path>) -> Result<AppConfig, CoreError> {
             source: None,
         });
     }
+    validate_guardrails(&cfg.server.guardrails)?;
     if cfg.server.idempotency.enabled && cfg.server.idempotency.ttl.is_zero() {
         return Err(CoreError::ConfigValidation {
             message: "server.idempotency.ttl must be greater than 0s when \
@@ -2932,6 +3468,7 @@ pub fn load_app_config(path: impl AsRef<Path>) -> Result<AppConfig, CoreError> {
         }
     })?;
     validate_bare_v1(&cfg)?;
+    validate_ollama_server(&cfg)?;
     Ok(cfg)
 }
 
@@ -2986,6 +3523,48 @@ pub fn bare_v1_target_problems(
         ));
     }
     problems
+}
+
+/// Root Ollama API validation within the app config alone: an enabled
+/// `[server.ollama]` needs a target. The target is cross-checked against the
+/// loaded registry where it is available (startup and `llm-proxy validate`)
+/// through [`ollama_target_problems`], because provider files load after
+/// this runs; a target that disappears later 404s at request time naming it.
+fn validate_ollama_server(cfg: &AppConfig) -> Result<(), CoreError> {
+    let ollama = &cfg.server.ollama;
+    if !ollama.enabled {
+        return Ok(());
+    }
+    if ollama.target.as_deref().is_none_or(str::is_empty) {
+        return Err(CoreError::ConfigValidation {
+            message: "server.ollama is enabled but has no target; name the provider or pool \
+                      that answers the root /api routes"
+                .to_owned(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+/// Cross-checks the `[server.ollama]` target against `route_exists` (the
+/// registry's provider and pool names). Returns one message when the target
+/// names nothing loadable; a disabled [`OllamaServerConfig`] is not checked.
+/// Called by the startup path and the validate command, which see both the
+/// app config and the registry.
+#[must_use]
+pub fn ollama_target_problems(
+    ollama: &OllamaServerConfig,
+    route_exists: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    match ollama {
+        OllamaServerConfig {
+            enabled: true,
+            target: Some(target),
+        } if !route_exists(target) => vec![format!(
+            "server.ollama target \"{target}\" names no configured provider or pool"
+        )],
+        _ => Vec::new(),
+    }
 }
 
 /// Names every change between two config snapshots that hot reload cannot
@@ -3149,8 +3728,13 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
     let policy_is_empty = |models: &[String],
                            providers: &[String],
                            limits: &Option<KeyWindowLimits>,
-                           budget: &Option<KeyBudgetConfig>| {
-        models.is_empty() && providers.is_empty() && limits.is_none() && budget.is_none()
+                           budget: &Option<KeyBudgetConfig>,
+                           windows: &[BudgetWindow]| {
+        models.is_empty()
+            && providers.is_empty()
+            && limits.is_none()
+            && budget.is_none()
+            && windows.is_empty()
     };
     match (current, next) {
         (ClientKeySpec::Verifier(_), ClientKeySpec::Verifier(_)) => true,
@@ -3160,6 +3744,7 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
                 allow_providers,
                 limits,
                 budget,
+                windows,
                 ..
             },
             ClientKeySpec::Policy {
@@ -3167,6 +3752,7 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
                 allow_providers: next_providers,
                 limits: next_limits,
                 budget: next_budget,
+                windows: next_windows,
                 ..
             },
         ) => {
@@ -3174,6 +3760,7 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
                 && allow_providers == next_providers
                 && limits == next_limits
                 && budget == next_budget
+                && windows == next_windows
         }
         (
             ClientKeySpec::Verifier(_),
@@ -3182,6 +3769,7 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
                 allow_providers,
                 limits,
                 budget,
+                windows,
                 ..
             },
         )
@@ -3191,16 +3779,19 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
                 allow_providers,
                 limits,
                 budget,
+                windows,
                 ..
             },
             ClientKeySpec::Verifier(_),
-        ) => policy_is_empty(allow_models, allow_providers, limits, budget),
+        ) => policy_is_empty(allow_models, allow_providers, limits, budget, windows),
     }
 }
 
 /// Validates one pool definition in isolation: non-empty name and members,
-/// no duplicate members, a valid retry ladder. Membership and name collisions
-/// with providers are checked by
+/// no duplicate members, a valid retry ladder, weights that name members
+/// and are set only under `strategy = "weighted"`, and affinity settings
+/// that are positive and unset under `on_conflict = "refuse"`. Membership
+/// and name collisions with providers are checked by
 /// [`ProviderRegistry::validate_pools`](crate::ProviderRegistry::validate_pools),
 /// which sees both sets.
 ///
@@ -3251,6 +3842,54 @@ pub(crate) fn validate_pool_config_against(
                 "member \"{member}\" is not a configured provider"
             )));
         }
+    }
+    if pool.strategy != PoolStrategy::Weighted && !pool.weights.is_empty() {
+        return Err(invalid(
+            "weights are set, but only read under strategy = \"weighted\"".to_owned(),
+        ));
+    }
+    // A map iterates in no fixed order: the lowest name that is no member is
+    // reported, then the members are read in theirs.
+    let outsider = pool
+        .weights
+        .keys()
+        .filter(|name| !pool.members.contains(name))
+        .min();
+    if let Some(member) = outsider {
+        return Err(invalid(format!(
+            "weight is set for \"{member}\", which is not a member"
+        )));
+    }
+    for member in &pool.members {
+        if pool.weights.get(member) == Some(&0) {
+            return Err(invalid(format!(
+                "weight of \"{member}\" must be at least 1"
+            )));
+        }
+    }
+    let affinity = &pool.affinity;
+    if affinity.on_conflict == AffinityConflictPolicy::Refuse {
+        let set = if affinity.pin_after_cache_tokens.is_some() {
+            Some("pin_after_cache_tokens")
+        } else {
+            affinity.cold_after.is_some().then_some("cold_after")
+        };
+        if let Some(setting) = set {
+            return Err(invalid(format!(
+                "affinity.{setting} is set, but a pool with affinity.on_conflict = \"refuse\" \
+                 keeps its sessions on their members for the whole session"
+            )));
+        }
+    }
+    if affinity.pin_after_cache_tokens == Some(0) {
+        return Err(invalid(
+            "affinity.pin_after_cache_tokens must be at least 1".to_owned(),
+        ));
+    }
+    if affinity.cold_after == Some(Duration::ZERO) {
+        return Err(invalid(
+            "affinity.cold_after must be longer than 0s".to_owned(),
+        ));
     }
     let retry = &pool.retry;
     if retry.max_attempts == 0 {
@@ -3404,7 +4043,7 @@ fn validate_auth_config(auth: &AuthConfig, bind: SocketAddr) -> Result<(), CoreE
         }
         AuthMode::None | AuthMode::ClientKeys => {}
     }
-    for key_id in auth.clients.keys() {
+    for (key_id, spec) in &auth.clients {
         if key_id.is_empty() {
             return Err(CoreError::ConfigValidation {
                 message: "[auth.clients] contains an empty key id".to_owned(),
@@ -3419,6 +4058,9 @@ fn validate_auth_config(auth: &AuthConfig, bind: SocketAddr) -> Result<(), CoreE
                 ),
                 source: None,
             });
+        }
+        if let ClientKeySpec::Policy { windows, .. } = spec {
+            validate_key_windows(key_id, windows)?;
         }
     }
     Ok(())
@@ -3785,6 +4427,7 @@ unestimatable = { reserve_usd = { usd = "0.25" } }
             allow_providers,
             limits,
             budget,
+            windows,
         } = auth.clients.get("scoped").expect("scoped key")
         else {
             panic!("scoped key must parse as a policy table");
@@ -3806,6 +4449,7 @@ unestimatable = { reserve_usd = { usd = "0.25" } }
             }
         );
         assert_eq!(budget.assumed_max_output_tokens, 4096);
+        assert!(windows.is_empty(), "no windows listed, none carried");
     }
 
     #[test]
@@ -3825,6 +4469,346 @@ usd_per_day = "1"
             UnestimatableCostPolicy::Reject,
             "a key with a budget must fail closed on unpriced models unless told otherwise"
         );
+    }
+
+    const TEST_PHC: &str = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA";
+
+    /// Writes a client-keys config holding a bare key `phone` and one policy
+    /// key `laptop` whose table is `table`: the directory and the file.
+    fn write_auth_table(table: &str) -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nbind = \"127.0.0.1:3456\"\nrequest_timeout = \"30s\"\n\
+                 log_level = \"info\"\nserver_name = \"t\"\n\
+                 [auth]\nmode = \"client-keys\"\n\
+                 [auth.clients]\nphone = \"{TEST_PHC}\"\n\
+                 [auth.clients.laptop]\n{table}"
+            ),
+        )
+        .expect("write config");
+        (directory, path)
+    }
+
+    /// The `[auth]` such a config loads to.
+    fn load_auth_with_table(table: &str) -> Result<AuthConfig, CoreError> {
+        let (_directory, path) = write_auth_table(table);
+        load_app_config(&path).map(|config| config.auth)
+    }
+
+    /// [`load_auth_with_table`] over a key that carries its verifier and
+    /// then `policy`: further lines of the key's table, or tables under it.
+    fn load_auth_with(policy: &str) -> Result<AuthConfig, CoreError> {
+        load_auth_with_table(&format!("verifier = \"{TEST_PHC}\"\n{policy}"))
+    }
+
+    /// The one policy key of an `[auth]` section.
+    fn policy_of(auth: &AuthConfig) -> &ClientKeySpec {
+        auth.clients.get("laptop").expect("the policy key")
+    }
+
+    #[test]
+    fn an_old_key_config_still_parses() {
+        // A file written before windows existed: the shorthand limits and
+        // the daily budget, a bare verifier beside them.
+        let auth = load_auth_with(
+            "[auth.clients.laptop.limits]\nrpm = 60\nrpd = 1_000\n\n\
+             [auth.clients.laptop.budget]\nusd_per_day = \"10.00\"\n",
+        )
+        .expect("a config with no windows still loads");
+        assert!(matches!(
+            auth.clients.get("phone"),
+            Some(ClientKeySpec::Verifier(_))
+        ));
+        let ClientKeySpec::Policy {
+            limits,
+            budget,
+            windows,
+            ..
+        } = policy_of(&auth)
+        else {
+            panic!("the policy key stays a policy table");
+        };
+        let limits = limits.as_ref().expect("limits");
+        assert_eq!((limits.rpm, limits.rpd), (Some(60), Some(1_000)));
+        assert_eq!(
+            budget.as_ref().map(|b| b.usd_per_day.to_string()),
+            Some("10.00".to_owned())
+        );
+        assert!(
+            windows.is_empty(),
+            "a key that lists no windows carries none"
+        );
+    }
+
+    #[test]
+    fn windows_parse_with_their_period_metric_cap_and_scope() {
+        let auth = load_auth_with(
+            "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\nmax = 5_000\n\n\
+             [[auth.clients.laptop.windows]]\nperiod = \"hours\"\nhours = 5\nmetric = \"tokens\"\n\
+             max = 200_000\nmodels = [\"claude-*\", \"gpt-4o\"]\n\n\
+             [[auth.clients.laptop.windows]]\nperiod = \"days\"\ndays = 3\nmetric = \"cost\"\n\
+             max = \"20.00\"\n\n\
+             [[auth.clients.laptop.windows]]\nperiod = \"month\"\nmetric = \"cost\"\nmax = \"100\"\n",
+        )
+        .expect("well-formed windows load");
+        let ClientKeySpec::Policy { windows, .. } = policy_of(&auth) else {
+            panic!("the policy key stays a policy table");
+        };
+        let [week, hours, days, month] = windows.as_slice() else {
+            panic!("four windows, got {}", windows.len());
+        };
+        let shape = |w: &BudgetWindow| {
+            (
+                w.period,
+                w.days,
+                w.hours,
+                w.metric,
+                w.max.to_string(),
+                w.models.clone(),
+            )
+        };
+        assert_eq!(
+            shape(week),
+            (
+                WindowPeriod::Week,
+                None,
+                None,
+                WindowMetric::Requests,
+                "5000".to_owned(),
+                Vec::new(),
+            )
+        );
+        assert_eq!(
+            shape(hours),
+            (
+                WindowPeriod::Hours,
+                None,
+                Some(5),
+                WindowMetric::Tokens,
+                "200000".to_owned(),
+                vec!["claude-*".to_owned(), "gpt-4o".to_owned()],
+            )
+        );
+        assert_eq!(
+            shape(days),
+            (
+                WindowPeriod::Days,
+                Some(3),
+                None,
+                WindowMetric::Cost,
+                "20.00".to_owned(),
+                Vec::new(),
+            )
+        );
+        assert_eq!(
+            shape(month),
+            (
+                WindowPeriod::Month,
+                None,
+                None,
+                WindowMetric::Cost,
+                "100".to_owned(),
+                Vec::new(),
+            )
+        );
+    }
+
+    #[test]
+    fn an_invalid_window_is_a_config_error() {
+        let week_requests = "period = \"week\"\nmetric = \"requests\"\nmax = 5\n";
+        let window = |body: &str| format!("[[auth.clients.laptop.windows]]\n{body}");
+        let nine = std::iter::repeat_n(window(week_requests), 9)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fifty_one = std::iter::repeat_n("\"m\"", 51)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cases = [
+            (
+                window(&week_requests.replace("max = 5", "max = 0")),
+                "max must be above 0",
+            ),
+            (
+                window("period = \"days\"\nmetric = \"requests\"\nmax = 5\n"),
+                "period \"days\" needs days = <at least 1>",
+            ),
+            (
+                window("period = \"hours\"\nmetric = \"tokens\"\nmax = 5\n"),
+                "period \"hours\" needs hours = <at least 1>",
+            ),
+            (
+                window(&format!("{week_requests}days = 3")),
+                "days is set, but the period is \"week\"",
+            ),
+            (
+                window(&format!("{week_requests}hours = 5")),
+                "hours is set, but the period is \"week\"",
+            ),
+            (
+                window("period = \"hours\"\nhours = 0\nmetric = \"tokens\"\nmax = 5\n"),
+                "hours must be at least 1",
+            ),
+            (
+                window("period = \"days\"\ndays = 0\nmetric = \"tokens\"\nmax = 5\n"),
+                "days must be at least 1",
+            ),
+            (
+                window(&week_requests.replace("max = 5", "max = 2.5")),
+                "not a whole number of requests",
+            ),
+            (
+                window(
+                    &week_requests
+                        .replace("requests", "tokens")
+                        .replace("max = 5", "max = 1.5"),
+                ),
+                "not a whole number of tokens",
+            ),
+            (nine, "9 windows listed, at most 8"),
+            (
+                window(&format!("{week_requests}models = [{fifty_one}]")),
+                "at most 50 model globs",
+            ),
+            (
+                window(&format!("{week_requests}models = [\"a,b\"]")),
+                "may not contain a comma",
+            ),
+            (
+                window(&week_requests.replace("week", "fortnight")),
+                "unknown variant `fortnight`",
+            ),
+            (
+                window(&week_requests.replace("requests", "bytes")),
+                "unknown variant `bytes`",
+            ),
+            (
+                window(&format!("{week_requests}cache_reads = true")),
+                "unknown field `cache_reads`",
+            ),
+        ];
+        for (policy, expected) in cases {
+            let error = load_auth_with(&policy)
+                .err()
+                .unwrap_or_else(|| panic!("this window must be refused:\n{policy}"));
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(expected),
+                "expected {expected:?} in the refusal, got: {message}"
+            );
+        }
+        // A period that never resets has no counters that could survive a
+        // restart; the refusal names it and the periods that are built.
+        let error = load_auth_with(&window(&week_requests.replace("week", "total")))
+            .expect_err("a total window cannot be honoured");
+        let message = error.to_string();
+        assert!(message.contains("`total`"), "got: {message}");
+        for period in ["`day`", "`week`", "`month`", "`days`", "`hours`"] {
+            assert!(message.contains(period), "{period} missing from: {message}");
+        }
+    }
+
+    #[test]
+    fn a_window_cap_out_of_enforceable_range_is_a_config_error() {
+        let cases = [
+            (
+                "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"cost\"\nmax = 0.0000001\n",
+                "below 0.000001 USD",
+            ),
+            (
+                "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\nmax = \"18446744073709551616\"\n",
+                "exceeds the largest count of requests",
+            ),
+            (
+                "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"tokens\"\nmax = \"18446744073709551616\"\n",
+                "exceeds the largest count of tokens",
+            ),
+        ];
+        for (policy, expected) in cases {
+            let error = load_auth_with(policy)
+                .err()
+                .unwrap_or_else(|| panic!("this window must be refused:\n{policy}"));
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(expected),
+                "expected {expected:?} in the refusal, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_window_under_the_same_key_id_is_restart_required() {
+        // Admission rules are not rebuilt by a reload, so a window added or
+        // tightened under an existing key id must demand a restart.
+        let loaded = |policy: &str| AppConfig {
+            auth: load_auth_with(policy).expect("config loads"),
+            ..base_config()
+        };
+        let window = |max: &str| {
+            format!(
+                "[[auth.clients.laptop.windows]]\nperiod = \"week\"\nmetric = \"requests\"\nmax = {max}\n"
+            )
+        };
+        assert_eq!(
+            restart_required_changes(&loaded(""), &loaded(&window("5")))
+                .expect("restart-required changes are listed"),
+            vec!["auth.clients.laptop".to_owned()],
+            "a table that adds a window is not the bare key it replaces"
+        );
+        assert_eq!(
+            restart_required_changes(&loaded(&window("5")), &loaded(&window("50")))
+                .expect("restart-required changes are listed"),
+            vec!["auth.clients.laptop".to_owned()]
+        );
+        assert!(
+            restart_required_changes(&loaded(&window("5")), &loaded(&window("5")))
+                .expect("restart-required changes are listed")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_bad_field_inside_a_key_table_is_named_in_the_error() {
+        // An untagged enum answered every one of these with "did not match
+        // any variant of untagged enum ClientKeySpec", and a block or field
+        // this struct does not model used to load as if it were not there,
+        // leaving the key with less policy than the file gives it.
+        for (table, expected) in [
+            ("", "missing field `verifier`"),
+            ("verifier = \"x\"\nlimits = 60\n", "invalid type: integer"),
+            (
+                "verifier = \"x\"\n[auth.clients.laptop.budget]\nusd_per_day = \"ten\"\n",
+                "expected a Decimal type",
+            ),
+            (
+                "verifier = \"x\"\nverifier2 = \"y\"\n",
+                "unknown field `verifier2`",
+            ),
+            (
+                "verifier = \"x\"\n[auth.clients.laptop.budgget]\nusd_per_day = \"5\"\n",
+                "unknown field `budgget`",
+            ),
+            (
+                "verifier = \"x\"\n[auth.clients.laptop.limit]\nrpm = 60\n",
+                "unknown field `limit`",
+            ),
+            (
+                "verifier = \"x\"\n[[auth.clients.laptop.window]]\nperiod = \"week\"\n\
+                 metric = \"cost\"\nmax = \"10\"\n",
+                "unknown field `window`",
+            ),
+        ] {
+            let error = load_auth_with_table(table)
+                .err()
+                .unwrap_or_else(|| panic!("this key table must be refused:\n{table}"));
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(expected),
+                "expected {expected:?} in the refusal, got: {message}"
+            );
+        }
     }
 
     #[test]
@@ -4296,6 +5280,118 @@ enabled = true
         assert!(bare_v1_target_problems(&bare, |_| false).is_empty());
     }
 
+    /// An app config whose only variable part is `ollama_section` (empty:
+    /// no `[server.ollama]` at all), written under `dir`: its path.
+    fn write_config_with_ollama_section(dir: &Path, ollama_section: &str) -> PathBuf {
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "t"
+{ollama_section}"#
+            ),
+        )
+        .expect("write config");
+        cfg_path
+    }
+
+    #[test]
+    fn an_absent_ollama_section_is_off() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write_config_with_ollama_section(dir.path(), "");
+        let config = load_app_config(&path).expect("a config without the section still loads");
+        assert!(!config.server.ollama.enabled);
+        assert_eq!(config.server.ollama.target, None);
+    }
+
+    #[test]
+    fn an_enabled_ollama_section_needs_a_target() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for section in [
+            "[server.ollama]\nenabled = true\n",
+            "[server.ollama]\nenabled = true\ntarget = \"\"\n",
+        ] {
+            let path = write_config_with_ollama_section(dir.path(), section);
+            let err = load_app_config(&path)
+                .expect_err("enabled with no usable target is a config error");
+            assert!(
+                err.to_string().contains("server.ollama"),
+                "the load error names the section: {err}"
+            );
+        }
+        let path = write_config_with_ollama_section(
+            dir.path(),
+            "[server.ollama]\nenabled = true\ntarget = \"local\"\n",
+        );
+        load_app_config(&path)
+            .expect("enabled with a target loads; the registry cross-check runs later");
+    }
+
+    #[test]
+    fn an_unknown_key_under_the_ollama_section_is_rejected() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write_config_with_ollama_section(
+            dir.path(),
+            "[server.ollama]\nenabled = false\nport = 11434\n",
+        );
+        let err = load_app_config(&path).expect_err("the section rejects unknown keys, off or on");
+        assert!(err.to_string().contains("port"), "{err}");
+    }
+
+    #[test]
+    fn an_ollama_target_naming_nothing_loadable_is_reported() {
+        let on = OllamaServerConfig {
+            enabled: true,
+            target: Some("ghost".to_owned()),
+        };
+        let problems = ollama_target_problems(&on, |name| name == "real");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("server.ollama") && problems[0].contains("ghost"),
+            "the problem names the section and the target: {}",
+            problems[0]
+        );
+        assert!(ollama_target_problems(&on, |name| name == "ghost").is_empty());
+    }
+
+    #[test]
+    fn a_disabled_ollama_section_is_not_checked() {
+        let off = OllamaServerConfig {
+            enabled: false,
+            target: Some("ghost".to_owned()),
+        };
+        assert!(ollama_target_problems(&off, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_changed_ollama_section_needs_a_restart() {
+        // Routes are mounted when the router is built, so the section can
+        // never change under a reload.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let off =
+            load_app_config(write_config_with_ollama_section(dir.path(), "")).expect("off loads");
+        let on = load_app_config(write_config_with_ollama_section(
+            dir.path(),
+            "[server.ollama]\nenabled = true\ntarget = \"local\"\n",
+        ))
+        .expect("on loads");
+        assert_eq!(
+            restart_required_changes(&off, &on).expect("restart-required changes are listed"),
+            ["server.ollama"]
+        );
+        assert!(
+            restart_required_changes(&on, &on)
+                .expect("restart-required changes are listed")
+                .is_empty()
+        );
+    }
+
     #[test]
     fn provider_retry_and_api_keys_parse_from_toml() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -4719,6 +5815,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
                 allow_providers: Vec::new(),
                 limits: None,
                 budget: None,
+                windows: Vec::new(),
             },
         );
         assert_eq!(
@@ -4746,6 +5843,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
                 allow_providers: Vec::new(),
                 limits: None,
                 budget: None,
+                windows: Vec::new(),
             },
         );
         assert!(
@@ -5783,6 +6881,7 @@ auth_style = "bearer"
 input = "0.0000025"
 output = "0.000010"
 cache_creation = "0.000003"
+cache_creation_1h = "0.00000625"
 cache_read = "0.00000125"
 reasoning = "0.000010"
 "#;
@@ -5795,8 +6894,64 @@ reasoning = "0.000010"
         assert_eq!(pricing.input.to_string(), "0.0000025");
         assert_eq!(pricing.output.to_string(), "0.000010");
         assert_eq!(pricing.cache_creation.to_string(), "0.000003");
+        assert_eq!(
+            pricing
+                .cache_creation_1h
+                .map(|price| price.to_string())
+                .as_deref(),
+            Some("0.00000625")
+        );
         assert_eq!(pricing.cache_read.to_string(), "0.00000125");
         assert_eq!(pricing.reasoning.to_string(), "0.000010");
+    }
+
+    #[test]
+    fn the_1h_cache_price_stays_unset_until_configured_and_is_checked_when_it_is() {
+        let provider_with_1h_price = |cache_creation_1h: Option<&str>| {
+            let line = cache_creation_1h
+                .map(|price| format!("cache_creation_1h = \"{price}\"\n"))
+                .unwrap_or_default();
+            let raw = format!(
+                r#"[provider]
+name = "test"
+api_key = "key"
+auth_style = "bearer"
+
+[provider.pricing."gpt-4o"]
+input = "0.0000025"
+output = "0.000010"
+cache_creation = "0.000003"
+{line}"#
+            );
+            toml::from_str::<ProviderFile>(&raw)
+                .expect("parses")
+                .provider
+        };
+        let provider = provider_with_1h_price(None);
+        let pricing = provider
+            .pricing
+            .get(&ModelId::new("gpt-4o"))
+            .expect("pricing for gpt-4o");
+        assert_eq!(
+            pricing.cache_creation_1h, None,
+            "an unset 1-hour price is no price: a zero would make 1-hour writes free"
+        );
+        validate_provider_config(&provider, None).expect("no 1-hour price is a valid table");
+
+        validate_provider_config(&provider_with_1h_price(Some("0.00000625")), None)
+            .expect("a realistic 1-hour price is valid");
+        for (price, complaint) in [
+            ("-0.000001", "negative cache_creation_1h price"),
+            ("1000000", "upper bound"),
+        ] {
+            match validate_provider_config(&provider_with_1h_price(Some(price)), None) {
+                Err(ConfigValidationError::InvalidPricing { message, .. }) => assert!(
+                    message.contains(complaint),
+                    "expected {complaint:?} for {price}, got: {message}"
+                ),
+                other => panic!("expected InvalidPricing for {price}, got: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -6178,6 +7333,256 @@ enabled = true"#,
     }
 
     #[test]
+    fn guardrails_are_off_by_default_closed_and_parse_a_section() {
+        let (_dir, path) = write_app_config("");
+        let config = load_app_config(&path).expect("valid config");
+        assert!(
+            config.server.guardrails.rules.is_empty(),
+            "no section, no rules"
+        );
+        assert_eq!(
+            config.server.guardrails.fail_policy,
+            GuardFailPolicy::Closed
+        );
+
+        let (_dir, path) = write_app_config(
+            r#"
+[server.guardrails]
+fail_policy = "open"
+key_file = "guardrails.key"
+
+[[server.guardrails.rules]]
+pattern = 'sk-[A-Za-z0-9_-]{16,}'
+action = "mask"
+placeholder = "[REDACTED]"
+
+[[server.guardrails.rules]]
+pattern = 'ghp_[A-Za-z0-9]{36}'
+action = "mask"
+
+[[server.guardrails.rules]]
+pattern = "forbidden-topic"
+action = "warn"
+reason = "a forbidden topic was named"
+
+[[server.guardrails.rules]]
+pattern = '\bmalware\b'
+action = "deny"
+reason = "this request names forbidden content""#,
+        );
+        let config = load_app_config(&path).expect("a well-formed section loads");
+        let guardrails = &config.server.guardrails;
+        assert_eq!(guardrails.fail_policy, GuardFailPolicy::Open);
+        assert_eq!(
+            guardrails.key_file.as_deref(),
+            Some(std::path::Path::new("guardrails.key"))
+        );
+        let actions: Vec<GuardAction> = guardrails.rules.iter().map(|rule| rule.action).collect();
+        assert_eq!(
+            actions,
+            vec![
+                GuardAction::Mask,
+                GuardAction::Mask,
+                GuardAction::Warn,
+                GuardAction::Deny
+            ]
+        );
+        assert_eq!(
+            guardrails.rules[1].placeholder, None,
+            "a mask rule without a placeholder takes the digest"
+        );
+        assert_eq!(
+            guardrails.rules[3].reason.as_deref(),
+            Some("this request names forbidden content")
+        );
+    }
+
+    /// The config with `extra` after `[server]`: its load must fail with
+    /// `expected` in the message.
+    fn assert_refused(extra: &str, expected: &str) {
+        let (_dir, path) = write_app_config(extra);
+        let error = load_app_config(&path)
+            .expect_err("a section that cannot serve must be refused at load time");
+        assert!(
+            error.to_string().contains(expected),
+            "expected {expected:?} in: {error}"
+        );
+    }
+
+    #[test]
+    fn a_rule_that_cannot_serve_is_refused_naming_its_field() {
+        let cases: [(&str, &str); 10] = [
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "sk-("
+action = "warn""#,
+                "server.guardrails.rules[0].pattern does not compile",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = ""
+action = "warn""#,
+                "server.guardrails.rules[0].pattern must not be empty",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "sk-|"
+action = "mask""#,
+                "server.guardrails.rules[0].pattern matches the empty text, so every request \
+                 would match",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = '\bmalware\b'
+action = "deny""#,
+                r#"server.guardrails.rules[0].reason is required when action = "deny""#,
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = '\bmalware\b'
+action = "deny"
+reason = """#,
+                r#"server.guardrails.rules[0].reason is required when action = "deny""#,
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = 'sk-[a-z0-9]+'
+action = "mask""#,
+                "server.guardrails.rules[0] sets no placeholder, so it uses digest placeholders, \
+                 but server.guardrails.key_file is not set",
+            ),
+            (
+                r#"
+[server.guardrails]
+key_file = ""
+
+[[server.guardrails.rules]]
+pattern = 'sk-[a-z0-9]+'
+action = "mask""#,
+                "server.guardrails.key_file must not be empty",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "forbidden"
+action = "warn"
+placeholder = "[REDACTED]""#,
+                "server.guardrails.rules[0].placeholder is read by mask rules only",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "forbidden"
+action = "block""#,
+                "unknown variant `block`, expected one of `deny`, `warn`, `mask`",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "forbidden"
+action = "warn"
+scope = "both""#,
+                "unknown field `scope`",
+            ),
+        ];
+        for (extra, expected) in cases {
+            assert_refused(extra, expected);
+        }
+    }
+
+    #[test]
+    fn an_unknown_guardrails_value_is_refused_naming_it() {
+        assert_refused(
+            r#"
+[server.guardrails]
+fail_policy = "soft""#,
+            "unknown variant `soft`, expected `open` or `closed`",
+        );
+        assert_refused(
+            r#"
+[server.guardrails]
+mode = "closed""#,
+            "unknown field `mode`",
+        );
+    }
+
+    /// A placeholder any pattern of the section matches would be masked
+    /// again on the next pass, so the pair is refused naming both rules.
+    #[test]
+    fn a_placeholder_that_a_pattern_matches_again_is_refused_naming_both_rules() {
+        let cases: [(&str, &str); 3] = [
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = 'sk-[a-z0-9]+'
+action = "mask"
+placeholder = "[REDACTED]"
+
+[[server.guardrails.rules]]
+pattern = "REDACTED"
+action = "mask""#,
+                "server.guardrails.rules[0].placeholder is matched by the pattern of \
+                 server.guardrails.rules[1]",
+            ),
+            (
+                r#"
+[server.guardrails]
+key_file = "guardrails.key"
+
+[[server.guardrails.rules]]
+pattern = 'sk-[a-z0-9]+'
+action = "mask"
+
+[[server.guardrails.rules]]
+pattern = '\[REDACTED:[0-9a-f]{16}\]'
+action = "mask""#,
+                "server.guardrails.rules[0]'s digest placeholder is matched by the pattern of \
+                 server.guardrails.rules[1]",
+            ),
+            (
+                r#"
+[[server.guardrails.rules]]
+pattern = "[A-Z]+"
+action = "mask"
+placeholder = "[REDACTED]""#,
+                "server.guardrails.rules[0].placeholder is matched by the pattern of \
+                 server.guardrails.rules[0]",
+            ),
+        ];
+        for (extra, expected) in cases {
+            assert_refused(extra, expected);
+        }
+    }
+
+    #[test]
+    fn sixty_four_guard_rules_load_and_sixty_five_are_refused() {
+        let rules = |count: usize| -> String {
+            (0..count)
+                .map(|_| {
+                    r#"
+[[server.guardrails.rules]]
+pattern = "a"
+action = "warn""#
+                })
+                .collect()
+        };
+        let (_dir, path) = write_app_config(&rules(64));
+        let config = load_app_config(&path).expect("the bound is inclusive");
+        assert_eq!(config.server.guardrails.rules.len(), 64);
+
+        assert_refused(
+            &rules(65),
+            "server.guardrails.rules holds 65 rules; at most 64",
+        );
+    }
+
+    #[test]
     fn storage_section_defaults_to_none_when_absent() {
         let (_dir, path) = write_app_config("");
         let config = load_app_config(&path).expect("valid config without [storage]");
@@ -6521,5 +7926,174 @@ db_host = "postgres.example"
             !debug.contains("super-secret-admin-token"),
             "Debug must redact the admin token, got: {debug}"
         );
+    }
+
+    /// The `[pool]` file of a two-member pool, followed by the settings a
+    /// test varies.
+    fn pool_file(settings: &str) -> Result<PoolConfig, toml::de::Error> {
+        toml::from_str::<PoolFile>(&format!(
+            "[pool]\nname = \"both\"\nmembers = [\"alpha\", \"beta\"]\n{settings}"
+        ))
+        .map(|file| file.pool)
+    }
+
+    /// What pool validation rejects in `settings`, or panics when it does
+    /// not.
+    fn pool_problem(settings: &str) -> String {
+        let pool = pool_file(settings).expect("the settings parse");
+        match validate_pool_config(&pool) {
+            Err(ConfigValidationError::InvalidPool { pool, message }) if pool == "both" => message,
+            other => panic!("expected InvalidPool for \"both\", got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pool_file_without_strategy_parses_as_ordered() {
+        let pool = pool_file("").expect("a file with neither setting parses");
+        assert_eq!(
+            pool.strategy,
+            PoolStrategy::Ordered,
+            "a pool that names no strategy keeps the failover order"
+        );
+        assert!(pool.weights.is_empty());
+        validate_pool_config(&pool).expect("valid without the settings");
+    }
+
+    #[test]
+    fn an_unknown_strategy_is_rejected_with_the_allowed_names() {
+        const ALLOWED: [(&str, PoolStrategy); 5] = [
+            ("ordered", PoolStrategy::Ordered),
+            ("rotate", PoolStrategy::Rotate),
+            ("weighted", PoolStrategy::Weighted),
+            ("cheapest", PoolStrategy::Cheapest),
+            ("fastest", PoolStrategy::Fastest),
+        ];
+        for (name, strategy) in ALLOWED {
+            let pool =
+                pool_file(&format!("strategy = \"{name}\"\n")).expect("a named strategy parses");
+            assert_eq!(pool.strategy, strategy, "{name}");
+        }
+
+        let error = pool_file("strategy = \"shuffled\"\n")
+            .expect_err("a strategy outside the allowed names is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown variant `shuffled`"),
+            "the error names what was written: {message}"
+        );
+        for (name, _) in ALLOWED {
+            assert!(
+                message.contains(&format!("`{name}`")),
+                "the error lists {name} among the allowed names: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn weights_naming_a_non_member_or_set_with_another_strategy_are_rejected() {
+        assert!(
+            pool_problem("strategy = \"weighted\"\nweights = { alpha = 3, ghost = 1 }\n")
+                .contains("\"ghost\""),
+            "a weight may only name a member"
+        );
+        assert!(
+            pool_problem("strategy = \"weighted\"\nweights = { alpha = 0 }\n")
+                .contains("at least 1"),
+            "a member cannot be weighed out of the pool"
+        );
+        for other in ["ordered", "rotate", "cheapest", "fastest"] {
+            assert!(
+                pool_problem(&format!(
+                    "strategy = \"{other}\"\nweights = {{ alpha = 3 }}\n"
+                ))
+                .contains("strategy = \"weighted\""),
+                "weights under {other} say where they are read"
+            );
+        }
+
+        let weighted =
+            pool_file("strategy = \"weighted\"\n\n[pool.weights]\nalpha = 3\nbeta = 1\n")
+                .expect("a weights table parses");
+        assert_eq!(
+            weighted.weights,
+            HashMap::from([("alpha".to_owned(), 3), ("beta".to_owned(), 1)])
+        );
+        validate_pool_config(&weighted).expect("a weighted pool with member weights is valid");
+        let rotate = pool_file("strategy = \"rotate\"\n").expect("rotate parses");
+        validate_pool_config(&rotate).expect("a pool that names no weights is valid");
+    }
+
+    #[test]
+    fn the_weight_an_error_names_does_not_depend_on_the_maps_order() {
+        // Two weights naming no member, then two members weighed out: with
+        // more than one broken weight, the one named must not follow the
+        // map's iteration order.
+        for (settings, named) in [
+            (
+                "strategy = \"weighted\"\n\n[pool.weights]\nghost = 1\nalien = 1\n",
+                "weight is set for \"alien\", which is not a member",
+            ),
+            (
+                "strategy = \"weighted\"\n\n[pool.weights]\nbeta = 0\nalpha = 0\n",
+                "weight of \"alpha\" must be at least 1",
+            ),
+        ] {
+            let mut reported = std::collections::BTreeSet::new();
+            for _ in 0..16 {
+                reported.insert(pool_problem(settings));
+            }
+            assert_eq!(
+                reported.iter().map(String::as_str).collect::<Vec<_>>(),
+                [named],
+                "every parse builds a fresh map, and all of them must name the same weight"
+            );
+        }
+    }
+
+    #[test]
+    fn refuse_with_a_threshold_or_a_cold_window_is_a_config_error() {
+        for (setting, value) in [("pin_after_cache_tokens", "1024"), ("cold_after", "\"5m\"")] {
+            let message = pool_problem(&format!(
+                "[pool.affinity]\nsticky = true\non_conflict = \"refuse\"\n{setting} = {value}\n"
+            ));
+            assert!(
+                message.contains(&format!("affinity.{setting}")) && message.contains("\"refuse\""),
+                "the error names the setting and why a refuse pool cannot have it: {message}"
+            );
+        }
+
+        let pooled = pool_file(
+            "[pool.affinity]\nsticky = true\npin_after_cache_tokens = 1024\ncold_after = \
+             \"5m\"\n",
+        )
+        .expect("under strip both settings parse");
+        assert_eq!(pooled.affinity.pin_after_cache_tokens, Some(1024));
+        assert_eq!(
+            pooled.affinity.cold_after,
+            Some(Duration::from_secs(5 * 60))
+        );
+        validate_pool_config(&pooled).expect("under strip both settings are valid");
+    }
+
+    #[test]
+    fn a_zero_threshold_or_a_zero_cold_window_is_rejected() {
+        assert!(
+            pool_problem("[pool.affinity]\npin_after_cache_tokens = 0\n").contains("at least 1"),
+            "a threshold of 0 pins every session, so it is not a threshold"
+        );
+        assert!(
+            pool_problem("[pool.affinity]\ncold_after = \"0s\"\n").contains("longer than 0s"),
+            "a cold window of zero lapses every pin at once"
+        );
+    }
+
+    #[test]
+    fn a_sticky_pool_file_without_the_settings_parses_with_no_threshold_and_no_cold_window() {
+        let pooled = pool_file("[pool.affinity]\nsticky = true\n").expect("a sticky pool parses");
+        assert!(pooled.affinity.sticky);
+        assert_eq!(pooled.affinity.on_conflict, AffinityConflictPolicy::Strip);
+        assert_eq!(pooled.affinity.pin_after_cache_tokens, None);
+        assert_eq!(pooled.affinity.cold_after, None);
+        validate_pool_config(&pooled).expect("sticky alone is valid");
     }
 }

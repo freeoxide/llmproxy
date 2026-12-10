@@ -53,6 +53,7 @@ mod tests {
                 reasoning_tokens: None,
                 cache_read_input_tokens: None,
                 cache_creation_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
                 provenance: UsageProvenance::ProviderReported,
             },
             cost: Some(Cost {
@@ -65,6 +66,7 @@ mod tests {
             }),
             stop_reason: StopReason::EndTurn,
             latency_ms: 42,
+            ttft_ms: None,
             credential_id: None,
             cache_hit: false,
         })

@@ -12,6 +12,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use llm_proxy_admin::{AdminSurface, KeyPolicyInput, ManagedKeys};
+use llm_proxy_engine::{CooldownReason, Cooldowns};
 use llm_proxy_protocol::core::{ModelRef, StopReason, Usage, UsageProvenance};
 use llm_proxy_storage::{
     EventBus, ProxyEvent, RequestReceived, ResponseCompleted, RetentionPolicy, SqliteEventBus,
@@ -74,6 +75,7 @@ fn emit_pair(
         cost: None,
         stop_reason: StopReason::EndTurn,
         latency_ms: 12,
+        ttft_ms: None,
         credential_id: None,
         cache_hit: false,
     }));
@@ -200,6 +202,343 @@ async fn every_route_requires_the_admin_token() {
         .await
         .expect("response");
     assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// A cooldown store resting `prov-a` for 30 seconds and one of `prov-b`'s
+/// keys for 10, from the instant it hands back.
+async fn rested_store() -> (Arc<dyn Cooldowns>, OffsetDateTime) {
+    let store: Arc<dyn Cooldowns> = Arc::new(llm_proxy_engine::CooldownStore::new());
+    let written = OffsetDateTime::now_utc();
+    let second = Duration::from_secs(1);
+    store
+        .cooldown_provider("prov-a", written + 30 * second, CooldownReason::RateLimited)
+        .await;
+    store
+        .cooldown_credential(
+            "prov-b",
+            "key-1",
+            written + 10 * second,
+            CooldownReason::AuthRejected,
+        )
+        .await;
+    (store, written)
+}
+
+/// `/usage/cooldowns` answers the `/usage` API's JSON over the cooldown
+/// store attached to the surface: what it is resting, the reason and the
+/// moment it recovers, behind the same admin token.
+#[tokio::test]
+async fn usage_cooldowns_lists_what_the_store_is_resting() {
+    let (store, written) = rested_store().await;
+    let second = Duration::from_secs(1);
+    let app = AdminSurface::new(ADMIN_TOKEN)
+        .usage(llm_proxy_storage::UsageReader::new(":memory:"))
+        .cooldowns(Arc::clone(&store))
+        .router();
+
+    let refused = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(axum::http::Method::GET)
+                .uri("/usage/cooldowns")
+                .body(Body::empty())
+                .expect("request builds"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(
+        refused.status(),
+        StatusCode::UNAUTHORIZED,
+        "/usage/cooldowns must sit behind the admin token"
+    );
+
+    let response = app
+        .oneshot(get("/usage/cooldowns"))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let body = json_body(response).await;
+    let mut top: Vec<&str> = body
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    top.sort_unstable();
+    assert_eq!(top, ["now_ms", "resting"], "{body}");
+    let now_ms = body["now_ms"].as_i64().expect("now_ms");
+    let rows = body["resting"].as_array().expect("resting array");
+    assert_eq!(rows.len(), 2, "earliest recovery first: {body}");
+    let unix_millis = |at: OffsetDateTime| {
+        at.unix_timestamp()
+            .saturating_mul(1000)
+            .saturating_add(i64::from(at.millisecond()))
+    };
+    for (row, provider, credential, reason, waits) in [
+        (
+            &rows[0],
+            "prov-b",
+            Some("key-1"),
+            "auth_rejected",
+            10 * second,
+        ),
+        (&rows[1], "prov-a", None, "rate_limited", 30 * second),
+    ] {
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .expect("a row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "credential_id",
+                "provider",
+                "reason",
+                "remaining_ms",
+                "until_ms"
+            ],
+            "the same row as the /usage API: {row}"
+        );
+        assert_eq!(row["provider"], provider, "{row}");
+        assert_eq!(row["credential_id"].as_str(), credential, "{row}");
+        assert_eq!(row["reason"], reason, "{row}");
+        let until_ms = row["until_ms"].as_i64().expect("until_ms");
+        assert_eq!(until_ms, unix_millis(written + waits), "{row}");
+        assert_eq!(
+            row["remaining_ms"].as_i64().expect("remaining_ms"),
+            until_ms - now_ms
+        );
+    }
+}
+
+/// Without a cooldown store attached, the surface has no route to serve.
+#[tokio::test]
+async fn without_a_cooldown_store_the_admin_surface_has_no_cooldowns_route() {
+    let bare = AdminSurface::new(ADMIN_TOKEN).router();
+    let response = bare
+        .oneshot(get("/usage/cooldowns"))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// A surface whose ledger is a real file under `dir`.
+fn surface_over(dir: &tempfile::TempDir) -> Router {
+    AdminSurface::new(ADMIN_TOKEN)
+        .usage(llm_proxy_storage::UsageReader::new(
+            dir.path().join("usage.db"),
+        ))
+        .router()
+}
+
+/// One well-formed reported record.
+const REPORTED: &str = r#"{"records":[{"request_id":"rep-1","provider":"anthropic","model":"claude-3","received_at":"2026-11-01T10:00:00Z","completed_at":"2026-11-01T10:00:01Z","tokens":{"input_tokens":10,"output_tokens":2}}]}"#;
+
+async fn body_of(app: Router, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+    let response = app.oneshot(request).await.expect("response");
+    let status = response.status();
+    (status, json_body(response).await)
+}
+
+/// `POST /usage/requests` answers what the `/usage` API's route answers on
+/// the admin-ui surface too: a reported call is stored once, a replay
+/// answers `duplicate` with the stored row, the default listing stays
+/// without it and `source` brings it out. It sits behind the admin token.
+#[tokio::test]
+async fn usage_ingest_stores_a_reported_call_and_lists_it_only_when_asked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = surface_over(&dir);
+    let unauthenticated = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/usage/requests")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(REPORTED))
+        .expect("request builds");
+    let (status, _) = body_of(app.clone(), unauthenticated).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let response = app
+        .clone()
+        .oneshot(post("/usage/requests", Some(REPORTED.to_owned())))
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        json_body(response).await,
+        serde_json::json!({ "results": [{ "status": "stored", "request_id": "rep-1" }] })
+    );
+    let (_, replay) = body_of(
+        app.clone(),
+        post("/usage/requests", Some(REPORTED.to_owned())),
+    )
+    .await;
+    assert_eq!(replay["results"][0]["status"], "duplicate");
+    assert_eq!(replay["results"][0]["existing"]["source"], "reported");
+    assert_eq!(replay["results"][0]["existing"]["tokens"]["input"], 10);
+
+    let (_, default) = body_of(app.clone(), get("/usage/requests")).await;
+    assert_eq!(
+        default["rows"].as_array().expect("rows").len(),
+        0,
+        "the default listing holds the proxy's rows only: {default}"
+    );
+    for source in ["reported", "all"] {
+        let (_, page) = body_of(
+            app.clone(),
+            get(&format!("/usage/requests?source={source}")),
+        )
+        .await;
+        assert_eq!(page["rows"].as_array().expect("rows").len(), 1, "{source}");
+        assert_eq!(page["rows"][0]["source"], "reported");
+    }
+    let (_, keys) = body_of(app.clone(), get("/usage/keys?source=reported")).await;
+    assert_eq!(keys["callers"].as_array().expect("callers").len(), 0);
+    let (status, _) = body_of(app, get("/usage/requests?source=both")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A reported call from ten minutes ago, inside a default summary window.
+fn recent_reported() -> String {
+    let rfc3339 = time::format_description::well_known::Rfc3339;
+    let received = OffsetDateTime::now_utc() - Duration::from_secs(600);
+    format!(
+        r#"{{"records":[{{"request_id":"rep-1","provider":"anthropic","model":"claude-3","received_at":"{}","completed_at":"{}","tokens":{{"input_tokens":10,"output_tokens":2}}}}]}}"#,
+        received.format(&rfc3339).expect("RFC 3339"),
+        (received + Duration::from_secs(1))
+            .format(&rfc3339)
+            .expect("RFC 3339")
+    )
+}
+
+async fn provider_keys(app: Router, uri: &str) -> Vec<String> {
+    let (status, body) = body_of(app, get(uri)).await;
+    assert_eq!(status, StatusCode::OK, "GET {uri}: {body}");
+    body["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .map(|group| group["key"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// `/usage/summary` on this surface takes `source` as the `/usage` API's
+/// does, and without it leaves out what an app reported. The MCP tool
+/// `usage_summary` has no argument for it and never lists a reported row.
+#[tokio::test]
+async fn usage_summary_takes_a_source_and_by_default_leaves_reported_rows_out() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = surface_over(&dir);
+    let (_, stored) = body_of(
+        app.clone(),
+        post("/usage/requests", Some(recent_reported())),
+    )
+    .await;
+    assert_eq!(stored["results"][0]["status"], "stored", "{stored}");
+
+    let default = provider_keys(app.clone(), "/usage/summary?group_by=provider").await;
+    assert!(
+        default.is_empty(),
+        "nothing of the proxy's own was written here: {default:?}"
+    );
+    for uri in [
+        "/usage/summary?group_by=provider&source=reported",
+        "/usage/summary?group_by=provider&source=all",
+    ] {
+        assert_eq!(
+            provider_keys(app.clone(), uri).await,
+            ["anthropic"],
+            "{uri}"
+        );
+    }
+    let (status, body) = body_of(app, get("/usage/summary?source=both")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("source")
+    );
+
+    let called = surface_over(&dir)
+        .oneshot(mcp_post(
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"usage_summary","arguments":{"window":"24h","group_by":"provider","source":"reported"}}}"#.to_owned(),
+            Some("tools/call"),
+            Some("usage_summary"),
+        ))
+        .await
+        .expect("response");
+    let body = json_body(called).await;
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        !text.contains("anthropic"),
+        "the tool lists the proxy's rows only: {text}"
+    );
+}
+
+/// A post that is not JSON, too large or carrying a bad record is refused
+/// with the admin error shape, and the refusal names the record and its
+/// field and nothing the app sent.
+#[tokio::test]
+async fn usage_ingest_refuses_what_the_usage_api_refuses() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = surface_over(&dir);
+    let smuggled = "xX-smuggled-prompt-text-Xx";
+
+    let plain = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/usage/requests")
+        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(REPORTED))
+        .expect("request builds");
+    let (status, body) = body_of(app.clone(), plain).await;
+    assert_eq!(
+        (status, body["error"]["type"].as_str()),
+        (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Some("unsupported_media_type")
+        )
+    );
+
+    let too_big = " ".repeat(llm_proxy_storage::MAX_REPORTED_BODY_BYTES + 1);
+    let (status, body) = body_of(app.clone(), post("/usage/requests", Some(too_big))).await;
+    assert_eq!(
+        (status, body["error"]["type"].as_str()),
+        (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large"))
+    );
+
+    let bad = format!(
+        r#"{{"records":[{{"request_id":"rep-1","provider":"anthropic","model":"claude-3","received_at":"2026-11-01T10:00:00Z","completed_at":"2026-11-01T10:00:01Z","tokens":{{"input_tokens":10,"output_tokens":2}},"prompt":"{smuggled}"}}]}}"#
+    );
+    let (status, body) = body_of(app, post("/usage/requests", Some(bad))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("records[0]"), "{message}");
+    assert!(!message.contains(smuggled), "{message}");
+    assert!(
+        !dir.path().join("usage.db").exists(),
+        "nothing was stored: a refused post never opens the ledger"
+    );
 }
 
 #[tokio::test]

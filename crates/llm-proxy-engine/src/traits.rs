@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use llm_proxy_core::{AffinityConfig, AppConfig, ProviderRegistry, ProviderRouteKind, RetryConfig};
 use llm_proxy_protocol::core::{CoreEvent, CoreRequest, CoreResponse};
 use secrecy::SecretString;
+use time::OffsetDateTime;
 
 use crate::catalog::ModelCatalogService;
 
@@ -32,7 +33,7 @@ fn single_attempt() -> RetryConfig {
     }
 }
 use crate::error::EngineError;
-use crate::health::AffinityTable;
+use crate::health::Affinity;
 
 /// Resolves a route to a plan of candidate targets (pipeline slot 3). The
 /// default implementation is the TOML/config-loaded [`ProviderRegistry`]
@@ -67,8 +68,12 @@ pub struct RouteQuery<'a> {
 pub struct RoutePlan {
     /// The route the client addressed: a provider name or a pool name.
     pub route: String,
-    /// Candidate targets in failover order. A direct provider route has
-    /// exactly one; a pool has one per member.
+    /// Candidate targets in configured failover order, the member a sticky
+    /// session is pinned to first. A direct provider route has exactly one;
+    /// a pool has one per member. The engine leaves out members still in a
+    /// cooldown (when every member is cooling this order stands) and applies
+    /// the pool's strategy over the rest, so the order the ladder walks can
+    /// differ from this one.
     pub candidates: Vec<ResolvedTarget>,
     /// The retry/failover ladder for this route: attempts per member, one
     /// deadline across all attempts, and the streaming hold budget.
@@ -118,7 +123,7 @@ impl Debug for ResolvedTarget {
 pub struct RegistryRouter {
     registry: Arc<ProviderRegistry>,
     catalogs: Arc<ModelCatalogService>,
-    affinity: Option<Arc<AffinityTable>>,
+    affinity: Option<Arc<dyn Affinity>>,
 }
 
 impl RegistryRouter {
@@ -160,10 +165,10 @@ impl RegistryRouter {
         }
     }
 
-    /// Give the router the shared affinity table, so a session pinned to a
-    /// pool member is tried first while that member is healthy.
+    /// Give the router the shared pin store, so a session a sticky pool
+    /// holds to a member is tried on that member first.
     #[must_use]
-    pub fn with_affinity(mut self, affinity: Arc<AffinityTable>) -> Self {
+    pub fn with_affinity(mut self, affinity: Arc<dyn Affinity>) -> Self {
         self.affinity = Some(affinity);
         self
     }
@@ -190,8 +195,10 @@ impl Router for RegistryRouter {
                 affinity: pool.affinity.clone(),
             };
             if pool.affinity.sticky
-                && let (Some(table), Some(session)) = (&self.affinity, query.session_id)
-                && let Some(pinned) = table.pinned_provider(session)
+                && let (Some(affinity), Some(session)) = (&self.affinity, query.session_id)
+                && let Some(pinned) = affinity
+                    .pinned(session, &pool.affinity, OffsetDateTime::now_utc())
+                    .await
             {
                 plan.candidates
                     .sort_by_key(|candidate| u8::from(candidate.target.provider_name != pinned));
@@ -462,6 +469,12 @@ impl Cache for NoCache {}
 /// place (redaction/masking, plan 09 step 4). A guard that cannot keep its
 /// placeholders consistent across stream chunks must reject streaming
 /// requests instead of masking them (see [`Guard::inspect_request`]).
+///
+/// On the request side the engine runs the guards in order, each one's
+/// [`Guard::inspect_request`] and then its [`Guard::transform_request`],
+/// before any replay, cache lookup, single-flight join or reservation. A
+/// guard therefore judges what the guards before it left, and a refusal
+/// wins over anything a cache or a stored outcome would have answered.
 #[async_trait]
 pub trait Guard: Debug + Send + Sync {
     /// Inspect the normalized request before egress. A masking guard
@@ -470,6 +483,14 @@ pub trait Guard: Debug + Send + Sync {
     async fn inspect_request(&self, request: &CoreRequest) -> Result<GuardDecision, EngineError> {
         let _ = request;
         Ok(GuardDecision::Allow)
+    }
+
+    /// Whether [`Self::transform_request`] may change the request. The
+    /// engine compares the request before and after the guards only when
+    /// some guard can, so a guard that only inspects says `false`. The
+    /// default says a guard may.
+    fn may_transform_request(&self) -> bool {
+        true
     }
 
     /// Rewrite the request in place before egress (after

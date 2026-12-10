@@ -10,6 +10,7 @@ Finished plans are linked under Completed below.
 
 | # | Plan | Status | Depends on |
 |---|---|---|---|
+| 13 | [Ledger and guardrails](plan-13-ledger-and-guardrails.md) | Open | 04, 05, 07 |
 
 How to use them:
 
@@ -59,6 +60,10 @@ Plan headers point to the [research audit](research/audit-2026-11-05/REPORT.md):
 
 ## Completed
 
+- [16. Listener TLS](completed/16-tls-listener.md)
+- [15. Bare model listing and Responses](completed/15-bare-model-listing.md)
+- [14. Native passthrough](completed/14-native-passthrough.md)
+- [13. Ollama server API](completed/13-ollama-server.md)
 - [11. Research corrections](completed/11-research-corrections.md)
 - [10. Language bindings](completed/10-bindings.md)
 - [09. Optional crates](completed/09-optional-crates.md)

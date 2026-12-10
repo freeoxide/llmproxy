@@ -7,7 +7,7 @@ use llm_proxy_core::{AppConfig, load_app_config};
 
 use crate::config_validation::validate_toml_extension;
 use crate::paths::{providers_dir_for, resolve_config};
-use crate::state::catalog_enforcement_warning;
+use crate::state::{catalog_enforcement_warning, native_route_warning};
 
 /// Run the `validate` command.
 ///
@@ -61,7 +61,8 @@ pub fn cmd_validate(config_path: Option<&Path>) -> Result<()> {
 
     let providers_dir = providers_dir_for(&path);
     // Every gate startup runs (protocols, self-loop, bare /v1 targets, the
-    // auth/passthrough combination) runs here too, on the same shared path.
+    // root Ollama API's target, the auth/passthrough combination) runs here
+    // too, on the same shared path.
     let adapter_registry = ProviderAdapterRegistry::builtin();
     let registry = crate::state::load_registry_with_checks(&app_config, &path, &adapter_registry)?;
 
@@ -94,10 +95,7 @@ pub fn cmd_validate(config_path: Option<&Path>) -> Result<()> {
     }
 
     let cache_dir = providers_dir.join(".catalog");
-    let warnings: Vec<_> = registry
-        .iter()
-        .filter_map(|provider| catalog_enforcement_warning(provider, &cache_dir))
-        .collect();
+    let warnings = collect_warnings(&registry, &cache_dir);
     if !warnings.is_empty() {
         println!();
         println!("=== Warnings ===");
@@ -109,6 +107,21 @@ pub fn cmd_validate(config_path: Option<&Path>) -> Result<()> {
     println!();
     println!("Config is valid!");
     Ok(())
+}
+
+/// Every operator warning `validate` prints: empty enforced catalogs and
+/// providers mapping the `native` passthrough route.
+fn collect_warnings(registry: &llm_proxy_core::ProviderRegistry, cache_dir: &Path) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for provider in registry.iter() {
+        if let Some(warning) = catalog_enforcement_warning(provider, cache_dir) {
+            warnings.push(warning);
+        }
+        if let Some(warning) = native_route_warning(provider) {
+            warnings.push(warning);
+        }
+    }
+    warnings
 }
 
 /// Every route `provider` configures, as (`[provider.routes]` key, adapter
@@ -255,8 +268,9 @@ server_name = "t"
 
     #[test]
     fn validate_lists_every_configured_route_kind() {
-        // A provider routing a dialect route and two endpoint families:
-        // all three are listed (and counted), not only chat and messages.
+        // A provider routing a dialect route, two endpoint families and the
+        // native route: all four are listed (and counted), not only chat
+        // and messages.
         let provider: llm_proxy_core::ProviderConfig = toml::from_str::<toml::Table>(
             r#"[provider]
 name = "mixed"
@@ -272,6 +286,7 @@ endpoint = "http://127.0.0.1:9/v1/embeddings"
 responses = "resp"
 embeddings = "embed"
 batches = "embed"
+native = "embed"
 "#,
         )
         .ok()
@@ -283,7 +298,8 @@ batches = "embed"
             vec![
                 ("responses", "resp"),
                 ("embeddings", "embed"),
-                ("batches", "embed")
+                ("batches", "embed"),
+                ("native", "embed")
             ]
         );
     }
@@ -446,5 +462,137 @@ enabled = true
             message.contains("bare_v1") && message.contains("ghost-pool"),
             "the validate error names the section and the unknown target: {message}"
         );
+    }
+
+    #[test]
+    fn cmd_validate_rejects_an_ollama_target_naming_no_provider_or_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            r#"[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "t"
+
+[server.ollama]
+enabled = true
+target = "ghost-pool"
+"#,
+        )
+        .unwrap();
+
+        let result = cmd_validate(Some(&config));
+        let err = result.expect_err("an Ollama target naming no provider or pool is invalid");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("server.ollama") && message.contains("ghost-pool"),
+            "the validate error names the section and the unknown target: {message}"
+        );
+
+        std::fs::create_dir(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            dir.path().join("providers/real.toml"),
+            r#"[provider]
+name = "real"
+api_key = "k"
+auth_style = "bearer"
+
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "https://api.example.com/v1/chat/completions"
+
+[provider.routes]
+chat_completions = "chat"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &config,
+            r#"[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "t"
+
+[server.ollama]
+enabled = true
+target = "real"
+"#,
+        )
+        .unwrap();
+        cmd_validate(Some(&config)).expect("an Ollama target naming a loaded provider validates");
+    }
+
+    #[test]
+    fn cmd_validate_rejects_a_pool_strategy_outside_the_allowed_names() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            dir.path().join("providers/alpha.toml"),
+            r#"[provider]
+name = "alpha"
+api_key = "k"
+auth_style = "bearer"
+
+[provider.adapters.chat]
+protocol = "openai_chat_completions"
+endpoint = "https://api.example.com/v1/chat/completions"
+
+[provider.routes]
+chat_completions = "chat"
+"#,
+        )
+        .unwrap();
+        let pool = dir.path().join("providers/both.toml");
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            r#"[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "t"
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &pool,
+            r#"[pool]
+name = "both"
+members = ["alpha"]
+strategy = "shuffled"
+"#,
+        )
+        .unwrap();
+        let err = cmd_validate(Some(&config))
+            .expect_err("a strategy outside the allowed names is a configuration error");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("shuffled")
+                && ["ordered", "rotate", "weighted", "cheapest", "fastest"]
+                    .iter()
+                    .all(|name| message.contains(name)),
+            "the validate error names what was written and what is allowed: {message}"
+        );
+
+        std::fs::write(
+            &pool,
+            r#"[pool]
+name = "both"
+members = ["alpha"]
+strategy = "weighted"
+
+[pool.weights]
+alpha = 3
+"#,
+        )
+        .unwrap();
+        cmd_validate(Some(&config)).expect("a named strategy with member weights validates");
     }
 }

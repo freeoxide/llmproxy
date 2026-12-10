@@ -5,8 +5,9 @@
 
 #![cfg(test)]
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,13 +19,15 @@ use axum::routing::post;
 use futures::StreamExt;
 use llm_proxy_adapters::{ClientWireFormat, ClientWireRequest};
 use llm_proxy_core::{
-    AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, PoolConfig,
-    ProviderAdapterConfig, ProviderConfig, ProviderRegistry, ProviderRouteKind,
-    ProviderRoutesConfig, RetryConfig, ServerConfig, UpstreamTimeoutsConfig,
+    AffinityConfig, AffinityConflictPolicy, AppConfig, AuthStyle, Counter, IdempotencyConfig,
+    ModelId, ModelPricing, PoolConfig, PoolStrategy, ProviderAdapterConfig, ProviderConfig,
+    ProviderRegistry, ProviderRouteKind, ProviderRoutesConfig, RetryConfig, ServerConfig,
+    UpstreamTimeoutsConfig,
 };
 use llm_proxy_engine::{
-    ClientDialect, CooldownStore, Cooldowns, Engine, EngineBuilder, EngineError, EngineRequest,
-    Guard, GuardDecision,
+    Admission, AdmissionClaim, AdmissionTicket, Affinity, AffinityTable, ClientDialect,
+    CooldownReason, CooldownStore, Cooldowns, Engine, EngineBuilder, EngineError, EngineRequest,
+    Guard, GuardDecision, MemoryCache, RestingCooldown,
 };
 use llm_proxy_protocol::core::{
     CoreContent, CoreEvent, CoreMessage, CoreRequest, CoreResponse, CoreRole, ModelRef,
@@ -34,6 +37,7 @@ use llm_proxy_storage::{
     AttemptCompleted, AttemptOutcome, EventBus, ProxyEvent, RecordingBus, RequestReceived,
     ResponseCompleted, ResponseFailed,
 };
+use rust_decimal::Decimal;
 use secrecy::SecretString;
 
 async fn spawn_upstream(app: Router) -> String {
@@ -269,8 +273,11 @@ fn test_config() -> AppConfig {
             endpoint_families: Default::default(),
             upstream_timeouts: Default::default(),
             bare_v1: Default::default(),
+            ollama: Default::default(),
+            tls: None,
             preflight: Default::default(),
             semantic_cache: Default::default(),
+            guardrails: Default::default(),
         },
         auth: Default::default(),
         storage: None,
@@ -341,6 +348,20 @@ fn member(name: &str, endpoint: String, api_keys: Option<Vec<&str>>) -> Provider
     }
 }
 
+/// [`member`] charging `input` and `output` millionths of a dollar per token,
+/// in and out, for the model the tests ask for.
+fn priced(mut provider: ProviderConfig, input: i64, output: i64) -> ProviderConfig {
+    provider.pricing.insert(
+        ModelId::new("claude-sonnet-4-6"),
+        ModelPricing {
+            input: Decimal::new(input, 6),
+            output: Decimal::new(output, 6),
+            ..ModelPricing::default()
+        },
+    );
+    provider
+}
+
 fn pool(
     name: &str,
     members: Vec<&str>,
@@ -350,10 +371,91 @@ fn pool(
     PoolConfig {
         name: name.to_owned(),
         members: members.into_iter().map(str::to_owned).collect(),
+        strategy: Default::default(),
+        weights: Default::default(),
         retry,
         affinity,
         health: Default::default(),
     }
+}
+
+/// [`pool`] routed by `strategy`, reading `weights` under `weighted`.
+fn routed(
+    name: &str,
+    members: &[&str],
+    strategy: PoolStrategy,
+    weights: &[(&str, u32)],
+    retry: RetryConfig,
+) -> PoolConfig {
+    let mut config = pool(name, members.to_vec(), retry, Default::default());
+    config.strategy = strategy;
+    config.weights = weights
+        .iter()
+        .map(|(member, weight)| ((*member).to_owned(), *weight))
+        .collect();
+    config
+}
+
+/// One attempt per member, then a `cooldown` after a transient failure.
+fn one_attempt(cooldown: Duration) -> RetryConfig {
+    RetryConfig {
+        max_attempts: 1,
+        backoff: Duration::from_millis(5),
+        cooldown,
+        total_timeout: Duration::ZERO,
+        hold: Duration::ZERO,
+    }
+}
+
+/// Members named and tagged `tags`; the one at each position fails its first
+/// `fail_first` calls there with a 500. Returns the members and the counter
+/// of calls each one took.
+async fn tagged_members(
+    tags: &[&'static str],
+    fail_first: &[u32],
+) -> (Vec<ProviderConfig>, Vec<Arc<std::sync::Mutex<u32>>>) {
+    let mut members = Vec::new();
+    let mut calls = Vec::new();
+    for (tag, fail_first) in tags.iter().zip(fail_first) {
+        let (router, calls_on_member) = upstream_tagged(tag, *fail_first);
+        members.push(member(tag, spawn_upstream(router).await, None));
+        calls.push(calls_on_member);
+    }
+    (members, calls)
+}
+
+fn call_counts(calls: &[Arc<std::sync::Mutex<u32>>]) -> Vec<u32> {
+    calls
+        .iter()
+        .map(|calls| *calls.lock().expect("call counter"))
+        .collect()
+}
+
+/// Who served each of `requests` sequential requests to `route`.
+async fn served_by(engine: &Engine, route: &str, requests: usize) -> Vec<String> {
+    let mut served = Vec::with_capacity(requests);
+    for _ in 0..requests {
+        let response = engine
+            .execute(engine_request(route, false))
+            .await
+            .expect("served");
+        served.push(response_text(&response));
+    }
+    served
+}
+
+/// Waits until `cooldowns` no longer holds `member` out.
+async fn await_cooldown(cooldowns: &CooldownStore, member: &str) {
+    for _ in 0..200 {
+        if cooldowns
+            .provider_available(member, time::OffsetDateTime::now_utc())
+            .await
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{member} is still cooling after two seconds");
 }
 
 fn ladder_retry() -> RetryConfig {
@@ -388,7 +490,48 @@ fn build_engine(
     build_engine_with(test_config(), providers, pools)
 }
 
-fn core_request(stream: bool) -> CoreRequest {
+/// [`build_engine`] on a cooldown store the test keeps, to read what cooled.
+fn build_engine_on(
+    providers: Vec<ProviderConfig>,
+    pools: Vec<PoolConfig>,
+    cooldowns: Arc<dyn Cooldowns>,
+) -> (Engine, Arc<RecordingBus>) {
+    let registry = ProviderRegistry::from_parts(providers, pools).expect("registry with pools");
+    let bus = Arc::new(RecordingBus::new());
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .cooldowns(cooldowns)
+        .event_bus(Arc::<RecordingBus>::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+    (engine, bus)
+}
+
+/// [`build_engine`] with `cache` behind the pool's answers and the
+/// idempotency store on, so a request can be served as a copy of another.
+fn build_engine_caching(
+    providers: Vec<ProviderConfig>,
+    pools: Vec<PoolConfig>,
+    cache: MemoryCache,
+) -> (Engine, Arc<RecordingBus>) {
+    let registry = ProviderRegistry::from_parts(providers, pools).expect("registry with pools");
+    let bus = Arc::new(RecordingBus::new());
+    let mut config = test_config();
+    config.server.idempotency = IdempotencyConfig {
+        enabled: true,
+        ttl: Duration::from_secs(3600),
+        max_entries: 1024,
+    };
+    let engine = EngineBuilder::new(config)
+        .providers(Arc::new(registry))
+        .cache(Arc::new(cache))
+        .event_bus(Arc::<RecordingBus>::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+    (engine, bus)
+}
+
+fn core_request(stream: bool, text: &str) -> CoreRequest {
     CoreRequest {
         model: ModelRef {
             requested: "claude-sonnet-4-6".to_owned(),
@@ -397,7 +540,7 @@ fn core_request(stream: bool) -> CoreRequest {
         messages: vec![CoreMessage {
             role: CoreRole::User,
             content: vec![CoreContent::Text {
-                text: "hello".to_owned(),
+                text: text.to_owned(),
                 cache: None,
             }],
         }],
@@ -416,7 +559,7 @@ fn engine_request(route: &str, stream: bool) -> EngineRequest {
         route,
         ProviderRouteKind::Messages,
         ClientDialect::Anthropic,
-        core_request(stream),
+        core_request(stream, "hello"),
         llm_proxy_engine::InboundRequest {
             auth: None,
             headers: Default::default(),
@@ -430,6 +573,31 @@ fn engine_request(route: &str, stream: bool) -> EngineRequest {
     .with_body_hash("hash")
 }
 
+/// A request to `route` that says `prompt`, and carries `key` as its
+/// `Idempotency-Key` when set. The prompt is the request's body digest too,
+/// so two requests saying the same thing share a cache entry or a flight.
+fn saying(route: &str, prompt: &str, key: Option<&str>, stream: bool) -> EngineRequest {
+    let mut headers = std::collections::HashMap::new();
+    if let Some(key) = key {
+        headers.insert("idempotency-key".to_owned(), key.to_owned());
+    }
+    EngineRequest::new(
+        route,
+        ProviderRouteKind::Messages,
+        ClientDialect::Anthropic,
+        core_request(stream, prompt),
+        llm_proxy_engine::InboundRequest {
+            auth: None,
+            headers,
+            wire: ClientWireRequest::new(
+                ClientWireFormat::AnthropicMessages,
+                serde_json::json!({}),
+            ),
+        },
+    )
+    .with_body_hash(prompt)
+}
+
 fn attempts(bus: &RecordingBus) -> Vec<AttemptCompleted> {
     bus.snapshot()
         .into_iter()
@@ -438,6 +606,15 @@ fn attempts(bus: &RecordingBus) -> Vec<AttemptCompleted> {
             _ => None,
         })
         .collect()
+}
+
+/// How many requests `bus` records as served without an upstream call of
+/// their own: a cache hit, a replay or a join.
+fn served_copies(bus: &RecordingBus) -> usize {
+    bus.snapshot()
+        .into_iter()
+        .filter(|event| matches!(event, ProxyEvent::ResponseCompleted(row) if row.cache_hit))
+        .count()
 }
 
 #[tokio::test]
@@ -1403,6 +1580,7 @@ async fn sticky_affinity_pins_a_session_to_the_member_that_served_it() {
             AffinityConfig {
                 sticky: true,
                 on_conflict: AffinityConflictPolicy::Strip,
+                ..Default::default()
             },
         )],
     );
@@ -1498,6 +1676,7 @@ async fn refuse_policy_fails_the_switch_instead_of_serving_elsewhere() {
             AffinityConfig {
                 sticky: true,
                 on_conflict: AffinityConflictPolicy::Refuse,
+                ..Default::default()
             },
         )],
     );
@@ -1549,6 +1728,7 @@ async fn refuse_policy_holds_when_the_pinned_member_is_already_cooling() {
             AffinityConfig {
                 sticky: true,
                 on_conflict: AffinityConflictPolicy::Refuse,
+                ..Default::default()
             },
         )],
     );
@@ -1713,6 +1893,149 @@ async fn a_rejected_key_cools_the_key_not_the_member() {
     assert_eq!(rows[2].credential_id.as_deref(), Some("key-1"));
 }
 
+/// What rests for `member` at `cooldowns`: each resting credential's id and
+/// reason, or the member's own entry with no credential.
+async fn resting_for(
+    cooldowns: &CooldownStore,
+    member: &str,
+) -> Vec<(Option<String>, Option<CooldownReason>)> {
+    cooldowns
+        .resting(time::OffsetDateTime::now_utc())
+        .await
+        .into_iter()
+        .filter(|entry| entry.provider == member)
+        .map(|entry| (entry.credential_id, entry.reason))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_throttled_member_rests_as_rate_limited_and_a_faulty_one_as_an_upstream_error() {
+    let cooldowns = Arc::new(CooldownStore::new());
+    let long = one_attempt(Duration::from_secs(30));
+
+    let limited = spawn_upstream(throttled_upstream_with_retry_after("2")).await;
+    let spare = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let (engine, _) = build_engine_on(
+        vec![
+            member("limited", limited, None),
+            member("spare", spare, None),
+        ],
+        vec![pool(
+            "throttled",
+            vec!["limited", "spare"],
+            long.clone(),
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+    engine
+        .execute(engine_request("throttled", false))
+        .await
+        .expect("the spare serves");
+    assert_eq!(
+        resting_for(&cooldowns, "limited").await,
+        vec![(None, Some(CooldownReason::RateLimited))],
+        "a 429 rests its member as rate-limited"
+    );
+    assert!(
+        resting_for(&cooldowns, "spare").await.is_empty(),
+        "the member that served rests nothing"
+    );
+
+    let broken = spawn_upstream(upstream_json(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        r#"{"type":"error","error":{"type":"api_error","message":"boom"}}"#,
+    ))
+    .await;
+    let standby = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let (engine, _) = build_engine_on(
+        vec![
+            member("broken", broken, None),
+            member("standby", standby, None),
+        ],
+        vec![pool(
+            "faulty",
+            vec!["broken", "standby"],
+            long,
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+    engine
+        .execute(engine_request("faulty", false))
+        .await
+        .expect("the standby serves");
+    assert_eq!(
+        resting_for(&cooldowns, "broken").await,
+        vec![(None, Some(CooldownReason::UpstreamError))],
+        "a 500 rests its member as an upstream error"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_key_rests_as_auth_rejected_while_its_member_keeps_serving() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let upstream = spawn_upstream(upstream_key_check("good-key", Arc::clone(&seen))).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, _) = build_engine_on(
+        vec![member("keys", upstream, Some(vec!["good-key"]))],
+        vec![pool(
+            "keyed",
+            vec!["keys"],
+            RetryConfig {
+                max_attempts: 3,
+                backoff: Duration::from_millis(5),
+                cooldown: Duration::from_secs(30),
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+    engine
+        .execute(engine_request("keyed", false))
+        .await
+        .expect("the working key serves");
+    assert_eq!(
+        resting_for(&cooldowns, "keys").await,
+        vec![(Some("key-0".to_owned()), Some(CooldownReason::AuthRejected))],
+        "only the rejected key rests, as auth-rejected: its member still has a key"
+    );
+}
+
+#[tokio::test]
+async fn a_client_fault_rests_nothing() {
+    let (router, _calls) = upstream_tagged_failing_with("faulty", 1, StatusCode::BAD_REQUEST);
+    let faulty = spawn_upstream(router).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, _) = build_engine_on(
+        vec![member("faulty", faulty, None)],
+        vec![pool(
+            "blamed",
+            vec!["faulty"],
+            one_attempt(Duration::from_secs(30)),
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+    let error = engine
+        .execute(engine_request("blamed", false))
+        .await
+        .expect_err("a 400 is terminal");
+    assert!(
+        matches!(error, EngineError::Upstream { status: 400, .. }),
+        "got {error:?}"
+    );
+    assert!(
+        cooldowns
+            .resting(time::OffsetDateTime::now_utc())
+            .await
+            .is_empty(),
+        "a request's own fault rests neither the member nor a key"
+    );
+}
+
 fn strict_pool() -> PoolConfig {
     pool(
         "strict",
@@ -1727,12 +2050,42 @@ fn strict_pool() -> PoolConfig {
         AffinityConfig {
             sticky: true,
             on_conflict: AffinityConflictPolicy::Refuse,
+            ..Default::default()
         },
     )
 }
 
 fn with_session(route: &str, session: &str) -> EngineRequest {
     let mut request = engine_request(route, false);
+    request
+        .inbound
+        .headers
+        .insert("x-claude-code-session-id".to_owned(), session.to_owned());
+    request
+}
+
+/// A request to `route` that carries `session` and says `prompt`, in its
+/// body too, which [`upstream_by_prompt`] reads.
+fn session_saying(route: &str, prompt: &str, session: &str, stream: bool) -> EngineRequest {
+    let mut request = EngineRequest::new(
+        route,
+        ProviderRouteKind::Messages,
+        ClientDialect::Anthropic,
+        core_request(stream, prompt),
+        llm_proxy_engine::InboundRequest {
+            auth: None,
+            headers: Default::default(),
+            wire: ClientWireRequest::new(
+                ClientWireFormat::AnthropicMessages,
+                serde_json::json!({
+                    "stream": stream,
+                    "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}]}],
+                }),
+            ),
+        },
+    )
+    .with_request_id("req-plan04")
+    .with_body_hash("hash");
     request
         .inbound
         .headers
@@ -1794,6 +2147,7 @@ async fn a_non_sticky_pool_does_not_pin_the_session() {
                 AffinityConfig {
                     sticky: false,
                     on_conflict: AffinityConflictPolicy::Strip,
+                    ..Default::default()
                 },
             ),
             strict_pool(),
@@ -1977,6 +2331,8 @@ async fn the_health_probe_clears_a_members_cooldown_when_it_recovers() {
         vec![PoolConfig {
             name: "probing".to_owned(),
             members: vec!["probed".to_owned(), "spare".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: RetryConfig {
                 max_attempts: 1,
                 backoff: Duration::from_millis(5),
@@ -2043,6 +2399,8 @@ async fn without_a_probe_a_cooled_member_stays_cooled_after_the_upstream_recover
         vec![PoolConfig {
             name: "probing".to_owned(),
             members: vec!["probed".to_owned(), "spare".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
             retry: RetryConfig {
                 max_attempts: 1,
                 backoff: Duration::from_millis(5),
@@ -2118,6 +2476,2641 @@ fn probed_upstream(calls: Arc<AtomicU32>) -> Router {
 
 const PROBED_OK_BODY: &str = r#"{"id":"msg_p","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}"#;
 const SPARE_OK_BODY: &str = r#"{"id":"msg_s","type":"message","role":"assistant","content":[{"type":"text","text":"spare"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":1}}"#;
+
+/// A 429 whose error object says its quota is back in a few seconds: the
+/// body alone, no reset header.
+const SPENT_FOR_30S: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":30}}"#;
+const SPENT_FOR_3S: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":3}}"#;
+const SPENT_FOR_1S: &str = r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":1}}"#;
+
+/// Spent words that name no time.
+const HIT_LIMIT_NO_TIME: &str = r#"{"type":"error","error":{"type":"rate_limit_error","message":"You've hit your usage limit"}}"#;
+
+/// A 429 carrying `body` and, when given, `Retry-After: retry_after`.
+fn upstream_429_with(body: &'static str, retry_after: Option<&'static str>) -> Router {
+    Router::new().route(
+        "/{*path}",
+        post(move || async move {
+            let mut response = (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::CONTENT_TYPE, "application/json")],
+                body,
+            )
+                .into_response();
+            if let Some(retry_after) = retry_after {
+                response.headers_mut().insert(
+                    header::RETRY_AFTER,
+                    axum::http::HeaderValue::from_static(retry_after),
+                );
+            }
+            response
+        }),
+    )
+}
+
+/// An upstream whose first call is refused by a spent quota: a 429 whose
+/// error object names a reset `seconds_ahead` away (`resets_at`), with no
+/// reset header. Every later call is served by a body naming `tag`.
+fn upstream_spent_once(seconds_ahead: i64, tag: &'static str) -> Router {
+    let calls = Arc::new(std::sync::Mutex::new(0u32));
+    Router::new().route(
+        "/{*path}",
+        post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                let first = {
+                    let mut calls = calls.lock().expect("calls");
+                    *calls += 1;
+                    *calls == 1
+                };
+                if !first {
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        tagged_ok_body(tag),
+                    );
+                }
+                let resets_at = time::OffsetDateTime::now_utc().unix_timestamp() + seconds_ahead;
+                let body = format!(
+                    r#"{{"error":{{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_at":{resets_at}}}}}"#
+                );
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        }),
+    )
+}
+
+/// An upstream whose `spent_key` has spent its quota (a 429 whose body says
+/// so) while its other keys serve; every key seen is recorded.
+fn upstream_key_spent(spent_key: &'static str, seen: Arc<std::sync::Mutex<Vec<String>>>) -> Router {
+    Router::new().route(
+        "/{*path}",
+        post(move |headers: axum::http::HeaderMap| async move {
+            let got = headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            seen.lock().expect("seen lock").push(got.clone());
+            if got == spent_key {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    SPENT_FOR_30S.to_owned(),
+                )
+            } else {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    ANTHROPIC_OK_BODY.to_owned(),
+                )
+            }
+        }),
+    )
+}
+
+/// How much longer `member` stays out of the pool at `cooldowns`.
+async fn remaining(cooldowns: &CooldownStore, member: &str) -> Option<Duration> {
+    cooldowns
+        .provider_remaining(member, time::OffsetDateTime::now_utc())
+        .await
+}
+
+fn quota_pool() -> PoolConfig {
+    pool(
+        "quota",
+        vec!["spent", "spare"],
+        ladder_retry(),
+        Default::default(),
+    )
+}
+
+#[tokio::test]
+async fn a_body_named_reset_fails_over_at_once_and_cools_the_member_until_it() {
+    let spent = spawn_upstream(upstream_spent_once(3, "spent")).await;
+    let spare = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, bus) = build_engine_on(
+        vec![member("spent", spent, None), member("spare", spare, None)],
+        vec![quota_pool()],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    let first = engine
+        .execute(engine_request("quota", false))
+        .await
+        .expect("the pool fails over past the spent member");
+    assert_eq!(first.core.usage.input_tokens, 2, "the spare served it");
+
+    // max_attempts is 2: a plain 429 is retried on the same member first.
+    let rows = attempts(&bus);
+    assert_eq!(
+        rows.len(),
+        2,
+        "one attempt on the spent member, then the spare: {rows:?}"
+    );
+    assert_eq!(rows[0].provider, "spent");
+    assert_eq!(rows[0].outcome, AttemptOutcome::Failed);
+    assert_eq!(rows[0].http_status, Some(429));
+    assert_eq!(rows[1].provider, "spare");
+    assert_eq!(rows[1].outcome, AttemptOutcome::Succeeded);
+
+    // The body's reset sets the cooldown, not the configured 50ms. `resets_at`
+    // is a whole second, so the wait falls up to a second short of 3s.
+    let left = remaining(&cooldowns, "spent")
+        .await
+        .expect("the spent member is cooling");
+    assert!(
+        left > Duration::from_millis(1500) && left <= Duration::from_secs(3),
+        "cooled for {left:?}"
+    );
+    // A spent quota is a throttle to the store: it rests until the reset
+    // the body named, under the reason of its 429.
+    assert_eq!(
+        resting_for(&cooldowns, "spent").await,
+        vec![(None, Some(CooldownReason::RateLimited))]
+    );
+    assert!(
+        remaining(&cooldowns, "spare").await.is_none(),
+        "the member that served is not cooling"
+    );
+
+    // Before the reset the spare still serves, and spent is not asked.
+    let before = engine
+        .execute(engine_request("quota", false))
+        .await
+        .expect("served");
+    assert_eq!(before.core.usage.input_tokens, 2);
+    assert_eq!(attempts(&bus).len(), 3);
+
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    let after = engine
+        .execute(engine_request("quota", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&after),
+        "from-spent",
+        "once the reset has passed the member is asked again"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_429_with_a_body_named_reset_fails_over_before_commit() {
+    let spent = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let spare = spawn_upstream(upstream_ok_stream()).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, bus) = build_engine_on(
+        vec![member("spent", spent, None), member("spare", spare, None)],
+        vec![quota_pool()],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    let started = std::time::Instant::now();
+    let stream = engine
+        .execute_stream(engine_request("quota", true))
+        .await
+        .expect("the spare's stream commits");
+    let mut tail = stream.tail;
+    while tail.next().await.is_some() {}
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the ladder did not wait for the reset"
+    );
+
+    let rows = attempts(&bus);
+    assert_eq!(
+        rows.len(),
+        2,
+        "one attempt on the spent member, then the spare: {rows:?}"
+    );
+    assert_eq!(rows[0].provider, "spent");
+    assert_eq!(rows[0].outcome, AttemptOutcome::Failed);
+    assert_eq!(rows[0].http_status, Some(429));
+    assert_eq!(rows[1].provider, "spare");
+    assert_eq!(rows[1].outcome, AttemptOutcome::Streaming);
+    assert!(
+        remaining(&cooldowns, "spent")
+            .await
+            .is_some_and(|left| left > Duration::from_secs(1)),
+        "the spent member cools until its reset"
+    );
+}
+
+#[tokio::test]
+async fn a_body_named_reset_moves_to_the_next_key_without_waiting() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let upstream = spawn_upstream(upstream_key_spent("base-key", Arc::clone(&seen))).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, bus) = build_engine_on(
+        vec![member("keys", upstream, Some(vec!["extra-key"]))],
+        vec![pool("keyed", vec!["keys"], key_retry(), Default::default())],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    let started = std::time::Instant::now();
+    let first = engine
+        .execute(engine_request("keyed", false))
+        .await
+        .expect("the member's other key serves");
+    let elapsed = started.elapsed();
+    assert_eq!(first.core.usage.input_tokens, 10);
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "the next key is tried after the configured backoff, not at once: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the ladder moved to the next key instead of waiting out the reset"
+    );
+    assert_eq!(
+        seen.lock().expect("seen lock").clone(),
+        vec!["base-key".to_owned(), "extra-key".to_owned()],
+        "the spent key once, then the next one"
+    );
+    let rows = attempts(&bus);
+    assert_eq!(rows.len(), 2, "two attempts, both on the member");
+    assert!(rows.iter().all(|row| row.provider == "keys"));
+    assert_eq!(rows[0].credential_id.as_deref(), Some("key-0"));
+    assert_eq!(rows[0].outcome, AttemptOutcome::Failed);
+    assert_eq!(rows[1].credential_id.as_deref(), Some("key-1"));
+    assert_eq!(rows[1].outcome, AttemptOutcome::Succeeded);
+    assert_eq!(
+        cooldowns
+            .cooling_credentials("keys", time::OffsetDateTime::now_utc())
+            .await,
+        vec!["key-0".to_owned()],
+        "only the spent key cools"
+    );
+    assert!(
+        remaining(&cooldowns, "keys").await.is_none(),
+        "a member with a key to serve does not cool"
+    );
+
+    // The next request goes straight to the key that can serve.
+    let second = engine
+        .execute(engine_request("keyed", false))
+        .await
+        .expect("served");
+    assert_eq!(second.core.usage.input_tokens, 10);
+    assert_eq!(
+        seen.lock().expect("seen lock").clone(),
+        vec![
+            "base-key".to_owned(),
+            "extra-key".to_owned(),
+            "extra-key".to_owned()
+        ],
+        "a spent key is not asked again while it cools"
+    );
+}
+
+#[tokio::test]
+async fn a_direct_route_with_a_body_named_reset_makes_one_call_and_advises_the_client() {
+    let solo = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let mut provider = member("solo", solo, None);
+    provider.retry = Some(ladder_retry());
+    let (engine, bus) = build_engine(vec![provider], vec![]);
+
+    let started = std::time::Instant::now();
+    let error = engine
+        .execute(engine_request("solo", false))
+        .await
+        .expect_err("the spent 429 surfaces to the client");
+    assert!(
+        matches!(error, EngineError::Upstream { status: 429, .. }),
+        "one call, answered with the upstream's own 429: {error:?}"
+    );
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(30)));
+    assert_eq!(
+        attempts(&bus).len(),
+        1,
+        "a retry would only meet the same spent quota"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the ladder did not sleep the reset"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_429_with_a_body_named_reset_on_a_direct_route_advises_the_client() {
+    let solo = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let mut provider = member("solo", solo, None);
+    provider.retry = Some(ladder_retry());
+    let (engine, bus) = build_engine(vec![provider], vec![]);
+
+    let error = engine
+        .execute_stream(engine_request("solo", true))
+        .await
+        .expect_err("nothing was committed, so the spent 429 surfaces");
+    assert!(
+        matches!(error, EngineError::Upstream { status: 429, .. }),
+        "one call, answered with the upstream's own 429: {error:?}"
+    );
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(30)));
+    assert_eq!(attempts(&bus).len(), 1);
+}
+
+#[tokio::test]
+async fn the_longer_of_a_header_advice_and_a_body_reset_sets_the_cooldown() {
+    for (retry_after, body) in [("1", SPENT_FOR_3S), ("3", SPENT_FOR_1S)] {
+        let limited = spawn_upstream(upstream_429_with(body, Some(retry_after))).await;
+        let spare = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+        let cooldowns = Arc::new(CooldownStore::new());
+        let (engine, bus) = build_engine_on(
+            vec![
+                member("limited", limited, None),
+                member("spare", spare, None),
+            ],
+            vec![pool(
+                "quota",
+                vec!["limited", "spare"],
+                ladder_retry(),
+                Default::default(),
+            )],
+            Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+        );
+
+        let started = std::time::Instant::now();
+        let response = engine
+            .execute(engine_request("quota", false))
+            .await
+            .expect("the spare serves");
+        assert_eq!(response.core.usage.input_tokens, 2);
+        assert_eq!(
+            attempts(&bus).len(),
+            2,
+            "Retry-After: {retry_after}: the limited member is not retried"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Retry-After: {retry_after} was not slept beside the body's reset"
+        );
+        let left = remaining(&cooldowns, "limited")
+            .await
+            .unwrap_or(Duration::ZERO);
+        assert!(
+            left > Duration::from_secs(2) && left <= Duration::from_secs(3),
+            "Retry-After: {retry_after} with a body reset cooled for {left:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn spent_words_with_no_time_stay_a_plain_transient_429() {
+    let limited = spawn_upstream(upstream_429_with(HIT_LIMIT_NO_TIME, None)).await;
+    let spare = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, bus) = build_engine_on(
+        vec![
+            member("limited", limited, None),
+            member("spare", spare, None),
+        ],
+        vec![pool(
+            "quota",
+            vec!["limited", "spare"],
+            ladder_retry(),
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    let response = engine
+        .execute(engine_request("quota", false))
+        .await
+        .expect("the spare serves");
+    assert_eq!(response.core.usage.input_tokens, 2);
+    let rows = attempts(&bus);
+    assert_eq!(
+        rows.len(),
+        3,
+        "a 429 that names no reset is retried on its member before the failover: {rows:?}"
+    );
+    assert!(rows[..2].iter().all(|row| row.provider == "limited"));
+    assert!(
+        remaining(&cooldowns, "limited")
+            .await
+            .is_none_or(|left| left <= Duration::from_millis(100)),
+        "the configured 50ms cooldown applies, not a quota's"
+    );
+
+    // The configured cooldown passed: the member is back in rotation.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    engine
+        .execute(engine_request("quota", false))
+        .await
+        .expect("served");
+    let rows = attempts(&bus);
+    assert_eq!(rows.len(), 6, "{rows:?}");
+    assert_eq!(rows[3].provider, "limited");
+}
+
+/// A retry ladder whose backoff is long enough to be seen on a clock.
+fn key_retry() -> RetryConfig {
+    RetryConfig {
+        max_attempts: 2,
+        backoff: Duration::from_millis(300),
+        cooldown: Duration::from_millis(50),
+        total_timeout: Duration::ZERO,
+        hold: Duration::ZERO,
+    }
+}
+
+/// [`upstream_key_spent`] for streams: the spent key's 429, or an SSE
+/// stream.
+fn upstream_key_spent_stream(
+    spent_key: &'static str,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+) -> Router {
+    Router::new().route(
+        "/{*path}",
+        post(move |headers: axum::http::HeaderMap| async move {
+            let got = headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            seen.lock().expect("seen lock").push(got.clone());
+            if got == spent_key {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    SPENT_FOR_30S.to_owned(),
+                )
+                    .into_response();
+            }
+            let events = vec![
+                Event::default()
+                    .event("message_start")
+                    .data(r#"{"type":"message_start","message":{"id":"msg_k","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}}"#),
+                Event::default()
+                    .event("message_stop")
+                    .data(r#"{"type":"message_stop"}"#),
+            ];
+            let stream =
+                futures::stream::iter(events.into_iter().map(Ok::<_, std::convert::Infallible>));
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Sse::new(stream).into_response(),
+            )
+                .into_response()
+        }),
+    )
+}
+
+/// Reads a committed stream to its end.
+async fn drain(stream: llm_proxy_engine::EngineStream) {
+    let mut tail = stream.tail;
+    while tail.next().await.is_some() {}
+}
+
+#[tokio::test]
+async fn a_stream_429_with_a_body_named_reset_moves_to_the_next_key() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let upstream = spawn_upstream(upstream_key_spent_stream("base-key", Arc::clone(&seen))).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, bus) = build_engine_on(
+        vec![member("keys", upstream, Some(vec!["extra-key"]))],
+        vec![pool("keyed", vec!["keys"], key_retry(), Default::default())],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    let started = std::time::Instant::now();
+    let stream = engine
+        .execute_stream(engine_request("keyed", true))
+        .await
+        .expect("the member's next key serves the stream");
+    let committed = started.elapsed();
+    drain(stream).await;
+    assert!(
+        committed >= Duration::from_millis(300),
+        "the next key is tried after the configured backoff, not at once: {committed:?}"
+    );
+    assert!(
+        committed < Duration::from_secs(5),
+        "the ladder moved to the next key instead of waiting out the reset"
+    );
+    assert_eq!(
+        seen.lock().expect("seen lock").clone(),
+        vec!["base-key".to_owned(), "extra-key".to_owned()],
+        "the spent key once, then the next one"
+    );
+    let rows = attempts(&bus);
+    assert_eq!(rows.len(), 2, "two attempts, both on the member: {rows:?}");
+    assert_eq!(rows[0].provider, "keys");
+    assert_eq!(rows[0].credential_id.as_deref(), Some("key-0"));
+    assert_eq!(rows[0].outcome, AttemptOutcome::Failed);
+    assert_eq!(rows[0].http_status, Some(429));
+    assert_eq!(rows[1].provider, "keys");
+    assert_eq!(rows[1].credential_id.as_deref(), Some("key-1"));
+    assert_eq!(rows[1].outcome, AttemptOutcome::Streaming);
+    assert_eq!(
+        cooldowns
+            .cooling_credentials("keys", time::OffsetDateTime::now_utc())
+            .await,
+        vec!["key-0".to_owned()],
+        "only the spent key cools"
+    );
+
+    // The next stream goes straight to the key that can serve.
+    drain(
+        engine
+            .execute_stream(engine_request("keyed", true))
+            .await
+            .expect("served"),
+    )
+    .await;
+    assert_eq!(
+        seen.lock().expect("seen lock").clone(),
+        vec![
+            "base-key".to_owned(),
+            "extra-key".to_owned(),
+            "extra-key".to_owned()
+        ],
+        "a spent key is not asked again while it cools"
+    );
+}
+
+#[tokio::test]
+async fn a_pool_whose_members_are_all_spent_answers_as_an_exhausted_ladder() {
+    let first = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let second = spawn_upstream(upstream_429_with(SPENT_FOR_3S, None)).await;
+    let (engine, bus) = build_engine(
+        vec![member("first", first, None), member("second", second, None)],
+        vec![pool(
+            "spent",
+            vec!["first", "second"],
+            ladder_retry(),
+            Default::default(),
+        )],
+    );
+
+    let error = engine
+        .execute(engine_request("spent", false))
+        .await
+        .expect_err("no member has anything to serve");
+    let EngineError::RetryExhausted {
+        attempts: calls,
+        last,
+        retry_after,
+    } = &error
+    else {
+        panic!("a pool that walked its members is an exhausted ladder, got {error:?}");
+    };
+    assert_eq!(
+        *calls, 2,
+        "one call per member: a spent member is not retried"
+    );
+    assert!(matches!(
+        last.as_ref(),
+        EngineError::Upstream { status: 429, .. }
+    ));
+    assert_eq!(
+        *retry_after,
+        Some(Duration::from_secs(3)),
+        "the last member's reset is the advice"
+    );
+    assert_eq!(error.status_code(), 429);
+    assert!(
+        !error.should_retry(),
+        "as for a pool exhausted by header-advised 429s"
+    );
+    assert_eq!(attempts(&bus).len(), 2);
+}
+
+#[tokio::test]
+async fn a_stream_from_a_pool_whose_members_are_all_spent_answers_as_an_exhausted_ladder() {
+    let first = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let second = spawn_upstream(upstream_429_with(SPENT_FOR_3S, None)).await;
+    let (engine, bus) = build_engine(
+        vec![member("first", first, None), member("second", second, None)],
+        vec![pool(
+            "spent",
+            vec!["first", "second"],
+            ladder_retry(),
+            Default::default(),
+        )],
+    );
+
+    let error = engine
+        .execute_stream(engine_request("spent", true))
+        .await
+        .expect_err("nothing was committed and no member has anything to serve");
+    let EngineError::RetryExhausted {
+        attempts: calls,
+        last,
+        ..
+    } = &error
+    else {
+        panic!("a pool that walked its members is an exhausted ladder, got {error:?}");
+    };
+    assert_eq!(*calls, 2, "one call per member");
+    assert!(matches!(
+        last.as_ref(),
+        EngineError::Upstream { status: 429, .. }
+    ));
+    assert!(!error.should_retry());
+    assert_eq!(attempts(&bus).len(), 2);
+}
+
+#[tokio::test]
+async fn a_spent_last_member_ends_a_pool_like_any_other_last_failure() {
+    let down = spawn_upstream(upstream_json(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        r#"{"error":"down"}"#,
+    ))
+    .await;
+    let spent = spawn_upstream(upstream_429_with(SPENT_FOR_30S, None)).await;
+    let (engine, bus) = build_engine(
+        vec![member("down", down, None), member("spent", spent, None)],
+        vec![pool(
+            "mixed",
+            vec!["down", "spent"],
+            ladder_retry(),
+            Default::default(),
+        )],
+    );
+
+    let error = engine
+        .execute(engine_request("mixed", false))
+        .await
+        .expect_err("no member serves");
+    let EngineError::RetryExhausted {
+        attempts: calls,
+        last,
+        ..
+    } = &error
+    else {
+        panic!("the pool's ladder ran out, got {error:?}");
+    };
+    assert_eq!(
+        *calls, 3,
+        "two on the member that failed transiently, one on the spent one"
+    );
+    assert!(matches!(
+        last.as_ref(),
+        EngineError::Upstream { status: 429, .. }
+    ));
+    assert_eq!(error.retry_after(), Some(Duration::from_secs(30)));
+    let rows = attempts(&bus);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2].provider, "spent");
+    assert_eq!(rows[2].http_status, Some(429));
+}
+
+/// How many of `served` each answer appears in.
+fn tally(served: &[String]) -> HashMap<&str, usize> {
+    let mut tally = HashMap::new();
+    for answer in served {
+        *tally.entry(answer.as_str()).or_default() += 1;
+    }
+    tally
+}
+
+/// Who served each of `requests` sequential requests to `route`, as counted
+/// by the text of the answer.
+async fn served_counts(engine: &Engine, route: &str, requests: usize) -> HashMap<String, usize> {
+    let served = served_by(engine, route, requests).await;
+    tally(&served)
+        .into_iter()
+        .map(|(answer, count)| (answer.to_owned(), count))
+        .collect()
+}
+
+#[tokio::test]
+async fn rotate_spreads_requests_evenly_over_healthy_members() {
+    let (members, _) = tagged_members(&["a", "b", "c"], &[0, 0, 0]).await;
+    let (engine, _) = build_engine(
+        members,
+        vec![routed(
+            "turn",
+            &["a", "b", "c"],
+            PoolStrategy::Rotate,
+            &[],
+            one_attempt(Duration::from_secs(30)),
+        )],
+    );
+
+    let served = served_counts(&engine, "turn", 90).await;
+    assert_eq!(
+        served,
+        HashMap::from([
+            ("from-a".to_owned(), 30),
+            ("from-b".to_owned(), 30),
+            ("from-c".to_owned(), 30)
+        ]),
+        "ninety requests, thirty per member"
+    );
+}
+
+#[tokio::test]
+async fn weighted_follows_the_member_weights() {
+    let (members, _) = tagged_members(&["a", "b"], &[0, 0]).await;
+    let (engine, _) = build_engine(
+        members,
+        vec![routed(
+            "shares",
+            &["a", "b"],
+            PoolStrategy::Weighted,
+            &[("a", 3), ("b", 1)],
+            one_attempt(Duration::from_secs(30)),
+        )],
+    );
+
+    let served = served_counts(&engine, "shares", 40).await;
+    assert_eq!(
+        served,
+        HashMap::from([("from-a".to_owned(), 30), ("from-b".to_owned(), 10)]),
+        "a member weighing 3 takes three requests for every one of the member weighing 1"
+    );
+}
+
+#[tokio::test]
+async fn a_cooling_member_is_skipped_under_every_strategy() {
+    // a fails its first call; b and c always serve. Under `weighted` a and b
+    // weigh 3 and c 1, so the first pick is still a; `cheapest` and
+    // `fastest`, with no price and no sample to go by, start on a as
+    // `ordered` does.
+    for (strategy, weights) in [
+        (PoolStrategy::Ordered, vec![]),
+        (PoolStrategy::Rotate, vec![]),
+        (PoolStrategy::Weighted, vec![("a", 3), ("b", 3), ("c", 1)]),
+        (PoolStrategy::Cheapest, vec![]),
+        (PoolStrategy::Fastest, vec![]),
+    ] {
+        let (members, calls) = tagged_members(&["a", "b", "c"], &[1, 0, 0]).await;
+        let cooldowns = Arc::new(CooldownStore::new());
+        let pool = routed(
+            "cooling",
+            &["a", "b", "c"],
+            strategy,
+            &weights,
+            one_attempt(Duration::from_millis(300)),
+        );
+        let (engine, _) = build_engine_on(
+            members,
+            vec![pool],
+            Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+        );
+
+        let served = served_by(&engine, "cooling", 6).await;
+        assert_eq!(
+            served.first().map(String::as_str),
+            Some("from-b"),
+            "{strategy:?}: the request that met a's 500 is served by the next member"
+        );
+        assert_eq!(
+            call_counts(&calls)[0],
+            1,
+            "{strategy:?}: a takes no request while it cools down"
+        );
+        assert!(
+            !cooldowns
+                .provider_available("a", time::OffsetDateTime::now_utc())
+                .await,
+            "the later requests ran inside a's cooldown"
+        );
+
+        await_cooldown(&cooldowns, "a").await;
+        served_by(&engine, "cooling", 12).await;
+        assert!(
+            call_counts(&calls)[0] >= 2,
+            "{strategy:?}: a serves again once its cooldown has passed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn weighted_keeps_to_the_weights_while_a_member_cools() {
+    // a fails its first call and weighs what b does; c weighs 1.
+    let (members, calls) = tagged_members(&["a", "b", "c"], &[1, 0, 0]).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let pool = routed(
+        "cooling",
+        &["a", "b", "c"],
+        PoolStrategy::Weighted,
+        &[("a", 3), ("b", 3), ("c", 1)],
+        one_attempt(Duration::from_millis(300)),
+    );
+    let (engine, _) = build_engine_on(
+        members,
+        vec![pool],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    // a's 500 meets the pool's first request and b serves it; the four after
+    // it run inside a's cooldown.
+    let served = served_by(&engine, "cooling", 5).await;
+    assert_eq!(
+        served.first().map(String::as_str),
+        Some("from-b"),
+        "the request that met a's 500 fails over"
+    );
+    assert_eq!(
+        tally(&served[1..]),
+        HashMap::from([("from-b", 3), ("from-c", 1)]),
+        "while a cools, b and c share the requests by their own weights"
+    );
+    assert_eq!(
+        call_counts(&calls)[0],
+        1,
+        "a takes no request while it cools down"
+    );
+    assert!(
+        !cooldowns
+            .provider_available("a", time::OffsetDateTime::now_utc())
+            .await,
+        "the later requests ran inside a's cooldown"
+    );
+
+    await_cooldown(&cooldowns, "a").await;
+    let back = served_by(&engine, "cooling", 7).await;
+    assert_eq!(
+        tally(&back),
+        HashMap::from([("from-a", 3), ("from-b", 3), ("from-c", 1)]),
+        "a takes its share again as soon as it is back"
+    );
+}
+
+#[tokio::test]
+async fn failover_works_under_every_strategy() {
+    // alpha and beta fail their first call; spare always serves. One attempt
+    // per member, so every failure is a failover to the next in the order.
+    // Under `rotate` and `weighted` the turn also reaches beta, behind
+    // spare; `ordered` starts on spare once alpha is cooling, and so do
+    // `cheapest` and `fastest`, which here have neither a price nor a
+    // sample to go by.
+    for (strategy, failed_members) in [
+        (PoolStrategy::Ordered, vec!["alpha"]),
+        (PoolStrategy::Rotate, vec!["alpha", "beta"]),
+        (PoolStrategy::Weighted, vec!["alpha", "beta"]),
+        (PoolStrategy::Cheapest, vec!["alpha"]),
+        (PoolStrategy::Fastest, vec!["alpha"]),
+    ] {
+        let (members, _) = tagged_members(&["alpha", "spare", "beta"], &[1, 0, 1]).await;
+        let (engine, bus) = build_engine(
+            members,
+            vec![routed(
+                "ladder",
+                &["alpha", "spare", "beta"],
+                strategy,
+                &[],
+                one_attempt(Duration::from_secs(30)),
+            )],
+        );
+
+        let mut served = Vec::new();
+        for request in 1..=3 {
+            let response = engine
+                .execute(
+                    engine_request("ladder", false).with_request_id(format!("request-{request}")),
+                )
+                .await
+                .expect("served");
+            served.push(response_text(&response));
+        }
+        assert_eq!(
+            served,
+            ["from-spare", "from-spare", "from-spare"],
+            "{strategy:?}: every request ends on the member that serves"
+        );
+
+        let rows = attempts(&bus);
+        let mut failed_per_member = BTreeMap::new();
+        for request in 1..=3 {
+            let id = format!("request-{request}");
+            let own: Vec<&AttemptCompleted> =
+                rows.iter().filter(|row| row.request_id == id).collect();
+            let Some((last, before)) = own.split_last() else {
+                panic!("{strategy:?}, {id}: the request has a ledger row");
+            };
+            assert_eq!(
+                last.outcome,
+                AttemptOutcome::Succeeded,
+                "{strategy:?}, {id}: the request ends on its success"
+            );
+            for row in before {
+                assert_eq!(
+                    row.outcome,
+                    AttemptOutcome::Failed,
+                    "{strategy:?}, {id}: every attempt before it failed"
+                );
+                *failed_per_member.entry(row.provider.as_str()).or_default() += 1;
+            }
+        }
+        let expected: BTreeMap<&str, usize> =
+            failed_members.iter().map(|member| (*member, 1)).collect();
+        assert_eq!(
+            failed_per_member, expected,
+            "{strategy:?}: each member the strategy started on failed exactly once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_session_stays_on_its_member_under_rotate() {
+    // a fails its first call; b always serves.
+    for on_conflict in [
+        AffinityConflictPolicy::Strip,
+        AffinityConflictPolicy::Refuse,
+    ] {
+        let (members, calls) = tagged_members(&["a", "b"], &[1, 0]).await;
+        let cooldowns = Arc::new(CooldownStore::new());
+        let mut pool = routed(
+            "sticky",
+            &["a", "b"],
+            PoolStrategy::Rotate,
+            &[],
+            one_attempt(Duration::from_millis(80)),
+        );
+        pool.affinity = AffinityConfig {
+            sticky: true,
+            on_conflict,
+            ..Default::default()
+        };
+        let (engine, _) = build_engine_on(
+            members,
+            vec![pool],
+            Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+        );
+
+        // The pool's first turn is a: its 500 hands the session to b, which
+        // takes the pin.
+        let first = engine
+            .execute(with_session("sticky", "sess-turn"))
+            .await
+            .expect("served");
+        assert_eq!(response_text(&first), "from-b");
+        await_cooldown(&cooldowns, "a").await;
+
+        // a is healthy again and the rotation keeps reaching it, so a session
+        // started anywhere but on b would be switched (or, under `refuse`,
+        // refused).
+        let mut anonymous = Vec::new();
+        let mut pinned = Vec::new();
+        for _ in 0..3 {
+            anonymous.push(response_text(
+                &engine
+                    .execute(engine_request("sticky", false))
+                    .await
+                    .expect("served"),
+            ));
+            pinned.push(response_text(
+                &engine
+                    .execute(with_session("sticky", "sess-turn"))
+                    .await
+                    .expect("the pinned session is served"),
+            ));
+        }
+        assert_eq!(
+            pinned,
+            ["from-b", "from-b", "from-b"],
+            "{on_conflict:?}: the session stays on the member it is pinned to"
+        );
+        assert_eq!(
+            anonymous,
+            ["from-b", "from-a", "from-b"],
+            "{on_conflict:?}: requests without a session keep taking the pool's turns in order"
+        );
+        assert_eq!(call_counts(&calls), [2, 6], "{on_conflict:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_session_on_a_weighted_pool_fails_over_to_the_rounds_pick() {
+    // a serves two requests, then fails; b and c always serve.
+    let (b, _) = upstream_tagged("b", 0);
+    let (c, _) = upstream_tagged("c", 0);
+    let mut pool = routed(
+        "sticky",
+        &["a", "b", "c"],
+        PoolStrategy::Weighted,
+        &[("a", 9), ("b", 1), ("c", 8)],
+        one_attempt(Duration::from_secs(30)),
+    );
+    pool.affinity = AffinityConfig {
+        sticky: true,
+        on_conflict: AffinityConflictPolicy::Strip,
+        ..Default::default()
+    };
+    let (engine, bus) = build_engine(
+        vec![
+            member("a", spawn_upstream(upstream_dies_after("a", 2)).await, None),
+            member("b", spawn_upstream(b).await, None),
+            member("c", spawn_upstream(c).await, None),
+        ],
+        vec![pool],
+    );
+
+    // a outweighs the rest, so the session's first request is a's and pins
+    // it there; the pin keeps its second request on a, ahead of c.
+    for _ in 0..2 {
+        let served = engine
+            .execute(with_session("sticky", "sess-weighted"))
+            .await
+            .expect("served by the pinned member");
+        assert_eq!(response_text(&served), "from-a");
+    }
+
+    // a has now paid twice, so c is the pick: once a fails, the ladder
+    // reaches c before b.
+    let third = engine
+        .execute(with_session("sticky", "sess-weighted"))
+        .await
+        .expect("a fails and the request fails over");
+    assert_eq!(
+        response_text(&third),
+        "from-c",
+        "the pinned member, then the round's pick"
+    );
+    let rows = attempts(&bus);
+    let walked: Vec<(&str, AttemptOutcome)> = rows
+        .iter()
+        .map(|row| (row.provider.as_str(), row.outcome))
+        .collect();
+    assert_eq!(
+        walked,
+        [
+            ("a", AttemptOutcome::Succeeded),
+            ("a", AttemptOutcome::Succeeded),
+            ("a", AttemptOutcome::Failed),
+            ("c", AttemptOutcome::Succeeded),
+        ],
+        "the ladder walks the pinned member, then the pick, and never reaches b"
+    );
+}
+
+#[tokio::test]
+async fn a_pin_does_not_reach_a_rotate_pool_that_is_not_sticky() {
+    let (members, _) = tagged_members(&["a", "b"], &[0, 0]).await;
+    let mut maker = routed(
+        "maker",
+        &["a", "b"],
+        PoolStrategy::Ordered,
+        &[],
+        one_attempt(Duration::from_secs(30)),
+    );
+    maker.affinity = AffinityConfig {
+        sticky: true,
+        on_conflict: AffinityConflictPolicy::Strip,
+        ..Default::default()
+    };
+    let loose = routed(
+        "loose",
+        &["a", "b"],
+        PoolStrategy::Rotate,
+        &[],
+        one_attempt(Duration::from_secs(30)),
+    );
+    let (engine, _) = build_engine(members, vec![maker, loose]);
+
+    // The sticky pool serves the session from a and pins it there.
+    let pinned = engine
+        .execute(with_session("maker", "sess-shared"))
+        .await
+        .expect("served");
+    assert_eq!(response_text(&pinned), "from-a");
+
+    // The pin is the sticky pool's own: on the pool that is not sticky the
+    // session takes the turns like any other request.
+    let mut served = Vec::new();
+    for _ in 0..4 {
+        served.push(response_text(
+            &engine
+                .execute(with_session("loose", "sess-shared"))
+                .await
+                .expect("served"),
+        ));
+    }
+    assert_eq!(
+        served,
+        ["from-a", "from-b", "from-a", "from-b"],
+        "a pin made by another pool does not hold the session here"
+    );
+}
+
+#[tokio::test]
+async fn cheapest_sends_the_request_to_the_lowest_priced_member() {
+    // a is listed first and charges twice what b does per input token.
+    let a = priced(
+        member("a", spawn_upstream(upstream_tagged("a", 0).0).await, None),
+        4,
+        10,
+    );
+    let b = priced(
+        member("b", spawn_upstream(upstream_tagged("b", 0).0).await, None),
+        2,
+        10,
+    );
+    let cost = routed(
+        "cost",
+        &["a", "b"],
+        PoolStrategy::Cheapest,
+        &[],
+        one_attempt(Duration::from_secs(30)),
+    );
+    let (engine, _) = build_engine(vec![a, b], vec![cost.clone()]);
+    assert_eq!(
+        served_by(&engine, "cost", 3).await,
+        ["from-b"; 3],
+        "every request starts on the member that costs least"
+    );
+
+    // With no price to go by, the first member serves.
+    let (members, _) = tagged_members(&["a", "b"], &[0, 0]).await;
+    let (engine, _) = build_engine(members, vec![cost]);
+    assert_eq!(
+        served_by(&engine, "cost", 3).await,
+        ["from-a"; 3],
+        "an unpriced pool keeps the failover order"
+    );
+}
+
+/// An admission step that records every reservation's input estimate and
+/// admits everything, so a test can observe exactly what one request
+/// reserved.
+#[derive(Debug, Default)]
+struct RecordingAdmission {
+    estimates: std::sync::Mutex<Vec<u64>>,
+}
+
+impl RecordingAdmission {
+    fn estimates(&self) -> Vec<u64> {
+        self.estimates.lock().expect("estimates lock").clone()
+    }
+}
+
+#[async_trait]
+impl Admission for RecordingAdmission {
+    async fn reserve(&self, claim: &AdmissionClaim<'_>) -> Result<AdmissionTicket, EngineError> {
+        self.estimates
+            .lock()
+            .expect("estimates lock")
+            .push(claim.estimated_input_tokens);
+        Ok(AdmissionTicket::default())
+    }
+}
+
+#[tokio::test]
+async fn the_input_estimate_is_counted_once_per_request_however_many_members_are_candidates() {
+    // Three priced members: `cheapest` prices every one of them with the
+    // request's input estimate, so a count taken per candidate would show.
+    for stream in [false, true] {
+        let (members, calls) = if stream {
+            let mut members = Vec::new();
+            for tag in ["a", "b", "c"] {
+                let endpoint = spawn_upstream(upstream_tagged_stream(tag, 0)).await;
+                members.push(member(tag, endpoint, None));
+            }
+            (members, None)
+        } else {
+            let (members, calls) = tagged_members(&["a", "b", "c"], &[0, 0, 0]).await;
+            (members, Some(calls))
+        };
+        let members: Vec<_> = members
+            .into_iter()
+            .map(|member| priced(member, 2, 10))
+            .collect();
+        let admission = Arc::new(RecordingAdmission::default());
+        let registry = ProviderRegistry::from_parts(
+            members,
+            vec![routed(
+                "cost",
+                &["a", "b", "c"],
+                PoolStrategy::Cheapest,
+                &[],
+                one_attempt(Duration::from_secs(30)),
+            )],
+        )
+        .expect("registry with pools");
+        let engine = EngineBuilder::new(test_config())
+            .providers(Arc::new(registry))
+            .admission(Arc::clone(&admission) as Arc<dyn Admission>)
+            .build()
+            .expect("engine builds");
+
+        let request = saying("cost", "hello", None, stream);
+        let expected =
+            llm_proxy_engine::preflight::estimate_input_tokens(&Counter::new(), &request.core);
+        let served = if stream {
+            let committed = engine
+                .execute_stream(request)
+                .await
+                .expect("the stream commits");
+            stream_text(committed).await
+        } else {
+            response_text(&engine.execute(request).await.expect("served"))
+        };
+        assert_eq!(served, "from-a", "all three price alike, so a serves");
+        assert_eq!(
+            admission.estimates(),
+            vec![expected],
+            "{stream:?}: one request over three candidates reserves exactly one input estimate"
+        );
+        if let Some(calls) = calls {
+            assert_eq!(
+                call_counts(&calls),
+                [1, 0, 0],
+                "{stream:?}: the request went to one member once"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn fastest_prefers_the_member_that_answers_first() {
+    // slow waits 150 ms before its first event; fast answers at once and is
+    // listed first.
+    let fast = member(
+        "fast",
+        spawn_upstream(upstream_tagged_stream("fast", 0)).await,
+        None,
+    );
+    let slow = member(
+        "slow",
+        spawn_upstream(paused(
+            upstream_tagged_stream("slow", 0),
+            Duration::from_millis(150),
+        ))
+        .await,
+        None,
+    );
+    let (engine, _) = build_engine(
+        vec![fast, slow],
+        vec![routed(
+            "swift",
+            &["fast", "slow"],
+            PoolStrategy::Fastest,
+            &[],
+            one_attempt(Duration::from_secs(30)),
+        )],
+    );
+
+    // Nothing is measured, so the first stream starts on fast and measures
+    // it. The four after it start there too, slow being unmeasured; the
+    // sixth explores slow, which measures it in turn.
+    let mut served = Vec::new();
+    for prompt in [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    ] {
+        served.push(answered_by(engine.clone(), saying("swift", prompt, None, true)).await);
+    }
+    assert_eq!(
+        served,
+        [
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-slow",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+        ],
+        "the probe measures the slow member once; every request after it is served by the fast one"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_committed_in_silence_measures_nothing() {
+    // fast answers at once and is listed first; silent never sends an event,
+    // so a stream started there commits on an empty head once the hold
+    // budget runs out.
+    let fast = member(
+        "fast",
+        spawn_upstream(upstream_tagged_stream("fast", 0)).await,
+        None,
+    );
+    let silent = member(
+        "silent",
+        spawn_upstream(upstream_silent_stream()).await,
+        None,
+    );
+    let mut held = one_attempt(Duration::from_secs(30));
+    held.hold = Duration::from_millis(200);
+    let (engine, _) = build_engine(
+        vec![fast, silent],
+        vec![routed(
+            "held",
+            &["fast", "silent"],
+            PoolStrategy::Fastest,
+            &[],
+            held,
+        )],
+    );
+
+    // The first stream measures fast and the sixth probes silent. Had the
+    // hold budget's expiry counted as a sample, silent would be measured,
+    // and nothing after that would start there.
+    let mut served = Vec::new();
+    for request in 1..=11 {
+        let stream = engine
+            .execute_stream(saying("held", &request.to_string(), None, true))
+            .await
+            .expect("the stream commits");
+        served.push(if stream.head.is_empty() {
+            "silent".to_owned()
+        } else {
+            stream_text(stream).await
+        });
+    }
+    assert_eq!(
+        served,
+        [
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "silent",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "from-fast",
+            "silent",
+        ],
+        "the hold budget running out is no first-event time: silent stays unmeasured, so the \
+         probe comes round to it again"
+    );
+}
+
+#[tokio::test]
+async fn fastest_without_streamed_requests_keeps_the_configured_order() {
+    let (members, calls) = tagged_members(&["a", "b", "c"], &[0, 0, 0]).await;
+    let (engine, _) = build_engine(
+        members,
+        vec![routed(
+            "swift",
+            &["a", "b", "c"],
+            PoolStrategy::Fastest,
+            &[],
+            one_attempt(Duration::from_secs(30)),
+        )],
+    );
+
+    assert_eq!(
+        served_by(&engine, "swift", 10).await,
+        ["from-a"; 10],
+        "a request that is not a stream measures no member, so none is ranked ahead of the first"
+    );
+    assert_eq!(
+        call_counts(&calls),
+        [10, 0, 0],
+        "and nothing is sent looking for a measurement"
+    );
+}
+
+#[tokio::test]
+async fn a_pinned_session_stays_on_its_member_under_cheapest_and_fastest() {
+    // b is listed first and is the cheaper and the faster of the two; the
+    // session is pinned to a before it asks.
+    for strategy in [PoolStrategy::Cheapest, PoolStrategy::Fastest] {
+        let stream = strategy == PoolStrategy::Fastest;
+        let answer = |tag| {
+            if stream {
+                upstream_tagged_stream(tag, 0)
+            } else {
+                upstream_tagged(tag, 0).0
+            }
+        };
+        let b = priced(member("b", spawn_upstream(answer("b")).await, None), 1, 1);
+        let a = priced(
+            member(
+                "a",
+                spawn_upstream(paused(answer("a"), Duration::from_millis(150))).await,
+                None,
+            ),
+            4,
+            4,
+        );
+        let mut sticky = routed(
+            "sticky",
+            &["b", "a"],
+            strategy,
+            &[],
+            one_attempt(Duration::from_secs(30)),
+        );
+        sticky.affinity = AffinityConfig {
+            sticky: true,
+            ..Default::default()
+        };
+        let registry =
+            ProviderRegistry::from_parts(vec![a, b], vec![sticky]).expect("registry with pools");
+        let affinity = Arc::new(AffinityTable::new(16));
+        affinity
+            .record("sess", "a", 0, time::OffsetDateTime::now_utc())
+            .await;
+        let engine = EngineBuilder::new(test_config())
+            .providers(Arc::new(registry))
+            .affinity(affinity)
+            .build()
+            .expect("engine builds");
+
+        let mut served = Vec::new();
+        for (prompt, session) in [
+            ("one", None),
+            ("two", Some("sess")),
+            ("three", None),
+            ("four", Some("sess")),
+        ] {
+            let mut request = saying("sticky", prompt, None, stream);
+            if let Some(session) = session {
+                request
+                    .inbound
+                    .headers
+                    .insert("x-claude-code-session-id".to_owned(), session.to_owned());
+            }
+            served.push(answered_by(engine.clone(), request).await);
+        }
+        assert_eq!(
+            served,
+            ["from-b", "from-a", "from-b", "from-a"],
+            "{strategy:?}: the session's requests start on a, where it is pinned; the others on b"
+        );
+    }
+}
+
+/// An answer from `tag` whose report of the prompt cache follows what the
+/// request says: 2000 tokens read to `cached`, 1500 written to `written`,
+/// no cache count at all to `plain` (which reports 9000 plain input
+/// tokens), and 10 read to anything else.
+fn answered_by_prompt(tag: &str, body: &[u8]) -> axum::response::Response {
+    let prompt = String::from_utf8_lossy(body);
+    let (read, written, input) = if prompt.contains("plain") {
+        (serde_json::Value::Null, serde_json::Value::Null, 9000)
+    } else if prompt.contains("cached") {
+        (serde_json::json!(2000), serde_json::Value::Null, 10)
+    } else if prompt.contains("written") {
+        (serde_json::Value::Null, serde_json::json!(1500), 10)
+    } else {
+        (serde_json::json!(10), serde_json::Value::Null, 10)
+    };
+    serde_json::json!({
+        "id": format!("msg_{tag}"),
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": format!("from-{tag}")}],
+        "model": "claude-sonnet-4-6",
+        "stop_reason": "end_turn",
+        "stop_sequence": null,
+        "usage": {
+            "input_tokens": input,
+            "output_tokens": 4,
+            "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": written,
+        },
+    })
+    .to_string()
+    .into_response()
+}
+
+/// An upstream that names its member in its answer and answers 500 while
+/// the request says `down-{tag}`.
+fn upstream_by_prompt(tag: &'static str) -> Router {
+    Router::new().route(
+        "/{*path}",
+        post(move |body: axum::body::Bytes| async move {
+            if String::from_utf8_lossy(&body).contains(&format!("down-{tag}")) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"error":"warming up"}"#.to_owned(),
+                )
+                    .into_response();
+            }
+            answered_by_prompt(tag, &body)
+        }),
+    )
+}
+
+/// The members `a` and `b` and the pool `worth` over them, in that order:
+/// `a` answers as [`upstream_by_prompt`] does and `b` through `router`. A
+/// member that answered 500 is back 80 ms later, and a request that says
+/// `down-a` reaches `b`.
+async fn worth_pool(router: Router, affinity: AffinityConfig) -> (Vec<ProviderConfig>, PoolConfig) {
+    let a = spawn_upstream(upstream_by_prompt("a")).await;
+    let b = spawn_upstream(router).await;
+    (
+        vec![member("a", a, None), member("b", b, None)],
+        pool(
+            "worth",
+            vec!["a", "b"],
+            one_attempt(Duration::from_millis(80)),
+            affinity,
+        ),
+    )
+}
+
+/// An engine over [`worth_pool`] with `b` answering through `router`: the
+/// engine and the cooldown store a test waits a member's cooldown out on.
+async fn worth_engine_over(
+    router: Router,
+    affinity: AffinityConfig,
+) -> (Engine, Arc<CooldownStore>) {
+    let (members, pool) = worth_pool(router, affinity).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    let (engine, _) = build_engine_on(
+        members,
+        vec![pool],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+    (engine, cooldowns)
+}
+
+/// [`worth_engine_over`] with both members answering from the prompt, the
+/// pool pinned from `threshold` cache tokens for `cold_after`.
+async fn worth_engine(
+    threshold: Option<u64>,
+    cold_after: Option<Duration>,
+) -> (Engine, Arc<CooldownStore>) {
+    worth_engine_over(
+        upstream_by_prompt("b"),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: threshold,
+            cold_after,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_session_is_pinned_only_once_its_cache_is_worth_it() {
+    let (engine, cooldowns) = worth_engine(Some(1024), None).await;
+    let session = |prompt: &str| session_saying("worth", prompt, "sess-worth", false);
+
+    // b answers twice, once with ten cache tokens read and once with none:
+    // neither is worth a pin, so once a is back the session follows the
+    // configured order to it.
+    for prompt in ["down-a hello", "down-a plain"] {
+        let served = engine.execute(session(prompt)).await.expect("served");
+        assert_eq!(response_text(&served), "from-b", "{prompt}");
+    }
+    await_cooldown(&cooldowns, "a").await;
+    let unpinned = engine.execute(session("hello")).await.expect("served");
+    assert_eq!(
+        response_text(&unpinned),
+        "from-a",
+        "input tokens and a few cache tokens do not pin a session"
+    );
+
+    // b's next answer reads 2000 tokens from its cache.
+    let cached = engine
+        .execute(session("down-a cached"))
+        .await
+        .expect("served");
+    assert_eq!(response_text(&cached), "from-b");
+    await_cooldown(&cooldowns, "a").await;
+    let pinned = engine.execute(session("hello")).await.expect("served");
+    assert_eq!(
+        response_text(&pinned),
+        "from-b",
+        "the session stays on the member its cache is worth a pin to"
+    );
+}
+
+#[tokio::test]
+async fn a_cache_write_counts_towards_the_threshold() {
+    let (engine, cooldowns) = worth_engine(Some(1024), None).await;
+
+    // b's answer wrote 1500 tokens to its cache and read none: a first
+    // turn, whose cache the next one would read.
+    let written = engine
+        .execute(session_saying(
+            "worth",
+            "down-a written",
+            "sess-written",
+            false,
+        ))
+        .await
+        .expect("served by b");
+    assert_eq!(response_text(&written), "from-b");
+    await_cooldown(&cooldowns, "a").await;
+    let next = engine
+        .execute(session_saying("worth", "hello", "sess-written", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&next),
+        "from-b",
+        "cache written counts like cache read"
+    );
+}
+
+#[tokio::test]
+async fn a_pin_lapses_when_the_session_goes_cold() {
+    let (engine, cooldowns) = worth_engine(None, Some(Duration::from_millis(300))).await;
+    let session = |prompt: &str| session_saying("worth", prompt, "sess-cold", false);
+
+    let first = engine
+        .execute(session("down-a"))
+        .await
+        .expect("served by b");
+    assert_eq!(response_text(&first), "from-b");
+    await_cooldown(&cooldowns, "a").await;
+    let warm = engine.execute(session("hello")).await.expect("served");
+    assert_eq!(
+        response_text(&warm),
+        "from-b",
+        "inside the window the session stays on its member"
+    );
+
+    // 400 ms with no request from the session: past its window.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let cold = engine.execute(session("hello")).await.expect("served");
+    assert_eq!(
+        response_text(&cold),
+        "from-a",
+        "a cold session follows the configured order again"
+    );
+
+    // The next answer is worth a new pin.
+    let again = engine
+        .execute(session("down-a"))
+        .await
+        .expect("served by b");
+    assert_eq!(response_text(&again), "from-b");
+    await_cooldown(&cooldowns, "a").await;
+    let repinned = engine.execute(session("hello")).await.expect("served");
+    assert_eq!(response_text(&repinned), "from-b", "and pins again");
+}
+
+#[tokio::test]
+async fn a_pin_made_on_one_engine_holds_on_another_over_the_same_table() {
+    let (members, pool) = worth_pool(
+        upstream_by_prompt("b"),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+    let registry =
+        Arc::new(ProviderRegistry::from_parts(members, vec![pool]).expect("registry with pools"));
+    let affinity = Arc::new(AffinityTable::default());
+    let build = || {
+        EngineBuilder::new(test_config())
+            .providers(Arc::clone(&registry))
+            .affinity(Arc::clone(&affinity) as Arc<dyn Affinity>)
+            .build()
+            .expect("engine builds")
+    };
+    let before = build();
+    let after = build();
+
+    let pinned = before
+        .execute(session_saying(
+            "worth",
+            "down-a cached",
+            "sess-rebuilt",
+            false,
+        ))
+        .await
+        .expect("served by b");
+    assert_eq!(response_text(&pinned), "from-b");
+
+    // The second engine's cooldowns start empty, so a is its first
+    // candidate: only the pin keeps the session on b.
+    let session = after
+        .execute(session_saying("worth", "hello", "sess-rebuilt", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&session),
+        "from-b",
+        "the pin holds on a rebuilt engine"
+    );
+    let anonymous = after
+        .execute(engine_request("worth", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&anonymous),
+        "from-a",
+        "a request without the session takes the order"
+    );
+}
+
+/// A [`CooldownStore`] that counts how often it is asked whether a member is
+/// past its cooldown.
+#[derive(Debug, Default)]
+struct CountingCooldowns {
+    store: CooldownStore,
+    checks: AtomicUsize,
+}
+
+#[async_trait]
+impl Cooldowns for CountingCooldowns {
+    async fn cooldown_provider(
+        &self,
+        provider: &str,
+        until: time::OffsetDateTime,
+        reason: CooldownReason,
+    ) {
+        self.store.cooldown_provider(provider, until, reason).await;
+    }
+
+    async fn cooldown_credential(
+        &self,
+        provider: &str,
+        credential_id: &str,
+        until: time::OffsetDateTime,
+        reason: CooldownReason,
+    ) {
+        self.store
+            .cooldown_credential(provider, credential_id, until, reason)
+            .await;
+    }
+
+    async fn resting(&self, now: time::OffsetDateTime) -> Vec<RestingCooldown> {
+        self.store.resting(now).await
+    }
+
+    async fn clear_provider(&self, provider: &str) {
+        self.store.clear_provider(provider).await;
+    }
+
+    async fn provider_available(&self, provider: &str, now: time::OffsetDateTime) -> bool {
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.store.provider_available(provider, now).await
+    }
+
+    async fn cooling_credentials(&self, provider: &str, now: time::OffsetDateTime) -> Vec<String> {
+        self.store.cooling_credentials(provider, now).await
+    }
+
+    async fn provider_remaining(
+        &self,
+        provider: &str,
+        now: time::OffsetDateTime,
+    ) -> Option<Duration> {
+        self.store.provider_remaining(provider, now).await
+    }
+
+    async fn soonest_reset(
+        &self,
+        providers: &[&str],
+        now: time::OffsetDateTime,
+    ) -> Option<Duration> {
+        self.store.soonest_reset(providers, now).await
+    }
+}
+
+#[tokio::test]
+async fn a_request_sweeps_health_once_per_member() {
+    let (members, _) = tagged_members(&["a", "b", "c"], &[0, 0, 0]).await;
+    let cooldowns = Arc::new(CountingCooldowns::default());
+    let pool = routed(
+        "swept",
+        &["a", "b", "c"],
+        PoolStrategy::Rotate,
+        &[],
+        one_attempt(Duration::from_secs(30)),
+    );
+    let (engine, _) = build_engine_on(
+        members,
+        vec![pool],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    engine
+        .execute(engine_request("swept", false))
+        .await
+        .expect("served");
+
+    assert_eq!(
+        cooldowns.checks.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "the allowlist verdict probes the first member once, then one sweep of the three \
+         members serves both the reservation and the ladder"
+    );
+}
+
+/// An SSE stream whose text names the member that served it; the member's
+/// first `fail_first` calls answer a 500 instead.
+fn upstream_tagged_stream(tag: &'static str, fail_first: u32) -> Router {
+    let calls = Arc::new(std::sync::Mutex::new(0u32));
+    Router::new().route(
+        "/{*path}",
+        post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                let call = {
+                    let mut calls = calls.lock().expect("call counter");
+                    *calls += 1;
+                    *calls
+                };
+                if call <= fail_first {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":"warming up"}"#.to_owned(),
+                    )
+                        .into_response();
+                }
+                let events = vec![
+                    Event::default().event("message_start").data(
+                        r#"{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}}"#,
+                    ),
+                    Event::default().event("content_block_delta").data(format!(
+                        r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"from-{tag}"}}}}"#
+                    )),
+                    Event::default()
+                        .event("message_stop")
+                        .data(r#"{"type":"message_stop"}"#),
+                ];
+                let stream = futures::stream::iter(
+                    events.into_iter().map(Ok::<_, std::convert::Infallible>),
+                );
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Sse::new(stream).into_response(),
+                )
+                    .into_response()
+            }
+        }),
+    )
+}
+
+/// An SSE upstream that serves its first `healthy_calls` calls, then always
+/// fails: lets a test pin a session to a member before killing it.
+fn upstream_stream_dies_after(tag: &'static str, healthy_calls: u32) -> Router {
+    let calls = Arc::new(std::sync::Mutex::new(0u32));
+    Router::new().route(
+        "/{*path}",
+        post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                let call = {
+                    let mut calls = calls.lock().expect("call counter");
+                    *calls += 1;
+                    *calls
+                };
+                if call > healthy_calls {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"error":"died"}"#.to_owned(),
+                    )
+                        .into_response();
+                }
+                let events = vec![
+                    Event::default().event("message_start").data(
+                        r#"{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}}"#,
+                    ),
+                    Event::default().event("content_block_delta").data(format!(
+                        r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"from-{tag}"}}}}"#
+                    )),
+                    Event::default()
+                        .event("message_stop")
+                        .data(r#"{"type":"message_stop"}"#),
+                ];
+                let stream = futures::stream::iter(
+                    events.into_iter().map(Ok::<_, std::convert::Infallible>),
+                );
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Sse::new(stream).into_response(),
+                )
+                    .into_response()
+            }
+        }),
+    )
+}
+
+/// The text a committed stream carries, read to its end.
+async fn stream_text(stream: llm_proxy_engine::EngineStream) -> String {
+    let mut text = String::new();
+    let mut events = stream.head;
+    let mut tail = stream.tail;
+    while let Some(event) = tail.next().await {
+        events.push(event);
+    }
+    for event in events {
+        if let CoreEvent::TextDelta { text: delta, .. } = event {
+            text.push_str(&delta);
+        }
+    }
+    text
+}
+
+#[tokio::test]
+async fn a_stream_takes_the_pools_turn_like_any_other_request() {
+    let mut members = Vec::new();
+    for tag in ["a", "b", "c"] {
+        let endpoint = spawn_upstream(upstream_tagged_stream(tag, 0)).await;
+        members.push(member(tag, endpoint, None));
+    }
+    let (engine, _) = build_engine(
+        members,
+        vec![routed(
+            "streams",
+            &["a", "b", "c"],
+            PoolStrategy::Rotate,
+            &[],
+            one_attempt(Duration::from_secs(30)),
+        )],
+    );
+
+    let mut served = Vec::new();
+    for _ in 0..4 {
+        served.push(
+            stream_text(
+                engine
+                    .execute_stream(engine_request("streams", true))
+                    .await
+                    .expect("the stream commits"),
+            )
+            .await,
+        );
+    }
+    assert_eq!(
+        served,
+        ["from-a", "from-b", "from-c", "from-a"],
+        "a stream is one turn of the rotation, like a request"
+    );
+}
+
+/// A streaming request to `route` that carries `session`.
+fn session_stream(route: &str, session: &str) -> EngineRequest {
+    let mut request = engine_request(route, true);
+    request
+        .inbound
+        .headers
+        .insert("x-claude-code-session-id".to_owned(), session.to_owned());
+    request
+}
+
+#[tokio::test]
+async fn a_pinned_session_stays_on_its_member_in_a_stream_under_rotate() {
+    // a fails its first call; b always serves.
+    for on_conflict in [
+        AffinityConflictPolicy::Strip,
+        AffinityConflictPolicy::Refuse,
+    ] {
+        let a = spawn_upstream(upstream_tagged_stream("a", 1)).await;
+        let b = spawn_upstream(upstream_tagged_stream("b", 0)).await;
+        let cooldowns = Arc::new(CooldownStore::new());
+        let mut pool = routed(
+            "sticky-stream",
+            &["a", "b"],
+            PoolStrategy::Rotate,
+            &[],
+            one_attempt(Duration::from_millis(80)),
+        );
+        pool.affinity = AffinityConfig {
+            sticky: true,
+            on_conflict,
+            ..Default::default()
+        };
+        let (engine, _) = build_engine_on(
+            vec![member("a", a, None), member("b", b, None)],
+            vec![pool],
+            Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+        );
+
+        // The pool's first turn is a: its 500 hands the session's stream to
+        // b, which takes the pin.
+        let first = engine
+            .execute_stream(session_stream("sticky-stream", "sess-stream"))
+            .await
+            .expect("the stream fails over to the next member");
+        assert_eq!(stream_text(first).await, "from-b");
+        await_cooldown(&cooldowns, "a").await;
+
+        // a is healthy again and the rotation keeps reaching it, so a stream
+        // started anywhere but on b would switch (or, under `refuse`, be
+        // refused).
+        let mut anonymous = Vec::new();
+        let mut pinned = Vec::new();
+        for _ in 0..3 {
+            let stream = engine
+                .execute_stream(engine_request("sticky-stream", true))
+                .await
+                .expect("the stream commits");
+            anonymous.push(stream_text(stream).await);
+            let stream = engine
+                .execute_stream(session_stream("sticky-stream", "sess-stream"))
+                .await
+                .expect("the pinned session's stream is served");
+            pinned.push(stream_text(stream).await);
+        }
+        assert_eq!(
+            pinned,
+            ["from-b", "from-b", "from-b"],
+            "{on_conflict:?}: the session's streams stay on the member it is pinned to"
+        );
+        assert_eq!(
+            anonymous,
+            ["from-b", "from-a", "from-b"],
+            "{on_conflict:?}: streams without a session keep taking the pool's turns in order"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_session_on_a_weighted_pool_fails_over_to_the_rounds_pick_in_a_stream() {
+    // a serves two streams, then fails; b and c always serve.
+    let mut pool = routed(
+        "sticky-stream",
+        &["a", "b", "c"],
+        PoolStrategy::Weighted,
+        &[("a", 9), ("b", 1), ("c", 8)],
+        one_attempt(Duration::from_secs(30)),
+    );
+    pool.affinity = AffinityConfig {
+        sticky: true,
+        on_conflict: AffinityConflictPolicy::Strip,
+        ..Default::default()
+    };
+    let (engine, bus) = build_engine(
+        vec![
+            member(
+                "a",
+                spawn_upstream(upstream_stream_dies_after("a", 2)).await,
+                None,
+            ),
+            member(
+                "b",
+                spawn_upstream(upstream_tagged_stream("b", 0)).await,
+                None,
+            ),
+            member(
+                "c",
+                spawn_upstream(upstream_tagged_stream("c", 0)).await,
+                None,
+            ),
+        ],
+        vec![pool],
+    );
+
+    // a outweighs the rest, so the session's first stream is a's and pins
+    // it there; the pin keeps the second stream on a, ahead of c.
+    for _ in 0..2 {
+        let stream = engine
+            .execute_stream(session_stream("sticky-stream", "sess-weighted-stream"))
+            .await
+            .expect("served by the pinned member");
+        assert_eq!(stream_text(stream).await, "from-a");
+    }
+
+    // a has now paid twice, so c is the pick: once a fails, the ladder
+    // reaches c before b.
+    let third = engine
+        .execute_stream(session_stream("sticky-stream", "sess-weighted-stream"))
+        .await
+        .expect("a fails and the stream fails over");
+    assert_eq!(
+        stream_text(third).await,
+        "from-c",
+        "the pinned member, then the round's pick"
+    );
+    let rows = attempts(&bus);
+    let walked: Vec<(&str, AttemptOutcome)> = rows
+        .iter()
+        .map(|row| (row.provider.as_str(), row.outcome))
+        .collect();
+    assert_eq!(
+        walked,
+        [
+            ("a", AttemptOutcome::Streaming),
+            ("a", AttemptOutcome::Streaming),
+            ("a", AttemptOutcome::Failed),
+            ("c", AttemptOutcome::Streaming),
+        ],
+        "the ladder walks the pinned member, then the pick, and never reaches b"
+    );
+}
+
+/// A stream's `message_start`: seven input tokens and nothing of the
+/// prompt cache.
+const STREAM_START: &str = r#"{"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4-6","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":0}}}"#;
+/// A `message_delta` reporting 2000 tokens read from the prompt cache, and
+/// no stop reason.
+const CACHED_DELTA: &str = r#"{"type":"message_delta","delta":{"stop_reason":null,"stop_sequence":null},"usage":{"input_tokens":7,"output_tokens":1,"cache_read_input_tokens":2000}}"#;
+const STREAM_STOP: &str = r#"{"type":"message_stop"}"#;
+
+/// One event of an Anthropic stream.
+fn sse_event(name: &'static str, data: &'static str) -> Result<Event, std::convert::Infallible> {
+    Ok(Event::default().event(name).data(data))
+}
+
+/// The events one stream of a [`stream_member`] answers with.
+type StreamEvents = futures::stream::BoxStream<'static, Result<Event, std::convert::Infallible>>;
+
+/// A member that answers a stream with what `events` yields when asked, and
+/// anything else like [`upstream_by_prompt`] does for `b`.
+fn stream_member(events: impl Fn() -> StreamEvents + Send + Sync + 'static) -> Router {
+    let events: Arc<dyn Fn() -> StreamEvents + Send + Sync> = Arc::new(events);
+    Router::new().route("/{*path}", post(stream_answer).with_state(events))
+}
+
+async fn stream_answer(
+    axum::extract::State(events): axum::extract::State<Arc<dyn Fn() -> StreamEvents + Send + Sync>>,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    if !asks_for_stream(&body) {
+        return answered_by_prompt("b", &body);
+    }
+    sse(events())
+}
+
+/// An SSE stream that opens on a `message_delta` reporting 2000 tokens read
+/// from the prompt cache, then stays open.
+fn upstream_stream_head_usage() -> Router {
+    stream_member(|| {
+        futures::stream::iter([sse_event("message_delta", CACHED_DELTA)])
+            .chain(futures::stream::pending())
+            .boxed()
+    })
+}
+
+/// An SSE stream that opens on a `message_start` reporting no cache, and
+/// once `release` is notified goes on to a `message_delta` reporting 2000
+/// tokens read from the prompt cache, then its terminal.
+fn upstream_stream_final_usage(release: Arc<tokio::sync::Notify>) -> Router {
+    stream_member(move || {
+        let release = Arc::clone(&release);
+        let rest = futures::stream::once(async move {
+            release.notified().await;
+            sse_event("message_delta", CACHED_DELTA)
+        })
+        .chain(futures::stream::iter([sse_event(
+            "message_stop",
+            STREAM_STOP,
+        )]));
+        futures::stream::iter([sse_event("message_start", STREAM_START)])
+            .chain(rest)
+            .boxed()
+    })
+}
+
+/// An SSE stream that opens on a `message_start` reporting no cache, then
+/// reports 2000 tokens read from the prompt cache, and ends without a
+/// terminal event.
+fn upstream_stream_cut_after_usage() -> Router {
+    stream_member(|| {
+        futures::stream::iter([
+            sse_event("message_start", STREAM_START),
+            sse_event("message_delta", CACHED_DELTA),
+        ])
+        .boxed()
+    })
+}
+
+fn sse(
+    events: impl futures::Stream<Item = Result<Event, std::convert::Infallible>> + Send + 'static,
+) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        Sse::new(events),
+    )
+        .into_response()
+}
+
+/// Whether an Anthropic request body asks for a stream.
+fn asks_for_stream(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|request| request.get("stream").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn a_stream_pins_with_the_usage_its_head_reported() {
+    let (engine, cooldowns) = worth_engine_over(
+        upstream_stream_head_usage(),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // a's 500 sends the session's stream to b, whose head reports 2000
+    // cache tokens. The stream then stays open, so nothing but the commit
+    // could have recorded the pin.
+    let _open = engine
+        .execute_stream(session_saying("worth", "down-a", "sess-head", true))
+        .await
+        .expect("the stream fails over to b and commits");
+    await_cooldown(&cooldowns, "a").await;
+    let served = engine
+        .execute(session_saying("worth", "hello", "sess-head", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&served),
+        "from-b",
+        "a stream pins with the usage its head reported"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_pins_with_the_usage_its_final_frame_reported() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (engine, cooldowns) = worth_engine_over(
+        upstream_stream_final_usage(Arc::clone(&release)),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // b's head reports no usage: with the stream still open the session
+    // follows the configured order, a being back.
+    let stream = engine
+        .execute_stream(session_saying("worth", "down-a", "sess-final", true))
+        .await
+        .expect("the stream fails over to b and commits");
+    assert!(
+        stream
+            .head
+            .iter()
+            .all(|event| !matches!(event, CoreEvent::UsageDelta { .. })),
+        "the head reports no usage"
+    );
+    await_cooldown(&cooldowns, "a").await;
+    let open = engine
+        .execute(session_saying("worth", "hello", "sess-final", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&open),
+        "from-a",
+        "until the stream reports usage the session is not pinned"
+    );
+
+    // The final frame reports 2000 cache tokens.
+    release.notify_one();
+    stream_text(stream).await;
+    let closed = engine
+        .execute(session_saying("worth", "hello", "sess-final", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&closed),
+        "from-b",
+        "a stream pins with the usage its final frame reported"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_fails_after_reporting_usage_still_pins_with_it() {
+    let (engine, cooldowns) = worth_engine_over(
+        upstream_stream_cut_after_usage(),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // b's stream reports 2000 cache tokens, then ends without a terminal
+    // event.
+    let stream = engine
+        .execute_stream(session_saying("worth", "down-a", "sess-cut", true))
+        .await
+        .expect("the stream fails over to b and commits");
+    let mut events = stream.head;
+    let mut tail = stream.tail;
+    while let Some(event) = tail.next().await {
+        events.push(event);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::Error { .. })),
+        "the stream ends in an in-band error"
+    );
+    await_cooldown(&cooldowns, "a").await;
+    let served = engine
+        .execute(session_saying("worth", "hello", "sess-cut", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&served),
+        "from-b",
+        "the usage a failed stream reported still pins the session"
+    );
+}
+
+#[tokio::test]
+async fn a_usage_less_stream_head_does_not_unpin_an_already_pinned_session() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (engine, cooldowns) = worth_engine_over(
+        upstream_stream_final_usage(Arc::clone(&release)),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // First turn: pin sess-keep on b with 2000 cache tokens.
+    let first = engine
+        .execute_stream(session_saying("worth", "down-a", "sess-keep", true))
+        .await
+        .expect("fails over to b and commits");
+    release.notify_one();
+    stream_text(first).await;
+    await_cooldown(&cooldowns, "a").await;
+
+    // Second turn on the already-pinned session: stream commits on b with a
+    // usage-less head and stays open. A concurrent request must still hit b.
+    let open = engine
+        .execute_stream(session_saying("worth", "hello", "sess-keep", true))
+        .await
+        .expect("commits on pinned member b");
+    assert!(
+        open.head
+            .iter()
+            .all(|event| !matches!(event, CoreEvent::UsageDelta { .. })),
+        "the head carries no usage"
+    );
+    let during = engine
+        .execute(session_saying("worth", "hello", "sess-keep", false))
+        .await
+        .expect("concurrent request served");
+    assert_eq!(
+        response_text(&during),
+        "from-b",
+        "a usage-less stream head must not overwrite an existing pin with 0"
+    );
+
+    // Client disconnects before the final usage frame arrives; the pin holds.
+    drop(open);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let after_disconnect = engine
+        .execute(session_saying("worth", "hello", "sess-keep", false))
+        .await
+        .expect("post-disconnect request served");
+    assert_eq!(
+        response_text(&after_disconnect),
+        "from-b",
+        "disconnecting before final usage must not lose an existing pin"
+    );
+}
+
+#[tokio::test]
+async fn below_threshold_sessions_do_not_evict_a_warm_pinned_session() {
+    let (members, pool) = worth_pool(
+        upstream_by_prompt("b"),
+        AffinityConfig {
+            sticky: true,
+            pin_after_cache_tokens: Some(1024),
+            ..Default::default()
+        },
+    )
+    .await;
+    let registry =
+        Arc::new(ProviderRegistry::from_parts(members, vec![pool]).expect("registry with pools"));
+    let cooldowns = Arc::new(CooldownStore::new());
+    let affinity = Arc::new(AffinityTable::new(2));
+    let engine = EngineBuilder::new(test_config())
+        .providers(registry)
+        .cooldowns(Arc::clone(&cooldowns) as Arc<dyn Cooldowns>)
+        .affinity(affinity as Arc<dyn Affinity>)
+        .build()
+        .expect("engine builds");
+
+    // Pin sess-warm on b with 2000 cache tokens.
+    let warm = engine
+        .execute(session_saying("worth", "down-a cached", "sess-warm", false))
+        .await
+        .expect("served by b");
+    assert_eq!(response_text(&warm), "from-b");
+    await_cooldown(&cooldowns, "a").await;
+
+    // Ten unpinned single-turn sessions whose responses report < 1024 cache
+    // tokens must not occupy slots in the 2-slot AffinityTable.
+    for i in 0..10 {
+        let _ = engine
+            .execute(session_saying(
+                "worth",
+                "plain",
+                &format!("single-turn-{i}"),
+                false,
+            ))
+            .await
+            .expect("single turn served");
+    }
+
+    let still_warm = engine
+        .execute(session_saying("worth", "hello", "sess-warm", false))
+        .await
+        .expect("served");
+    assert_eq!(
+        response_text(&still_warm),
+        "from-b",
+        "below-threshold sessions must not evict a genuinely pinned warm session"
+    );
+}
+
+#[tokio::test]
+async fn a_pool_with_one_healthy_member_returning_spent_429_answers_as_exhausted_ladder() {
+    let cooling = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let spent = spawn_upstream(upstream_429_with(SPENT_FOR_3S, None)).await;
+    let cooldowns = Arc::new(CooldownStore::new());
+    cooldowns
+        .cooldown_provider(
+            "cooling",
+            time::OffsetDateTime::now_utc() + Duration::from_secs(30),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    let (engine, bus) = build_engine_on(
+        vec![
+            member("cooling", cooling, None),
+            member("spent", spent, None),
+        ],
+        vec![pool(
+            "half-spent",
+            vec!["cooling", "spent"],
+            ladder_retry(),
+            Default::default(),
+        )],
+        Arc::clone(&cooldowns) as Arc<dyn Cooldowns>,
+    );
+
+    // Non-streaming: only one call is made (to `spent`), yet the multi-member
+    // pool is now exhausted and must answer RetryExhausted (should_retry = false).
+    let error = engine
+        .execute(engine_request("half-spent", false))
+        .await
+        .expect_err("pool exhausted");
+    assert!(
+        matches!(error, EngineError::RetryExhausted { attempts: 1, .. }),
+        "multi-member pool with cooling sibling must wrap as RetryExhausted, got {error:?}"
+    );
+    assert!(!error.should_retry());
+    assert_eq!(error.status_code(), 429);
+    assert_eq!(attempts(&bus).len(), 1);
+
+    // Streaming: reset `spent`'s cooldown while `cooling` stays cooled.
+    let cooldowns_stream = Arc::new(CooldownStore::new());
+    cooldowns_stream
+        .cooldown_provider(
+            "cooling",
+            time::OffsetDateTime::now_utc() + Duration::from_secs(30),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    let cooling2 = spawn_upstream(upstream_json(StatusCode::OK, SPARE_OK_BODY)).await;
+    let spent2 = spawn_upstream(upstream_429_with(SPENT_FOR_3S, None)).await;
+    let (stream_engine, stream_bus) = build_engine_on(
+        vec![
+            member("cooling", cooling2, None),
+            member("spent", spent2, None),
+        ],
+        vec![pool(
+            "half-spent",
+            vec!["cooling", "spent"],
+            ladder_retry(),
+            Default::default(),
+        )],
+        cooldowns_stream as Arc<dyn Cooldowns>,
+    );
+    let stream_err = stream_engine
+        .execute_stream(engine_request("half-spent", true))
+        .await
+        .expect_err("stream pool exhausted");
+    assert!(
+        matches!(stream_err, EngineError::RetryExhausted { attempts: 1, .. }),
+        "multi-member stream pool with cooling sibling must wrap as RetryExhausted, got {stream_err:?}"
+    );
+    assert!(!stream_err.should_retry());
+    assert_eq!(stream_err.status_code(), 429);
+    assert_eq!(attempts(&stream_bus).len(), 1);
+}
+
+/// The member `request`'s answer names, a stream read to its end.
+async fn answered_by(engine: Engine, request: EngineRequest) -> String {
+    if request.core.stream {
+        let stream = engine
+            .execute_stream(request)
+            .await
+            .expect("the stream commits");
+        return stream_text(stream).await;
+    }
+    let response = engine.execute(request).await.expect("served");
+    response_text(&response)
+}
+
+/// `router` behind a pause of `delay` before each answer, so identical
+/// requests overlap in flight.
+fn paused(router: Router, delay: Duration) -> Router {
+    async fn pause(
+        axum::extract::State(delay): axum::extract::State<Duration>,
+        request: axum::extract::Request,
+        next: axum::middleware::Next,
+    ) -> axum::response::Response {
+        tokio::time::sleep(delay).await;
+        next.run(request).await
+    }
+    router.layer(axum::middleware::from_fn_with_state(delay, pause))
+}
+
+#[tokio::test]
+async fn a_served_copy_takes_no_turn_from_the_pool() {
+    // a weighs 3 and b 1, so a pool left to itself answers a, a, b, a, ...
+    // The original takes the first a; the three requests sent after the copy
+    // must take the next three turns. The rows are the ways a request is
+    // answered without an upstream call of its own, in the order the
+    // lifecycle meets them.
+    for (copied, stream, keyed, joins) in [
+        ("an idempotent replay", false, true, false),
+        ("a cache hit", false, false, false),
+        ("a single-flight join", false, false, true),
+        ("a stream's idempotent replay", true, true, false),
+        ("a stream's single-flight join", true, false, true),
+    ] {
+        // A paused upstream keeps the original in flight for the copy to
+        // join.
+        let pause = if joins {
+            Duration::from_millis(100)
+        } else {
+            Duration::ZERO
+        };
+        let mut members = Vec::new();
+        for tag in ["a", "b"] {
+            let router = if stream {
+                upstream_tagged_stream(tag, 0)
+            } else {
+                upstream_tagged(tag, 0).0
+            };
+            members.push(member(
+                tag,
+                spawn_upstream(paused(router, pause)).await,
+                None,
+            ));
+        }
+        let pool = routed(
+            "copies",
+            &["a", "b"],
+            PoolStrategy::Weighted,
+            &[("a", 3), ("b", 1)],
+            one_attempt(Duration::from_secs(30)),
+        );
+        let (engine, bus) = build_engine_caching(
+            members,
+            vec![pool],
+            MemoryCache::new(Duration::from_secs(60), 16),
+        );
+
+        let shared = || saying("copies", "shared", keyed.then_some("key"), stream);
+        let (first, second) = if joins {
+            // Boxed: the pair is over clippy's 16 KiB limit for one future.
+            Box::pin(futures::future::join(
+                answered_by(engine.clone(), shared()),
+                answered_by(engine.clone(), shared()),
+            ))
+            .await
+        } else {
+            (
+                answered_by(engine.clone(), shared()).await,
+                answered_by(engine.clone(), shared()).await,
+            )
+        };
+        assert_eq!(
+            [first, second],
+            ["from-a"; 2],
+            "{copied}: both requests are answered, and alike"
+        );
+        assert_eq!(
+            served_copies(&bus),
+            1,
+            "{copied}: one of the two was served as a copy"
+        );
+
+        let mut after = Vec::new();
+        for prompt in ["one", "two", "three"] {
+            after.push(answered_by(engine.clone(), saying("copies", prompt, None, stream)).await);
+        }
+        assert_eq!(
+            after,
+            ["from-a", "from-b", "from-a"],
+            "{copied}: the turns run on from where the original left them"
+        );
+    }
+}
 
 /// Builds the engine over `providers`/`pools` with the test's own cooldown
 /// store, so the passive-health view stays observable from the test.

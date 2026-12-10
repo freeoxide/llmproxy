@@ -15,9 +15,10 @@ workspace = true
 
 [features]
 default = ["sqlite"]
-# The persistent SQLite usage ledger (bundled C). Disabling leaves the event
-# types and in-process buses only, so embedders can run without rusqlite.
-sqlite = ["dep:rusqlite"]
+# The persistent SQLite usage ledger (bundled C) and the reported-usage
+# ingest that reads a post's JSON into it. Disabling leaves the event types
+# and in-process buses only, so embedders can run without rusqlite.
+sqlite = ["dep:rusqlite", "dep:serde_json"]
 # Exposes `RecordingBus` so downstream crates' integration tests can assert on
 # the event sequence. Not enabled in release builds.
 test-utils = []
@@ -26,6 +27,7 @@ test-utils = []
 llm-proxy-protocol = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 serde = { workspace = true }
+serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }

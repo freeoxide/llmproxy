@@ -741,6 +741,206 @@ server_name = "reload-test"
         );
     }
 
+    /// `[server.ollama]` mounts its routes when the router is built, so a
+    /// reload that switches it on cannot apply it: the refusal names the
+    /// section and the engine stands.
+    #[tokio::test]
+    async fn an_ollama_section_edit_is_refused_as_restart_required() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
+        write_provider(dir.path(), "prov", &endpoint, 1);
+        let _startup_config = write_config(dir.path(), "");
+        let state = state_for(dir.path()).await;
+        let engine_before = state.engine().expect("engine builds");
+
+        let edited = write_config(
+            dir.path(),
+            "\n[server.ollama]\nenabled = true\ntarget = \"prov\"\n",
+        );
+        let error = reload_registry(&state, &edited, None)
+            .await
+            .expect_err("the section cannot be applied by a reload");
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with("restart-required:"),
+            "the refusal carries the stable prefix operators grep for: {message}"
+        );
+        assert!(
+            message.contains("server.ollama"),
+            "the refusal names the section: {message}"
+        );
+        let engine_after = state.engine().expect("engine");
+        assert!(
+            Arc::ptr_eq(&engine_before, &engine_after),
+            "the engine was not swapped by a refused reload"
+        );
+    }
+
+    /// The sockets are bound when the daemon starts, so a reload cannot
+    /// turn `[server.tls]` on or off: the refusal names the section and the
+    /// engine stands.
+    #[tokio::test]
+    async fn a_tls_section_edit_is_refused_as_restart_required() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
+        write_provider(dir.path(), "prov", &endpoint, 1);
+        let _startup_config = write_config(dir.path(), "");
+        let state = state_for(dir.path()).await;
+        let engine_before = state.engine().expect("engine builds");
+
+        let edited = write_config(
+            dir.path(),
+            "\n[server.tls]\ncert = \"certs/localhost.crt\"\nkey = \"certs/localhost.key\"\n",
+        );
+        let error = reload_registry(&state, &edited, None)
+            .await
+            .expect_err("the section cannot be applied by a reload");
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with("restart-required:"),
+            "the refusal carries the stable prefix operators grep for: {message}"
+        );
+        assert!(
+            message.contains("server.tls"),
+            "the refusal names the section: {message}"
+        );
+        let engine_after = state.engine().expect("engine");
+        assert!(
+            Arc::ptr_eq(&engine_before, &engine_after),
+            "the engine was not swapped by a refused reload"
+        );
+    }
+
+    /// The guards of `[server.guardrails]` are built into the engine when
+    /// the daemon starts, so a reload cannot add or change them: the refusal
+    /// names the section and the engine stands.
+    #[tokio::test]
+    async fn a_guardrails_section_edit_is_refused_as_restart_required() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (endpoint, _addr) = spawn_echo_upstream(Duration::ZERO, 3).await;
+        write_provider(dir.path(), "prov", &endpoint, 1);
+        let _startup_config = write_config(dir.path(), "");
+        let state = state_for(dir.path()).await;
+        let engine_before = state.engine().expect("engine builds");
+
+        let edited = write_config(
+            dir.path(),
+            "\n[[server.guardrails.rules]]\npattern = 'sk-[a-z0-9]+'\naction = \"mask\"\n\
+             placeholder = \"[REDACTED]\"\n",
+        );
+        let error = reload_registry(&state, &edited, None)
+            .await
+            .expect_err("the section cannot be applied by a reload");
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with("restart-required:"),
+            "the refusal carries the stable prefix operators grep for: {message}"
+        );
+        assert!(
+            message.contains("server.guardrails"),
+            "the refusal names the section: {message}"
+        );
+        let engine_after = state.engine().expect("engine");
+        assert!(
+            Arc::ptr_eq(&engine_before, &engine_after),
+            "the engine was not swapped by a refused reload"
+        );
+    }
+
+    #[cfg(feature = "guardrails")]
+    async fn spawn_capturing_upstream() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/{*path}",
+            axum::routing::post(move |body: String| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().unwrap().push(body);
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"upstream says hi"}],"model":"m","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":2}}"#,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                tracing::trace!(%error, "reload-test upstream stopped");
+            }
+        });
+        (format!("http://{addr}/v1/messages"), captured)
+    }
+
+    /// A reload that leaves `[server.guardrails]` alone rebuilds the engine
+    /// over the same key: a digest placeholder survives the reload.
+    #[cfg(feature = "guardrails")]
+    #[tokio::test]
+    async fn a_reload_that_leaves_the_guardrails_section_alone_keeps_its_placeholders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (endpoint, captured) = spawn_capturing_upstream().await;
+        write_provider(dir.path(), "prov", &endpoint, 1);
+        let key_file = dir.path().join("guardrails.key");
+        let path = write_config(
+            dir.path(),
+            &format!(
+                "\n[server.guardrails]\nkey_file = \"{}\"\n\n[[server.guardrails.rules]]\n\
+                 pattern = 'hi'\naction = \"mask\"\n",
+                key_file.display()
+            ),
+        );
+        let state = state_for(dir.path()).await;
+
+        state
+            .engine()
+            .expect("engine builds")
+            .execute(engine_request("prov"))
+            .await
+            .expect("served before the reload");
+        let before = captured
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("the upstream saw a request");
+        assert!(
+            before.contains("[REDACTED:") && !before.contains("\"hi\""),
+            "the digest placeholder replaced the match: {before}"
+        );
+
+        write_provider(dir.path(), "prov", &endpoint, 2);
+        reload_registry(&state, &path, None)
+            .await
+            .expect("the reload applies");
+        state
+            .engine()
+            .expect("the engine after the reload")
+            .execute(engine_request("prov"))
+            .await
+            .expect("served after the reload");
+        let after = captured
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("the upstream saw a request");
+        let digest_of = |body: &str| {
+            body.split("[REDACTED:")
+                .nth(1)
+                .and_then(|rest| rest.split(']').next())
+                .unwrap_or_else(|| panic!("no digest placeholder in {body}"))
+                .to_owned()
+        };
+        assert_eq!(
+            digest_of(&before),
+            digest_of(&after),
+            "the same match keeps its placeholder across the reload: {before} vs {after}"
+        );
+    }
+
     /// The CLI port override outranks the file on reload too: the server
     /// keeps its `--port`, and the file's own port value does not turn every
     /// reload into a spurious `server.bind` refusal.

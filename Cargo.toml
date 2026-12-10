@@ -65,6 +65,7 @@ llm-proxy-store-redis = { path = "crates/llm-proxy-store-redis", version = "0.1.
 llm-proxy-store-postgres = { path = "crates/llm-proxy-store-postgres", version = "0.1.0" }
 llm-proxy-admin = { path = "crates/llm-proxy-admin", version = "0.1.0", default-features = false }
 llm-proxy-semantic-cache = { path = "crates/llm-proxy-semantic-cache", version = "0.1.0" }
+llm-proxy-guardrails = { path = "crates/llm-proxy-guardrails", version = "0.1.0" }
 llm-proxy-mcp = { path = "crates/llm-proxy-mcp", version = "0.1.0" }
 
 # Async / runtime

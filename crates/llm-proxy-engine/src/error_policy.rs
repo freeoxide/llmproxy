@@ -188,6 +188,7 @@ mod tests {
             body: String::new(),
             auth_owner: owner,
             retry_after: None,
+            quota_reset: None,
         };
         vec![
             EngineError::InvalidProviderName("x".to_owned()),

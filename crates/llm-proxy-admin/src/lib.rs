@@ -5,7 +5,9 @@
 //!
 //! Everything answers to `Authorization: Bearer <admin-token>` — the MCP
 //! endpoint reuses the admin API's auth, it does not have its own — and
-//! every response is `Cache-Control: no-store` (backlog 37).
+//! every response is `Cache-Control: no-store` (backlog 37). With a
+//! cooldown store attached, `/usage/cooldowns` lists what it is resting,
+//! why, and until when.
 //!
 //! The crate is opt-in: `llm-proxy-server` and the daemon build without
 //! it, and it never becomes a dependency of the engine.
@@ -32,14 +34,16 @@ use crate::auth::AdminAuth;
 
 /// The admin surface: what it serves depends on which pieces the builder
 /// was given — keys always need a [`ManagedKeys`], the usage views need
-/// the ledger reader, the config view needs the running [`AppConfig`],
-/// and `/metrics` needs the runtime [`llm_proxy_core::Metrics`].
+/// the ledger reader, the cooldown view the cooldown store, the config
+/// view the running [`AppConfig`], and `/metrics` the runtime
+/// [`llm_proxy_core::Metrics`].
 #[derive(Clone)]
 pub struct AdminSurface {
     pub(crate) auth: Arc<AdminAuth>,
     pub(crate) keys: Option<Arc<ManagedKeys>>,
     pub(crate) config: Option<Arc<llm_proxy_core::AppConfig>>,
     pub(crate) usage: Option<Arc<UsageReader>>,
+    pub(crate) cooldowns: Option<Arc<dyn llm_proxy_engine::Cooldowns>>,
     pub(crate) metrics: Option<Arc<llm_proxy_core::Metrics>>,
 }
 
@@ -49,6 +53,7 @@ impl std::fmt::Debug for AdminSurface {
             .field("has_keys", &self.keys.is_some())
             .field("has_config", &self.config.is_some())
             .field("has_usage", &self.usage.is_some())
+            .field("has_cooldowns", &self.cooldowns.is_some())
             .field("has_metrics", &self.metrics.is_some())
             .finish_non_exhaustive()
     }
@@ -63,6 +68,7 @@ impl AdminSurface {
             keys: None,
             config: None,
             usage: None,
+            cooldowns: None,
             metrics: None,
         }
     }
@@ -81,10 +87,21 @@ impl AdminSurface {
         self
     }
 
-    /// Serve the read-only usage views over the SQLite ledger.
+    /// Serve the usage views over the SQLite ledger, and `POST
+    /// /usage/requests` for usage an app reports. The views list the rows
+    /// the proxy wrote unless `/usage/requests` or `/usage/summary` is asked
+    /// for another source.
     #[must_use]
     pub fn usage(mut self, reader: UsageReader) -> Self {
         self.usage = Some(Arc::new(reader));
+        self
+    }
+
+    /// Serve `/usage/cooldowns` over this store: what it is resting, why,
+    /// and until when.
+    #[must_use]
+    pub fn cooldowns(mut self, cooldowns: Arc<dyn llm_proxy_engine::Cooldowns>) -> Self {
+        self.cooldowns = Some(cooldowns);
         self
     }
 
@@ -99,11 +116,13 @@ impl AdminSurface {
     }
 
     /// The admin router: the web UI at `/`, key management under `/keys`,
-    /// `/config`, the usage views under `/usage/*`, the MCP tools
-    /// endpoint at `/mcp`, and — when the metrics registry is attached —
-    /// the token-gated Prometheus exposition at `/metrics`. Admin auth,
-    /// `no-store` and panic-catching are applied here; every route is
-    /// read-only except key management.
+    /// `/config`, the usage views under `/usage/*` (cooldowns when a store
+    /// is attached), the MCP tools endpoint at `/mcp`, and — when the
+    /// metrics registry is attached — the token-gated Prometheus
+    /// exposition at `/metrics`. Admin auth, `no-store` and
+    /// panic-catching are applied here; every route is read-only except
+    /// key management and the reported-usage ingest at
+    /// `POST /usage/requests`.
     #[must_use = "the Router must be used with a server or merged into one"]
     pub fn router(self) -> Router {
         routes::router(self)
@@ -119,6 +138,10 @@ impl AdminSurface {
 
     pub(crate) fn usage_ref(&self) -> Option<&Arc<UsageReader>> {
         self.usage.as_ref()
+    }
+
+    pub(crate) fn cooldowns_ref(&self) -> Option<&Arc<dyn llm_proxy_engine::Cooldowns>> {
+        self.cooldowns.as_ref()
     }
 
     pub(crate) fn metrics_ref(&self) -> Option<&Arc<llm_proxy_core::Metrics>> {
