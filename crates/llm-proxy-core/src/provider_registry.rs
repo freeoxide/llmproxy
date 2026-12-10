@@ -85,13 +85,13 @@ pub struct ProviderAdapterTargetConfig {
     pub upstream_model: String,
     /// Optional static headers from the adapter config (e.g.
     /// `anthropic-version`), `Arc`-shared with the source
-    /// [`crate::provider_config::ProviderAdapterConfig`] so resolving a route
+    /// [`crate::ProviderAdapterConfig`] so resolving a route
     /// per request is a refcount bump, not a map clone. Downstream code that
     /// needs to mutate materializes an owned copy.
     pub headers: Arc<HashMap<String, String>>,
     /// Resolved inbound-header forwarding allowlist for this route: the
     /// configured names, or the protocol default
-    /// ([`crate::provider_config::default_forwarded_inbound_headers`]).
+    /// ([`crate::default_forwarded_inbound_headers`]).
     pub forward_inbound_headers: Arc<Vec<String>>,
     /// Per-route `lossy` opt-in from the adapter config.
     pub lossy: bool,
@@ -144,8 +144,8 @@ impl ProviderRegistry {
     /// Load all provider and pool TOML files from a directory.
     ///
     /// Reads every `*.toml` file in `path`, parses each as a
-    /// [`crate::provider_config::ProviderFile`] (a `[provider]` table) or a
-    /// [`crate::provider_config::PoolFile`] (a `[pool]` table), and indexes
+    /// [`crate::ProviderFile`] (a `[provider]` table) or a
+    /// [`crate::PoolFile`] (a `[pool]` table), and indexes
     /// them by name. Returns an error if:
     ///
     /// - the directory cannot be read,

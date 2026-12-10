@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use futures::stream::BoxStream;
-use llm_proxy_adapters::client_wire::ClientWireRequest;
+use llm_proxy_adapters::ClientWireRequest;
 use llm_proxy_core::ProviderRouteKind;
 use llm_proxy_protocol::core::{CoreEvent, CoreRequest, CoreResponse};
 use secrecy::SecretString;

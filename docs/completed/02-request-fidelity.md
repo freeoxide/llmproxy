@@ -107,10 +107,15 @@ tested OpenAI fields with a 200 and rejects common Anthropic fields with a 400.
   turns rejections into drops with logged warnings. `tool_choice` maps onto
   Gemini `toolConfig.functionCallingConfig` (auto/any/none and named tools;
   emitted only with tools present). `Opaque` blocks, document blocks and
-  images without a `base64`/`url` source are handled the same way. A failed
-  tool result (`tool_result.is_error`) crosses formats marked as failed: its
-  text is prefixed `[tool error] ` for Chat and Responses upstreams and sent
-  under `functionResponse.response.error` for Gemini.
+  images without a `base64`/`url` source are handled the same way. A tool
+  result crosses formats as the upstream's tool-result message: a Chat
+  upstream gets one `{role: "tool", content, tool_call_id}` message per
+  result, carrying the result text, and a `tool` turn that mixes results
+  with other blocks has those blocks rejected by name, or dropped with a
+  warning under `lossy`. A failed tool result (`tool_result.is_error`)
+  crosses formats marked as failed: its text is prefixed `[tool error] ` for
+  Chat and Responses upstreams and sent under
+  `functionResponse.response.error` for Gemini.
 - **Missing fields (step 4).** `stop_sequences`/`top_k` decode into core
   sampling and re-encode on Anthropic and Gemini (`topK`); `image_url` parts
   decode into a neutral image source that maps onto Anthropic `base64`/`url`
@@ -124,11 +129,15 @@ tested OpenAI fields with a 200 and rejects common Anthropic fields with a 400.
   unknown types are rejected naming `response_format.type`, and Anthropic
   keeps rejecting the field by name. Cross-format, `seed` maps onto Gemini
   `generationConfig.seed` from Chat-dialect clients only (a non-integer seed
-  is rejected naming the field, dropped under lossy); other client dialects
-  and non-Gemini targets keep rejecting it by name. Cross-format
-  `stop_sequences` have no Responses equivalent: strict routes reject naming
-  the field, `lossy` routes drop with a warning. Non-text blocks inside a
-  `tool_result` are rejected by name the same way (dropped under lossy).
+  is rejected naming the field, dropped under lossy); from Responses and
+  Anthropic clients, and on non-Gemini targets, strict routes reject it by
+  name and `lossy` routes drop it with a warning, so a Gemini target then
+  sends no `generationConfig.seed`. Cross-format `stop_sequences` have no
+  Responses equivalent: strict routes reject naming the field, `lossy`
+  routes drop with a warning. The same goes for
+  non-text blocks inside a `tool_result`, and in system messages for opaque
+  blocks, documents and images without a `base64`/`url` source (dropped
+  under lossy).
   `metadata.user_id` carries onto the Responses `user` field; where a drop is
   only attribution or a cache hint (Gemini `user_id`, non-Anthropic
   cache-control markers) it is an exempt debug-level log.
@@ -151,8 +160,11 @@ tested OpenAI fields with a 200 and rejects common Anthropic fields with a 400.
   ride the Anthropic client
   wire on `tool_use.signature`, for streamed tool calls too
   (`CoreEvent::ToolCallStart.signature` → the streamed `content_block_start`
-  `tool_use` block). An explicitly empty `reasoning_content`
-  round-trips as an empty thinking block instead of vanishing.
+  `tool_use` block), and the Gemini client wire as `thoughtSignature` on the
+  streamed `functionCall` part (`ToolCallStart.signature` → the part emitted
+  at `ToolCallStop`, the same part the non-streaming encoder builds). An
+  explicitly empty `reasoning_content` round-trips as an empty thinking block
+  instead of vanishing.
 - **Header allowlist (step 7, row 12, backlog 10).** `ProxyRequest` gained
   `forwarded_headers`; the pipeline selects inbound headers through the
   per-provider `forward_inbound_headers` config (defaulting to

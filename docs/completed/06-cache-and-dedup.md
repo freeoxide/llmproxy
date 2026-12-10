@@ -45,7 +45,8 @@ prompt caches from the proxy's own edits.
 
 - The `RequestDeduplicator`, `server.dedup_window` (now rejected as an unknown
   field) and the dedup metric are gone; identical requests are always answered.
-- Per-caller single-flight lives in the engine (`llm_proxy_engine::cache`):
+- Per-caller single-flight lives in the engine
+  (`llm_proxy_engine::SingleFlight`):
   identical concurrent requests from one caller share one upstream call.
   Non-streaming followers await the leader's outcome; streaming followers
   replay the leader's collected events. Nothing is retained after completion.

@@ -2171,7 +2171,7 @@ pub enum ConfigValidationError {
 /// ```
 /// use std::collections::HashMap;
 /// use std::sync::Arc;
-/// use llm_proxy_core::provider_config::{
+/// use llm_proxy_core::{
 ///     AuthStyle, ProviderAdapterConfig, ProviderConfig, ProviderRoutesConfig,
 ///     validate_provider_config,
 /// };
@@ -2211,7 +2211,7 @@ pub enum ConfigValidationError {
 ///
 /// ```
 /// use std::collections::HashMap;
-/// use llm_proxy_core::provider_config::{
+/// use llm_proxy_core::{
 ///     AuthStyle, ConfigValidationError, ProviderConfig, ProviderRoutesConfig,
 ///     validate_provider_config,
 /// };
@@ -3003,12 +3003,21 @@ pub fn bare_v1_target_problems(
 /// well: the auth middleware and the engine's admission are not rebuilt by
 /// a reload, so applying the rest of the file while they keep the old key
 /// material would silently keep authenticating a revoked token.
-#[must_use]
-pub fn restart_required_changes(current: &AppConfig, next: &AppConfig) -> Vec<String> {
+///
+/// # Errors
+///
+/// When a `[server]` snapshot cannot be rendered to JSON for the
+/// field-by-field comparison.
+pub fn restart_required_changes(
+    current: &AppConfig,
+    next: &AppConfig,
+) -> Result<Vec<String>, CoreError> {
     let mut changes = Vec::new();
 
-    let rendered = |config: &ServerConfig| serde_json::to_value(config).unwrap_or_default();
-    let (current_server, next_server) = (rendered(&current.server), rendered(&next.server));
+    let (current_server, next_server) = (
+        serde_json::to_value(&current.server)?,
+        serde_json::to_value(&next.server)?,
+    );
     if let (Some(current_map), Some(next_map)) =
         (current_server.as_object(), next_server.as_object())
     {
@@ -3075,7 +3084,7 @@ pub fn restart_required_changes(current: &AppConfig, next: &AppConfig) -> Vec<St
     if !mcp_matches(&current.mcp, &next.mcp) {
         changes.push("mcp".to_owned());
     }
-    changes
+    Ok(changes)
 }
 
 /// Whether two `[replica]` sections are interchangeable without a restart:
@@ -3192,7 +3201,7 @@ fn client_spec_matches(current: &ClientKeySpec, next: &ClientKeySpec) -> bool {
 /// Validates one pool definition in isolation: non-empty name and members,
 /// no duplicate members, a valid retry ladder. Membership and name collisions
 /// with providers are checked by
-/// [`ProviderRegistry::validate_pools`](crate::provider_registry::ProviderRegistry::validate_pools),
+/// [`ProviderRegistry::validate_pools`](crate::ProviderRegistry::validate_pools),
 /// which sees both sets.
 ///
 /// # Errors
@@ -3250,14 +3259,12 @@ pub(crate) fn validate_pool_config_against(
     Ok(())
 }
 
-/// A pool name is valid in the provider URL namespace under the same slug
-/// rule as provider names.
+/// A pool name is valid in the provider URL namespace exactly when it is a
+/// canonical provider name ([`is_valid_provider_name`]). Pools share the
+/// `/providers/{name}` routes with providers, so every pool name that loads is
+/// one the engine's URL path validator accepts.
 fn pool_name_is_slug(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    is_valid_provider_name(name)
 }
 
 fn validate_admin_mount(cfg: &AppConfig) -> Result<(), CoreError> {
@@ -4485,7 +4492,8 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
         let current = base_config();
         let mut next = current.clone();
         next.server.request_timeout = Duration::from_secs(120);
-        let changes = restart_required_changes(&current, &next);
+        let changes =
+            restart_required_changes(&current, &next).expect("restart-required changes are listed");
         assert_eq!(changes, vec!["server.request_timeout".to_owned()]);
     }
 
@@ -4495,7 +4503,11 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
         // Same key ids, different mode.
         let mut next = current.clone();
         next.auth.mode = AuthMode::None;
-        assert!(restart_required_changes(&current, &next).contains(&"auth.mode".to_owned()));
+        assert!(
+            restart_required_changes(&current, &next)
+                .expect("restart-required changes are listed")
+                .contains(&"auth.mode".to_owned())
+        );
         // A new key id.
         let mut next = current.clone();
         next.auth.clients.insert(
@@ -4503,7 +4515,9 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
             ClientKeySpec::Verifier(secrecy::SecretString::from("x")),
         );
         assert!(
-            restart_required_changes(&current, &next).contains(&"auth.clients".to_owned()),
+            restart_required_changes(&current, &next)
+                .expect("restart-required changes are listed")
+                .contains(&"auth.clients".to_owned()),
             "key ids are restart-required: verifiers feed the auth middleware"
         );
         // Admin token.
@@ -4512,7 +4526,11 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
             token: secrecy::SecretString::from("token"),
             key_store: None,
         });
-        assert!(restart_required_changes(&current, &next).contains(&"auth.admin".to_owned()));
+        assert!(
+            restart_required_changes(&current, &next)
+                .expect("restart-required changes are listed")
+                .contains(&"auth.admin".to_owned())
+        );
         // Storage ledger.
         let mut next = current.clone();
         next.storage = Some(StorageConfig {
@@ -4521,7 +4539,11 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
             max_rows: None,
             prune_interval: Duration::from_secs(3600),
         });
-        assert!(restart_required_changes(&current, &next).contains(&"storage".to_owned()));
+        assert!(
+            restart_required_changes(&current, &next)
+                .expect("restart-required changes are listed")
+                .contains(&"storage".to_owned())
+        );
     }
 
     /// The managed key store, the `[replica]` store and the `[mcp]` gateway
@@ -4543,7 +4565,8 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
             token: SecretString::from("admin-tok"),
             key_store: Some("keys.db".into()),
         });
-        let key_store_change = restart_required_changes(&current, &next);
+        let key_store_change =
+            restart_required_changes(&current, &next).expect("restart-required changes are listed");
         assert!(
             key_store_change.contains(&"auth.admin.key_store".to_owned()),
             "an added key_store is restart-required: {key_store_change:?}"
@@ -4564,7 +4587,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
         let mut next = current.clone();
         next.replica = None;
         assert_eq!(
-            restart_required_changes(&current, &next),
+            restart_required_changes(&current, &next).expect("restart-required changes are listed"),
             vec!["replica".to_owned()]
         );
         let mut next = current.clone();
@@ -4573,14 +4596,17 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
             url: SecretString::from("redis://b"),
             prefix: "p".to_owned(),
         });
-        let replica_change = restart_required_changes(&current, &next);
+        let replica_change =
+            restart_required_changes(&current, &next).expect("restart-required changes are listed");
         assert_eq!(
             replica_change,
             vec!["replica".to_owned()],
             "a rotated replica URL is restart-required even though it never renders"
         );
         assert!(
-            restart_required_changes(&current, &current).is_empty(),
+            restart_required_changes(&current, &current)
+                .expect("restart-required changes are listed")
+                .is_empty(),
             "a merely re-stated [replica] section still reloads"
         );
 
@@ -4597,19 +4623,22 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
         let mut next = current.clone();
         next.mcp = None;
         assert_eq!(
-            restart_required_changes(&current, &next),
+            restart_required_changes(&current, &next).expect("restart-required changes are listed"),
             vec!["mcp".to_owned()]
         );
         let mut next = current.clone();
         next.mcp = Some(mcp("t2"));
-        let mcp_change = restart_required_changes(&current, &next);
+        let mcp_change =
+            restart_required_changes(&current, &next).expect("restart-required changes are listed");
         assert_eq!(
             mcp_change,
             vec!["mcp".to_owned()],
             "a rotated gateway token is restart-required even though it never renders"
         );
         assert!(
-            restart_required_changes(&current, &current).is_empty(),
+            restart_required_changes(&current, &current)
+                .expect("restart-required changes are listed")
+                .is_empty(),
             "a merely re-stated [mcp] section still reloads"
         );
 
@@ -4632,7 +4661,9 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
         let current = base_config();
         let next = current.clone();
         assert!(
-            restart_required_changes(&current, &next).is_empty(),
+            restart_required_changes(&current, &next)
+                .expect("restart-required changes are listed")
+                .is_empty(),
             "an identical snapshot needs no restart"
         );
         // hot_reload itself flipping is a server change: the flag gates the
@@ -4640,7 +4671,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
         let mut next = current.clone();
         next.server.hot_reload = false;
         assert_eq!(
-            restart_required_changes(&current, &next),
+            restart_required_changes(&current, &next).expect("restart-required changes are listed"),
             vec!["server.hot_reload".to_owned()]
         );
     }
@@ -4661,7 +4692,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
             ClientKeySpec::Verifier(SecretString::from(rotated)),
         );
         assert_eq!(
-            restart_required_changes(&current, &next),
+            restart_required_changes(&current, &next).expect("restart-required changes are listed"),
             vec!["auth.clients.laptop".to_owned()],
             "a rotated verifier under an existing key id must be refused, naming the key"
         );
@@ -4691,7 +4722,7 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
             },
         );
         assert_eq!(
-            restart_required_changes(&current, &next),
+            restart_required_changes(&current, &next).expect("restart-required changes are listed"),
             vec!["auth.clients.laptop".to_owned()],
             "a tightened allowlist under an existing key id must be refused, naming the key"
         );
@@ -4718,7 +4749,9 @@ laptop = "$argon2id$v=19$m=8,t=1,p=1$c2FsdA$aGFzaA"
             },
         );
         assert!(
-            restart_required_changes(&current, &next).is_empty(),
+            restart_required_changes(&current, &next)
+                .expect("restart-required changes are listed")
+                .is_empty(),
             "the table spelling with only defaults is the same key as the bare string"
         );
     }

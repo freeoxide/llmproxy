@@ -80,6 +80,8 @@ mod tests {
             message: format!("upstream failed after echoing {MESSAGE_MARKER}"),
             http_status: 502,
             latency_ms: 5,
+            usage: None,
+            cost: None,
         })
     }
 

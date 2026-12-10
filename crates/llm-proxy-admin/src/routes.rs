@@ -2,6 +2,7 @@
 //! the MCP tools): key management, the sanitized config view, and the
 //! read-only usage views over the ledger.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
@@ -10,6 +11,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use llm_proxy_storage::{MAX_PAGE_LIMIT, RequestFilter, RequestsPage};
 use serde_json::{Value, json};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -291,23 +293,43 @@ async fn usage_summary(
 
 async fn usage_requests(
     State(state): State<AdminState>,
-    Query(params): Query<std::collections::HashMap<String, String>>,
+    Query(params): Query<HashMap<String, String>>,
 ) -> Response {
-    use llm_proxy_storage::{MAX_PAGE_LIMIT, RequestFilter};
-    let reader = match state.surface.usage_ref() {
-        Some(reader) => reader,
-        None => return admin_error("no usage views were attached to this surface".to_owned()),
+    match usage_requests_page(&state.surface, &params).await {
+        Ok(page) => (
+            StatusCode::OK,
+            axum::Json(json!({ "rows": page.rows, "next_cursor": page.next_cursor })),
+        )
+            .into_response(),
+        Err(error) => action_error(error),
+    }
+}
+
+/// One page of request rows over the usage ledger: at most `limit` rows
+/// (100 unless given, never more than [`MAX_PAGE_LIMIT`]) for `provider`
+/// when it is given. A `limit` that is not such an integer is the
+/// client's `400`; a missing usage reader or a failed query is a `500`.
+async fn usage_requests_page(
+    surface: &AdminSurface,
+    params: &HashMap<String, String>,
+) -> Result<RequestsPage, AdminActionError> {
+    let reader = surface.usage_ref().ok_or_else(|| {
+        AdminActionError::internal("no usage views were attached to this surface")
+    })?;
+    let limit = match params.get("limit") {
+        Some(raw) => raw.parse::<i64>().map_err(|parse_error| {
+            AdminActionError::invalid(format!(
+                "limit must be an integer between 1 and {MAX_PAGE_LIMIT}, got {raw:?} ({parse_error})"
+            ))
+        })?,
+        None => 100,
     };
-    let limit = params
-        .get("limit")
-        .and_then(|raw| raw.parse::<i64>().ok())
-        .unwrap_or(100);
     if !(1..=MAX_PAGE_LIMIT).contains(&limit) {
-        return action_error(AdminActionError::invalid(format!(
+        return Err(AdminActionError::invalid(format!(
             "limit must be between 1 and {MAX_PAGE_LIMIT}, got {limit}"
         )));
     }
-    let page = reader
+    reader
         .requests(RequestFilter {
             since_ms: None,
             until_ms: None,
@@ -315,15 +337,10 @@ async fn usage_requests(
             limit,
             cursor: None,
         })
-        .await;
-    match page {
-        Ok(page) => (
-            StatusCode::OK,
-            axum::Json(json!({ "rows": page.rows, "next_cursor": page.next_cursor })),
-        )
-            .into_response(),
-        Err(error) => admin_error(format!("the usage ledger query failed: {error}")),
-    }
+        .await
+        .map_err(|error| {
+            AdminActionError::internal(format!("the usage ledger query failed: {error}"))
+        })
 }
 
 async fn usage_keys(State(state): State<AdminState>) -> Response {

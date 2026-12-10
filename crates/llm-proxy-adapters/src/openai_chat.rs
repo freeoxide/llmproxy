@@ -304,12 +304,12 @@ impl OpenAiChatStreamDecoder {
 /// source (`{"type":"url",...}` / `{"type":"base64",...}`) maps back onto the
 /// OpenAI `image_url` shape (base64 sources become `data:` URIs).
 fn encode_user_content(content: &[CoreContent]) -> serde_json::Value {
+    warn_dropped("user message", content, is_carried_by_user_turn);
     let has_media = content
         .iter()
         .any(|c| matches!(c, CoreContent::Image { .. }));
     if !has_media {
-        let text = collect_text(content);
-        return serde_json::Value::String(text);
+        return serde_json::Value::String(text_of(content));
     }
     let mut parts = Vec::new();
     for c in content {
@@ -324,15 +324,14 @@ fn encode_user_content(content: &[CoreContent]) -> serde_json::Value {
                     parts.push(part);
                 }
             }
-            other => {
-                tracing::warn!(
-                    ?other,
-                    "OpenAI Chat: dropping unsupported user content block during encode"
-                );
-            }
+            _ => {}
         }
     }
     serde_json::Value::Array(parts)
+}
+
+fn is_carried_by_user_turn(block: &CoreContent) -> bool {
+    is_text(block) || is_tool_result(block) || matches!(block, CoreContent::Image { .. })
 }
 
 /// Maps a neutral core image source onto an OpenAI `image_url` content part.
@@ -364,11 +363,14 @@ fn neutral_image_to_openai_part(source: &serde_json::Value) -> Option<serde_json
     }
 }
 
+/// Folds one assistant content block into the message's tool calls and
+/// reasoning text. A `ToolUse` block whose `input` cannot be serialized
+/// fails the encode instead of being sent with empty arguments.
 fn encode_assistant_content(
     content: &CoreContent,
     tool_calls: &mut Vec<ToolCall>,
     reasoning_content: &mut Option<String>,
-) {
+) -> Result<(), ProviderError> {
     match content {
         // An empty Thinking block means the client explicitly replayed an
         // empty `reasoning_content`; providers that require the field on
@@ -380,7 +382,7 @@ fn encode_assistant_content(
         CoreContent::ToolUse {
             id, name, input, ..
         } => {
-            let arguments = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_owned());
+            let arguments = serde_json::to_string(input)?;
             tool_calls.push(ToolCall {
                 index: None,
                 id: (!id.is_empty()).then(|| id.clone()),
@@ -398,6 +400,7 @@ fn encode_assistant_content(
             );
         }
     }
+    Ok(())
 }
 
 fn push_tool_result_messages(content: &[CoreContent], messages: &mut Vec<ChatMessage>) {
@@ -428,6 +431,71 @@ fn push_tool_result_messages(content: &[CoreContent], messages: &mut Vec<ChatMes
             is_error: None,
         });
     }
+}
+
+fn warn_missing_tool_use_id() {
+    tracing::warn!(
+        "OpenAI Chat: Tool message has empty tool_use_id; downstream protocols may reject this"
+    );
+}
+
+fn encode_tool_role_turn(
+    m: usize,
+    content: &[CoreContent],
+    lossy: bool,
+    messages: &mut Vec<ChatMessage>,
+) -> Result<(), ProviderError> {
+    if !content.iter().any(is_tool_result) {
+        warn_dropped("tool message", content, is_text);
+        warn_missing_tool_use_id();
+        messages.push(ChatMessage {
+            role: "tool".to_owned(),
+            content: serde_json::Value::String(text_of(content)),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            name: None,
+            tool_call_id: Some(String::new()),
+            cache_control: None,
+            refusal: None,
+            is_error: None,
+        });
+        return Ok(());
+    }
+
+    let loose: Vec<String> = content
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| !is_tool_result(block))
+        .map(|(b, block)| {
+            format!(
+                "messages[{m}].content[{b}] type={}",
+                content_type_name(block)
+            )
+        })
+        .collect();
+    if !loose.is_empty() {
+        if !lossy {
+            return Err(ProviderError::InvalidRequest(format!(
+                "content block(s) [{}] have no {} equivalent beside a tool result in a tool \
+                 message; remove them or enable the route's lossy mode",
+                loose.join(", "),
+                protocols::OPENAI_CHAT_COMPLETIONS,
+            )));
+        }
+        tracing::warn!(
+            blocks = ?loose,
+            "lossy route: dropping content blocks with no provider equivalent"
+        );
+    }
+    if content.iter().any(has_empty_tool_use_id) {
+        warn_missing_tool_use_id();
+    }
+    push_tool_result_messages(content, messages);
+    Ok(())
+}
+
+fn has_empty_tool_use_id(block: &CoreContent) -> bool {
+    matches!(block, CoreContent::ToolResult { tool_use_id, .. } if tool_use_id.is_empty())
 }
 
 impl OpenAiChatAdapter {
@@ -594,7 +662,7 @@ fn encode_normalized_request(
         }
     }
 
-    for msg in &core.messages {
+    for (m, msg) in core.messages.iter().enumerate() {
         match msg.role {
             CoreRole::User => {
                 let content = encode_user_content(&msg.content);
@@ -620,12 +688,12 @@ fn encode_normalized_request(
                 push_tool_result_messages(&msg.content, &mut messages);
             }
             CoreRole::Assistant => {
-                let text = collect_text(&msg.content);
+                let text = text_of(&msg.content);
                 let mut tool_calls = Vec::new();
                 let mut reasoning_content: Option<String> = None;
 
                 for content in &msg.content {
-                    encode_assistant_content(content, &mut tool_calls, &mut reasoning_content);
+                    encode_assistant_content(content, &mut tool_calls, &mut reasoning_content)?;
                 }
 
                 let content = if text.is_empty() && !tool_calls.is_empty() {
@@ -647,7 +715,8 @@ fn encode_normalized_request(
                 });
             }
             CoreRole::System => {
-                let text = collect_text(&msg.content);
+                warn_dropped("system message", &msg.content, is_text);
+                let text = text_of(&msg.content);
                 if !text.is_empty() {
                     messages.push(ChatMessage {
                         role: "system".to_owned(),
@@ -663,34 +732,11 @@ fn encode_normalized_request(
                 }
             }
             CoreRole::Tool => {
-                let text = collect_text(&msg.content);
-                let tool_use_id = msg
-                    .content
-                    .iter()
-                    .find_map(|c| match c {
-                        CoreContent::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                if tool_use_id.is_empty() {
-                    tracing::warn!(
-                        "OpenAI Chat: Tool message has empty tool_use_id; downstream protocols may reject this"
-                    );
-                }
-                messages.push(ChatMessage {
-                    role: "tool".to_owned(),
-                    content: serde_json::Value::String(text),
-                    reasoning_content: None,
-                    tool_calls: Vec::new(),
-                    name: None,
-                    tool_call_id: Some(tool_use_id),
-                    cache_control: None,
-                    refusal: None,
-                    is_error: None,
-                });
+                encode_tool_role_turn(m, &msg.content, target.lossy, &mut messages)?;
             }
             _ => {
-                let text = collect_text(&msg.content);
+                warn_dropped("message", &msg.content, is_text);
+                let text = text_of(&msg.content);
                 if !text.is_empty() {
                     messages.push(ChatMessage {
                         role: "user".to_owned(),
@@ -926,29 +972,70 @@ impl OpenAiChatAdapter {
     }
 }
 
-fn collect_text(content: &[CoreContent]) -> String {
+fn is_text(content: &CoreContent) -> bool {
+    matches!(content, CoreContent::Text { .. })
+}
+
+fn is_tool_result(content: &CoreContent) -> bool {
+    matches!(content, CoreContent::ToolResult { .. })
+}
+
+fn content_type_name(content: &CoreContent) -> &'static str {
+    match content {
+        CoreContent::Text { .. } => "text",
+        CoreContent::Image { .. } => "image",
+        CoreContent::Document { .. } => "document",
+        CoreContent::Audio { .. } => "audio",
+        CoreContent::Video { .. } => "video",
+        CoreContent::ToolUse { .. } => "tool_use",
+        CoreContent::ToolResult { .. } => "tool_result",
+        CoreContent::Thinking { .. } => "thinking",
+        CoreContent::RedactedThinking { .. } => "redacted_thinking",
+        CoreContent::Refusal { .. } => "refusal",
+        CoreContent::Opaque { .. } => "opaque",
+        _ => "unknown",
+    }
+}
+
+fn warn_dropped(site: &str, content: &[CoreContent], carried: impl Fn(&CoreContent) -> bool) {
+    for block in content {
+        if !carried(block) {
+            tracing::warn!(
+                ?block,
+                site,
+                "OpenAI Chat: dropping unsupported content block during encode"
+            );
+        }
+    }
+}
+
+fn text_of(content: &[CoreContent]) -> String {
     let mut text = String::new();
-    for c in content {
-        match c {
-            CoreContent::Text { text: t, cache } => {
-                if cache.is_some() {
-                    // A cache hint with no effect on the model output;
-                    // exempt rather than a rejected field.
-                    tracing::debug!(
-                        "OpenAI Chat: cache_control is not supported, dropping cache marker"
-                    );
-                }
-                text.push_str(t);
-            }
-            other => {
-                tracing::warn!(
-                    ?other,
-                    "OpenAI Chat: dropping non-text content block during collect_text"
+    for block in content {
+        if let CoreContent::Text { text: t, cache } = block {
+            if cache.is_some() {
+                // A cache hint with no effect on the model output;
+                // exempt rather than a rejected field.
+                tracing::debug!(
+                    "OpenAI Chat: cache_control is not supported, dropping cache marker"
                 );
             }
+            text.push_str(t);
         }
     }
     text
+}
+
+fn collect_text(result_content: &[CoreContent]) -> String {
+    // A non-Text inner block gets here only on a lossy route: a strict route
+    // was already rejected by name by check_cross_format_content (fix brief 02-20).
+    for block in result_content.iter().filter(|block| !is_text(block)) {
+        tracing::warn!(
+            ?block,
+            "OpenAI Chat: dropping non-text content block during collect_text"
+        );
+    }
+    text_of(result_content)
 }
 
 #[cfg(test)]

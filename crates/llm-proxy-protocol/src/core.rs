@@ -206,9 +206,10 @@ pub enum CoreContent {
         text: String,
     },
     /// A client block the core does not model (an Anthropic `server_tool_use`
-    /// or `web_search_tool_result` replay, an MCP block, ...), carried as its
-    /// raw wire JSON. Only same-format passthrough can forward it; cross-format
-    /// it is rejected by name.
+    /// or `web_search_tool_result` replay, an OpenAI Chat `input_audio` or
+    /// `file` part, an MCP block, ...), carried as its raw wire JSON. Only
+    /// same-format passthrough can forward it; cross-format it is rejected by
+    /// name.
     Opaque {
         /// The raw wire block; `Debug` shows only its `type`.
         block: serde_json::Value,
@@ -584,7 +585,10 @@ impl fmt::Debug for SamplingOptions {
 pub struct RequestMetadata {
     /// Optional user identifier.
     pub user_id: Option<String>,
-    /// Arbitrary key-value pairs for opaque data.
+    /// Arbitrary key-value pairs for opaque data: the request fields the
+    /// client sent but the typed decode does not know, and the unmodeled
+    /// input client decoders record alongside them (see [`crate::client`]).
+    /// No adapter reads it; a cache keying on the request digests it.
     pub raw: serde_json::Map<String, serde_json::Value>,
 }
 

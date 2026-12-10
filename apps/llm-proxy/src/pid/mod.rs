@@ -2,7 +2,7 @@
 //! the PID file, plus restrictive file permissions. Daemon bookkeeping lives
 //! in the app crate (plan 03, step 7), not in the shared libraries.
 
-pub mod manager;
+mod manager;
 pub use manager::{PidError, PidManager};
 
 use std::io::Write;

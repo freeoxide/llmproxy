@@ -2,7 +2,7 @@
 //!
 //! The BPE rank tables for the supported OpenAI encodings are bundled at
 //! compile time, so counting requires no network access and works offline.
-//! [`Counter`](super::Counter) remains the public front door: it dispatches
+//! [`Counter`](crate::Counter) remains the public front door: it dispatches
 //! to a [`TiktokenTokenizer`] for known OpenAI model ids and falls back to a
 //! [`HeuristicTokenizer`](super::tokenizer::HeuristicTokenizer)
 //! (~4 chars/token) for everything else, so the

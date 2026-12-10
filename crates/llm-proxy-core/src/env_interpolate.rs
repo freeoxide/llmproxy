@@ -1,58 +1,67 @@
 //! Shared environment-variable interpolation for configuration files.
 
-use regex::Regex;
+const ENV_VAR_OPEN: &str = "${";
 
-#[expect(
-    clippy::expect_used,
-    reason = "the pattern is a compile-time-constant regex literal; a failure is a programming \
-              error caught the moment this static is first used, not a runtime input"
-)]
-static ENV_VAR_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(r"\$\{([A-Za-z0-9_]+)\}").expect("env var regex is valid")
-});
-
-pub(crate) fn env_var_regex() -> &'static Regex {
-    &ENV_VAR_RE
-}
-
-/// Replace `${ENV_VAR}` patterns in `input` with the value of the
-/// corresponding environment variable; unset variables are left as-is.
-///
-/// # Trust boundary
-///
-/// Values are substituted as raw text, so a misconfigured environment
-/// variable can inject arbitrary TOML structure into the output.
-///
-/// Interpolation runs on the whole raw file content before parsing;
-/// `{model}`-style single-brace patterns are **not** interpolated.
+/// Replace each `${ENV_VAR}` in `input` with the variable's value; unset variables stay
+/// as-is and `{model}`-style single braces are never interpolated. Values are substituted
+/// as raw text, so a misconfigured variable can inject arbitrary TOML structure into the output.
 pub fn interpolate_env_vars(input: &str) -> String {
-    let re = env_var_regex();
-    re.replace_all(input, |caps: &regex::Captures<'_>| {
-        let var_name = &caps[1];
-        std::env::var(var_name).unwrap_or_else(|_| caps[0].to_owned())
-    })
-    .into_owned()
+    let mut interpolated = String::with_capacity(input.len());
+    let mut segments = input.split(ENV_VAR_OPEN);
+    interpolated.push_str(segments.next().unwrap_or_default());
+    for after_open in segments {
+        match reference_in(after_open) {
+            Some((name, rest)) => {
+                match std::env::var(name) {
+                    Ok(value) => interpolated.push_str(&value),
+                    Err(_) => {
+                        interpolated.push_str(ENV_VAR_OPEN);
+                        interpolated.push_str(name);
+                        interpolated.push('}');
+                    }
+                }
+                interpolated.push_str(rest);
+            }
+            None => {
+                interpolated.push_str(ENV_VAR_OPEN);
+                interpolated.push_str(after_open);
+            }
+        }
+    }
+    interpolated
 }
 
 /// Check whether `s` contains an unresolved `${VAR}` pattern.
 ///
 /// Returns the first variable name found, or `None` if no pattern remains.
 pub fn find_unresolved_env_var(s: &str) -> Option<String> {
-    let re = env_var_regex();
-    re.captures(s).map(|caps| caps[1].to_owned())
+    env_var_names(s).next().map(str::to_owned)
 }
 
 /// Find all `${VAR}` patterns in `s` and return them as `(var_name,
 /// resolved_value)` pairs; the value is `None` when the variable is unset.
 pub fn find_env_var_refs(s: &str) -> Vec<(String, Option<String>)> {
-    let re = env_var_regex();
-    re.captures_iter(s)
-        .map(|caps| {
-            let var_name = caps[1].to_owned();
-            let value = std::env::var(&var_name).ok();
-            (var_name, value)
-        })
+    env_var_names(s)
+        .map(|name| (name.to_owned(), std::env::var(name).ok()))
         .collect()
+}
+
+fn is_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn reference_in(after_open: &str) -> Option<(&str, &str)> {
+    let (name, rest) = after_open.split_once('}')?;
+    is_env_var_name(name).then_some((name, rest))
+}
+
+fn env_var_names(s: &str) -> impl Iterator<Item = &str> {
+    s.split(ENV_VAR_OPEN)
+        .skip(1)
+        .filter_map(|after_open| reference_in(after_open).map(|(name, _)| name))
 }
 
 #[cfg(test)]
