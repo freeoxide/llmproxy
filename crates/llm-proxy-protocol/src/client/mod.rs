@@ -143,3 +143,146 @@ pub enum ProtocolError {
     #[error("skippable encode: {0}")]
     EncodeSkippable(String),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unmodeled(metadata: &RequestMetadata) -> &serde_json::Value {
+        metadata
+            .raw
+            .get(UNMODELED_INPUT_KEY)
+            .expect("unmodeled input is recorded under the reserved key")
+    }
+
+    #[test]
+    fn record_unmodeled_input_groups_details_by_kind_in_recording_order() {
+        let mut metadata = RequestMetadata::default();
+        record_unmodeled_input(
+            &mut metadata,
+            "tool",
+            serde_json::json!({"type": "web_search"}),
+        );
+        record_unmodeled_input(
+            &mut metadata,
+            "tool",
+            serde_json::json!({"type": "code_execution"}),
+        );
+        record_unmodeled_input(
+            &mut metadata,
+            "thinkingConfig",
+            serde_json::json!({"thinkingBudget": 0}),
+        );
+
+        assert_eq!(
+            unmodeled(&metadata),
+            &serde_json::json!({
+                "tool": [
+                    {"type": "web_search"},
+                    {"type": "code_execution"},
+                ],
+                "thinkingConfig": [{"thinkingBudget": 0}],
+            }),
+            "details accumulate per kind, in the order recorded"
+        );
+    }
+
+    #[test]
+    fn record_unmodeled_input_replaces_a_non_object_under_the_reserved_key() {
+        // A client field that happens to carry the reserved key is replaced,
+        // not merged into or panicked on.
+        let mut metadata = RequestMetadata::default();
+        metadata.raw.insert(
+            UNMODELED_INPUT_KEY.to_owned(),
+            serde_json::json!("client-supplied"),
+        );
+        record_unmodeled_input(
+            &mut metadata,
+            "tool",
+            serde_json::json!({"googleSearch": {}}),
+        );
+        assert_eq!(
+            unmodeled(&metadata),
+            &serde_json::json!({"tool": [{"googleSearch": {}}]}),
+            "the scalar under the reserved key is gone, the record stands alone"
+        );
+    }
+
+    #[test]
+    fn record_unmodeled_input_appends_to_an_existing_object_record() {
+        let mut metadata = RequestMetadata::default();
+        metadata.raw.insert(
+            UNMODELED_INPUT_KEY.to_owned(),
+            serde_json::json!({"preexisting": [1]}),
+        );
+        record_unmodeled_input(&mut metadata, "tool", serde_json::json!({"strict": true}));
+        assert_eq!(
+            unmodeled(&metadata),
+            &serde_json::json!({
+                "preexisting": [1],
+                "tool": [{"strict": true}],
+            }),
+            "an object already under the reserved key keeps its entries"
+        );
+    }
+
+    #[test]
+    fn record_unconsumed_keys_records_only_unconsumed_non_null_keys() {
+        let mut metadata = RequestMetadata::default();
+        let object = serde_json::json!({
+            "type": "function",
+            "name": "get_weather",
+            "strict": true,
+            "description": null,
+        });
+        record_unconsumed_keys(
+            &mut metadata,
+            "tool",
+            object.as_object().expect("object"),
+            &["type", "name"],
+        );
+        assert_eq!(
+            unmodeled(&metadata),
+            &serde_json::json!({"tool": [{"strict": true}]}),
+            "consumed keys and null-valued keys record nothing"
+        );
+    }
+
+    #[test]
+    fn record_unconsumed_keys_treats_snake_case_and_case_variants_as_consumed() {
+        let mut metadata = RequestMetadata::default();
+        let object = serde_json::json!({
+            "function_declarations": [],
+            "FunctionDeclarations": [],
+            "extra": 1,
+        });
+        record_unconsumed_keys(
+            &mut metadata,
+            "tool",
+            object.as_object().expect("object"),
+            &["functionDeclarations"],
+        );
+        assert_eq!(
+            unmodeled(&metadata),
+            &serde_json::json!({"tool": [{"extra": 1}]}),
+            "underscore/case spellings of a consumed key are consumed too"
+        );
+    }
+
+    #[test]
+    fn record_unconsumed_keys_records_nothing_when_every_key_is_consumed() {
+        let mut metadata = RequestMetadata::default();
+        let object = serde_json::json!({"type": "function", "name": null});
+        record_unconsumed_keys(
+            &mut metadata,
+            "tool",
+            object.as_object().expect("object"),
+            &["type", "name"],
+        );
+        assert!(
+            metadata.raw.get(UNMODELED_INPUT_KEY).is_none(),
+            "a fully consumed object leaves no unmodeled-input record: {:?}",
+            metadata.raw
+        );
+    }
+}

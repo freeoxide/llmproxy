@@ -537,4 +537,286 @@ mod tests {
             "trailing quote/brace must be preserved, got: {result}"
         );
     }
+
+    /// The fourteen reference regular expressions the scanner replaced,
+    /// verbatim and in application order (each replaces every match with
+    /// "***"). Kept here only so the equivalence test below can compile
+    /// them and compare outputs.
+    fn reference_patterns() -> Vec<regex::Regex> {
+        const C: &str = r"A-Za-z0-9_.\-/+=";
+        [
+            format!(r"sk-proj-[{C}]{{10,}}"),
+            format!(r"sk-ant-api03-[{C}]{{10,}}"),
+            format!(r"sk-ant-[{C}]{{10,}}"),
+            format!(r"sk-live-[{C}]{{10,}}"),
+            format!(r"sk-test-[{C}]{{10,}}"),
+            format!(r"sk_live_[{C}]{{10,}}"),
+            format!(r"sk_test_[{C}]{{10,}}"),
+            format!(r"sk-[{C}]{{20,}}"),
+            format!(r"AIza[{C}]{{30,}}"),
+            format!(r"key-[{C}]{{20,}}"),
+            format!(r"Bearer eyJ[{C}]{{10,}}"),
+            format!(r"Bearer [{C}]{{20,}}"),
+            format!(r"(?i)key=[{C}]{{20,}}"),
+            format!(r"(?i)token=[{C}]{{20,}}"),
+        ]
+        .iter()
+        .map(|pattern| regex::Regex::new(pattern).expect("reference pattern compiles"))
+        .collect()
+    }
+
+    fn reference_redact(patterns: &[regex::Regex], body: &str) -> String {
+        let mut out = body.to_owned();
+        for re in patterns {
+            out = re.replace_all(&out, "***").into_owned();
+        }
+        out
+    }
+
+    /// Boundary cases: empty and short strings, plus every prefix below,
+    /// at, and past its minimum run — bare, embedded, with varied and
+    /// all-special credential runs, each terminated by a delimiter, and
+    /// each run broken by a non-credential character at min_run - 1.
+    fn redaction_boundary_cases() -> Vec<String> {
+        let mut cases: Vec<String> = vec![
+            String::new(),
+            "a".to_owned(),
+            " ".to_owned(),
+            "sk".to_owned(),
+            "sk-".to_owned(),
+            "key=".to_owned(),
+            "Bearer".to_owned(),
+            "Bearer ".to_owned(),
+            "AIza".to_owned(),
+            "é".to_owned(),
+            "\u{1F511}".to_owned(),
+            "the desk-area is reserved".to_owned(),
+            "key-value store".to_owned(),
+        ];
+        let prefixes: [(&str, usize); 14] = [
+            ("sk-proj-", 10),
+            ("sk-ant-api03-", 10),
+            ("sk-ant-", 10),
+            ("sk-live-", 10),
+            ("sk-test-", 10),
+            ("sk_live_", 10),
+            ("sk_test_", 10),
+            ("sk-", 20),
+            ("AIza", 30),
+            ("key-", 20),
+            ("Bearer eyJ", 10),
+            ("Bearer ", 20),
+            ("key=", 20),
+            ("token=", 20),
+        ];
+        let terminators = [
+            " ",
+            "\"",
+            "'",
+            "<",
+            ">",
+            ":",
+            ";",
+            ",",
+            "\n",
+            "*",
+            "é",
+            "\u{1F511}",
+            "!",
+            "?",
+            "(",
+            ")",
+        ];
+        for (prefix, min_run) in prefixes {
+            for run_len in [0, 1, min_run - 1, min_run, min_run + 1, min_run + 5] {
+                let run = "a".repeat(run_len);
+                cases.push(format!("{prefix}{run}"));
+                cases.push(format!("error: {prefix}{run} end"));
+                let varied: String = "Ab3._-/+=zZ09".chars().cycle().take(run_len).collect();
+                cases.push(format!("x {prefix}{varied} y"));
+                let specials: String = "._-/+=Aa09".chars().cycle().take(run_len).collect();
+                cases.push(format!("{prefix}{specials}"));
+                for terminator in terminators {
+                    cases.push(format!("{prefix}{run}{terminator}tail"));
+                }
+            }
+            cases.push(format!(
+                "{prefix}{}\u{00E9}{}",
+                "a".repeat(min_run - 1),
+                "b".repeat(25)
+            ));
+            cases.push(format!(
+                "{prefix}{}\n{}",
+                "a".repeat(min_run - 1),
+                "b".repeat(25)
+            ));
+        }
+        cases
+    }
+
+    /// Case-folding cases (case-insensitive key=/token= variants including
+    /// the Unicode folds of k and s, and wrong-case case-sensitive
+    /// prefixes), dotted/base64 runs, overlapping and adjacent prefixes,
+    /// non-ASCII boundaries, and several secrets in one body.
+    fn redaction_folding_overlap_cases() -> Vec<String> {
+        let mut cases: Vec<String> = Vec::new();
+        for prefix in [
+            "key=", "KEY=", "Key=", "kEy=", "keY=", "token=", "TOKEN=", "Token=", "tOkEn=",
+        ] {
+            for run_len in [19, 20, 21] {
+                cases.push(format!("err {prefix}{}", "a".repeat(run_len)));
+            }
+        }
+        // Unicode simple case folding: the Kelvin sign folds to k, the long
+        // s folds to s. They count inside a case-insensitive prefix and
+        // credential run, and not inside a case-sensitive one.
+        cases.push(format!("\u{212A}ey={}", "a".repeat(20)));
+        cases.push(format!("to\u{212A}en={}", "a".repeat(20)));
+        cases.push(format!("key={}\u{212A}", "a".repeat(19)));
+        cases.push(format!("key={}\u{017F}", "a".repeat(19)));
+        cases.push(format!("token={}\u{212A}{}", "a".repeat(10), "b".repeat(9)));
+        cases.push(format!("TOKEN={}\u{017F}{}", "a".repeat(10), "b".repeat(9)));
+        cases.push(format!("sk-{}\u{212A}", "a".repeat(19)));
+        cases.push(format!("sk-{}\u{017F}", "a".repeat(19)));
+        cases.push(format!("sk-proj-{}\u{212A}", "a".repeat(9)));
+        for prefix in [
+            "SK-PROJ-", "Sk-Proj-", "SK-", "KEY-", "bearer ", "BEARER ", "aiza",
+        ] {
+            cases.push(format!("{prefix}{}", "a".repeat(35)));
+        }
+        cases.push(
+            "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+                .to_owned(),
+        );
+        cases.push(format!(
+            "sk-proj-{}.{}",
+            "AbCdEfGh1234567890", "T3BlbkFJabc123def456"
+        ));
+        cases.push(format!(
+            "key={}.{}",
+            "abCdEf1234567890", "KLuMnO1234567890abcd"
+        ));
+        for overlapping in [
+            "sk-ant-api03-aaaaaaaaaa".to_owned(),
+            format!("sk-ant-api03-{}", "a".repeat(9)),
+            format!("sk-sk-{}", "a".repeat(20)),
+            format!("sk-proj-sk-live-{}", "a".repeat(20)),
+            format!("key=key={}", "a".repeat(25)),
+            format!("key=token={}", "a".repeat(25)),
+            format!("token=key={}", "a".repeat(25)),
+            format!("Bearer Bearer {}", "a".repeat(24)),
+            format!("Bearer eyJeyJ{}", "a".repeat(10)),
+            format!("sk-aaa!sk-{}", "a".repeat(25)),
+            format!("key=short!token={}", "a".repeat(25)),
+            format!("xsk-proj-{}", "a".repeat(14)),
+            "sk-proj-aaaaaaaaaa sk-ant-bbbbbbbbbb".to_owned(),
+            "sk-proj-aaaaaaaaaa,sk-live-bbbbbbbbbb".to_owned(),
+            format!("AIzaAIza{}", "a".repeat(32)),
+            format!("ssk-proj-{}", "a".repeat(12)),
+            format!("key-key-{}", "a".repeat(25)),
+        ] {
+            cases.push(overlapping);
+        }
+        cases.push(format!("éé sk-proj-{} é", "a".repeat(12)));
+        cases.push(format!("あ\u{1F511}key={}\u{1F511}", "a".repeat(24)));
+        cases.push(format!("cafékey={}", "a".repeat(25)));
+        cases.push(format!("\u{1F511}token={}téil", "a".repeat(25)));
+        cases.push(format!(
+            "err1 sk-proj-{} err2 key={} err3 Bearer {} end",
+            "a".repeat(12),
+            "B".repeat(25),
+            "c".repeat(25),
+        ));
+        cases.push(format!(
+            "sk-live-{} and AIza{} and token={}",
+            "a".repeat(10),
+            "d".repeat(35),
+            "e".repeat(21),
+        ));
+        cases.push(format!("key={} key={}", "a".repeat(20), "b".repeat(20)));
+        cases.push(format!("key=short token={}", "a".repeat(25)));
+        cases
+    }
+
+    /// A deterministic pseudo-random sweep over prefix fragments,
+    /// credential characters, delimiters, and foldable letters.
+    fn redaction_random_cases() -> Vec<String> {
+        let tokens = [
+            "sk-",
+            "sk-proj-",
+            "sk-ant-",
+            "sk-ant-api03-",
+            "sk_live_",
+            "AIza",
+            "key-",
+            "Bearer ",
+            "Bearer eyJ",
+            "key=",
+            "KEY=",
+            "token=",
+            "Token=",
+            "a",
+            "A",
+            "9",
+            "_",
+            ".",
+            "-",
+            "/",
+            "+",
+            "=",
+            " ",
+            "\"",
+            ":",
+            "!",
+            "\n",
+            "é",
+            "\u{212A}",
+            "\u{017F}",
+            "eyJ",
+            "api03-",
+            "bearer ",
+            "SK-",
+            "x",
+        ];
+        let mut state: u64 = 0x853c_49e6_748f_ea9b;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        let mut cases = Vec::new();
+        for _ in 0..3000 {
+            let mut generated = String::new();
+            for _ in 0..next() % 28 {
+                generated.push_str(tokens[next() % tokens.len()]);
+            }
+            cases.push(generated);
+        }
+        cases
+    }
+
+    /// The scanner must produce exactly what the fourteen reference regexes
+    /// produce, in order, on every boundary, folding, overlap, and random
+    /// case. Every case is kept under the scanner's truncation length so
+    /// the comparison is purely about redaction.
+    #[test]
+    fn redaction_scanner_matches_the_fourteen_reference_regexes() {
+        let patterns = reference_patterns();
+        let mut cases = redaction_boundary_cases();
+        cases.extend(redaction_folding_overlap_cases());
+        cases.extend(redaction_random_cases());
+        for case in &cases {
+            assert!(
+                case.len() <= MAX_API_ERROR_BODY_LEN,
+                "case must stay under the truncation length: {case:?}"
+            );
+            let expected = reference_redact(&patterns, case);
+            let actual = sanitize_api_error_body(case.clone());
+            assert_eq!(
+                actual, expected,
+                "scanner diverges from the 14 reference regexes on: {case:?}"
+            );
+        }
+    }
 }

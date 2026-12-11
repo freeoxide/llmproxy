@@ -849,6 +849,38 @@ mod tests {
     }
 
     #[test]
+    fn system_text_array_holding_an_unparseable_block_returns_raw_json() {
+        // The second block has no "type", so it does not parse as a standard
+        // system text block: the whole array comes back as raw JSON instead
+        // of the first block's text.
+        let system = serde_json::json!([
+            { "type": "text", "text": "You are helpful." },
+            { "bogus": true }
+        ]);
+        let expected = system.to_string();
+        let req = MessageRequest {
+            model: "test".into(),
+            max_tokens: 100,
+            system: Some(system),
+            messages: vec![Message {
+                role: "user".into(),
+                content: serde_json::Value::String("hi".into()),
+            }],
+            stream: None,
+            tools: vec![],
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            metadata: None,
+            thinking: None,
+            tool_choice: None,
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(req.system_text(), expected);
+    }
+
+    #[test]
     fn content_blocks_from_string() {
         let msg = Message {
             role: "user".into(),
