@@ -16,9 +16,14 @@
 //!
 //! # Atomicity model
 //!
-//! Redis executes one command atomically, and every counter move here is
-//! a single `INCR`/`INCRBY`. A reservation is *reserve, check, roll back
-//! on refusal*: between the increment and the check another replica can
+//! Redis executes one command atomically, and most counter moves here are
+//! a single `INCR`/`INCRBY`; the admission counters — the rate windows,
+//! the day budget (and its re-pricing check) and the in-flight caps
+//! (including a rekey's slots) — move by the atomic
+//! increment-with-expiry script, and a budget window's reap, check and
+//! hold are one script, so a refusal there takes and lists nothing.
+//! The remaining reservations are *reserve, check, roll back on refusal*:
+//! between the increment and the check another replica can
 //! briefly observe a counter that is about to be rolled back. The error
 //! direction is fail-closed — a concurrent admission may see a fuller
 //! window than it truly has and refuse — and no two admitted requests can
@@ -295,6 +300,62 @@ const DAY_TTL: Duration = Duration::from_secs(48 * 3600);
 /// In-flight slots expire only as a crash leak bound.
 const INFLIGHT_TTL: Duration = Duration::from_secs(3600);
 
+/// `INCRBY` and its `EXPIRE` as one atomic script, returning the new
+/// value: a failed round trip can never leave an incremented key with
+/// no TTL behind.
+pub(crate) const INCR_AND_EXPIRE: &str = r#"
+local v = redis.call('INCRBY', KEYS[1], ARGV[1])
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+return v
+"#;
+
+/// One budget window's check and hold as one atomic script (plan 04,
+/// L7): reap the holds of dead leases listed in KEYS[2] (a listed lease
+/// in KEYS[2] is dead when ARGV[6] .. field does not exist), refuse when
+/// admitting ARGV[1] would take KEYS[1] past ARGV[2] — counting the
+/// spent counter in KEYS[3] for a cost window (ARGV[7] = 1) — and
+/// otherwise increment KEYS[1], expire it for ARGV[3] seconds, list the
+/// hold in KEYS[2] and expire that for ARGV[4] seconds. Returns
+/// `{admitted, counter, spent}`: on a refusal the counter is what stood
+/// there after the reap and nothing was taken or listed, so no rollback
+/// follows. Amounts are integers far below 2^53, exact as Lua numbers.
+pub(crate) const ADMIT_BUDGET_WINDOW: &str = r#"
+local amount = tonumber(ARGV[1]) or 0
+local max_value = tonumber(ARGV[2]) or 0
+local is_cost = tonumber(ARGV[7]) or 0
+local counter_exists = redis.call('EXISTS', KEYS[1])
+local holds = redis.call('HGETALL', KEYS[2])
+for i = 1, #holds, 2 do
+  local field = holds[i]
+  local held = tonumber(holds[i + 1]) or 0
+  if redis.call('EXISTS', ARGV[6] .. field) == 0 then
+    if counter_exists == 1 and held ~= 0 then
+      redis.call('DECRBY', KEYS[1], holds[i + 1])
+    end
+    redis.call('HDEL', KEYS[2], field)
+  end
+end
+local current = tonumber(redis.call('GET', KEYS[1]) or "0") or 0
+local spent = 0
+if is_cost == 1 then
+  spent = tonumber(redis.call('GET', KEYS[3]) or "0") or 0
+end
+local projected = current + amount
+if is_cost == 1 then
+  projected = spent + projected
+end
+if projected > max_value then
+  return {0, current, spent}
+end
+local held_now = redis.call('INCRBY', KEYS[1], ARGV[1])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+if amount ~= 0 then
+  redis.call('HSET', KEYS[2], ARGV[5], ARGV[1])
+  redis.call('EXPIRE', KEYS[2], ARGV[4])
+end
+return {1, held_now, spent}
+"#;
+
 fn day_stamp(now: OffsetDateTime) -> String {
     format!(
         "{:04}{:02}{:02}",
@@ -334,6 +395,26 @@ fn rate_limited(message: String, retry_after: Duration) -> EngineError {
 
 fn store_error(error: &redis::RedisError) -> EngineError {
     EngineError::Internal(format!("admission store: {error}"))
+}
+
+/// Increments `key` by `amount` and (re)sets its TTL in one atomic
+/// script, returning the new value: the increment and its expiry land
+/// together or not at all.
+async fn incr_and_expire(
+    conn: &mut ConnectionManager,
+    key: &str,
+    amount: i64,
+    ttl_secs: i64,
+) -> Result<i64, EngineError> {
+    redis::cmd("EVAL")
+        .arg(INCR_AND_EXPIRE)
+        .arg(1)
+        .arg(key)
+        .arg(amount)
+        .arg(ttl_secs.max(1))
+        .query_async::<i64>(conn)
+        .await
+        .map_err(|error| store_error(&error))
 }
 
 /// A reservation's amount for `INCRBY` and `DECRBY`.
@@ -389,37 +470,6 @@ fn holds_key(counter: &str) -> String {
     format!("{counter}:held")
 }
 
-/// Undoes a hold whose listing failed. The entry may have landed without
-/// its reply, so it is taken away first and the increment goes back only
-/// once that is confirmed: listed over a counter that was already
-/// decremented, the next check would release it a second time. Nothing
-/// else has released it, since the lease's record still stands.
-async fn take_back_unlisted(conn: &mut ConnectionManager, counter: &str, lease: &str, amount: i64) {
-    match conn
-        .hdel::<&str, &str, i64>(&holds_key(counter), lease)
-        .await
-    {
-        // Gone, whether it had landed (1) or never did (0).
-        Ok(_) => undo_unlisted(conn, counter, amount).await,
-        Err(unlisted) => tracing::warn!(
-            %unlisted,
-            "hold not unlisted; the next check gives it back if it was listed"
-        ),
-    }
-}
-
-/// Gives back an increment that nothing lists. No other release of that
-/// hold can follow, so the decrement needs no gate; a hold that may be
-/// listed is [`take_back_unlisted`]'s.
-async fn undo_unlisted(conn: &mut ConnectionManager, counter: &str, amount: i64) {
-    if let Err(undo) = conn.decr::<&str, i64, i64>(counter, amount).await {
-        tracing::warn!(
-            %undo,
-            "hold not undone; the window keeps it till the counter ends"
-        );
-    }
-}
-
 /// The Redis-backed [`AdmissionBackend`]: windows, budgets, concurrency
 /// caps and leases held in the shared store. Every lease is indexed under
 /// its release deadline; [`spawn_reaper`] is the crash bound that
@@ -461,8 +511,9 @@ impl RedisAdmissionBackend {
     /// Before the `DEL` takes effect no counter has moved and the record
     /// stays. A record that decodes keeps the reservation in flight until
     /// the reaper releases it past its deadline, with no usage and no
-    /// charge; one that does not is left as it is, and the reaper's pass
-    /// fails on it as well.
+    /// charge; one that does not stays until the reaper logs it, deletes
+    /// it with its index entry and moves on (releasing nothing, since a
+    /// corrupt record names nothing reliably).
     ///
     /// Once the `DEL` has taken effect no record is left to say what the
     /// lease holds, so a failure before the release has finished cannot
@@ -667,14 +718,22 @@ impl RedisAdmissionBackend {
     /// replicas reaping concurrently release each lease once. Returns the
     /// number of leases released.
     ///
+    /// A lease record that does not decode is logged at error level, its
+    /// record key and index entry are deleted, and the pass continues
+    /// with the remaining leases: a corrupt record releases nothing (it
+    /// names nothing reliably) and does not count as reaped, but it
+    /// cannot wedge every later pass. What it held ends only as each
+    /// counter allows: a budget window's listed hold is reclaimed as a
+    /// dead hold by that window's next check, now that the record is
+    /// gone, while the unlisted counters — the minute's tokens, the
+    /// day's reservation and the in-flight slots — end at their own TTLs.
+    ///
     /// # Errors
     ///
-    /// [`RedisStoreError`] when Redis fails or a lease record is corrupt.
-    /// The pass stops at the first failure. A failure after a lease's
-    /// `DEL` has taken effect leaves what the release had not released
-    /// held, with no record left — the same as a [`Self::settle_async`]
-    /// that fails there. A corrupt record is left in place and fails
-    /// every later pass as well.
+    /// [`RedisStoreError`] when Redis fails. The pass stops at the first
+    /// failure. A failure after a lease's `DEL` has taken effect leaves
+    /// what the release had not released held, with no record left — the
+    /// same as a [`Self::settle_async`] that fails there.
     pub async fn reap_expired(&self, now: OffsetDateTime) -> Result<u64, RedisStoreError> {
         let index_key = self.leases_index_key();
         let mut conn = self.store.conn.clone();
@@ -704,7 +763,20 @@ impl RedisAdmissionBackend {
                 let _: usize = conn.zrem(&index_key, &id).await?;
                 continue;
             };
-            let record: LeaseRecord = serde_json::from_str(&raw)?;
+            let record: LeaseRecord = match serde_json::from_str(&raw) {
+                Ok(record) => record,
+                Err(error) => {
+                    tracing::error!(
+                        lease = %id,
+                        %error,
+                        "corrupt admission lease record; deleting it and its index entry \
+                         so later reaper passes are not wedged by it"
+                    );
+                    let _: i64 = conn.del(&record_key).await?;
+                    let _: usize = conn.zrem(&index_key, &id).await?;
+                    continue;
+                }
+            };
             // Claim the lease by the delete count, exactly like
             // settlement: a concurrent settle or a second reaper that
             // loses this race releases nothing.
@@ -779,28 +851,6 @@ impl RedisAdmissionBackend {
         )
     }
 
-    /// Lists `lease` as holding `reserved` in `counter`, for `ttl` seconds:
-    /// what a later check reads to give the hold back once the lease is
-    /// gone.
-    async fn list_hold(
-        &self,
-        conn: &mut ConnectionManager,
-        counter: &str,
-        lease: &str,
-        reserved: u64,
-        ttl: i64,
-    ) -> Result<(), EngineError> {
-        if reserved == 0 {
-            return Ok(());
-        }
-        let listed = holds_key(counter);
-        let _: () = conn
-            .hset(&listed, lease, reserved)
-            .await
-            .map_err(|error| store_error(&error))?;
-        self.expire(conn, &listed, ttl).await
-    }
-
     /// Gives a hold of `reserved` back to `counter`, once: the lease's
     /// entry is removed first, and only the call whose `HDEL` removed it
     /// decrements. A settlement and a check that found the lease's record
@@ -820,70 +870,6 @@ impl RedisAdmissionBackend {
         if conn.exists(counter).await? {
             let _: i64 = conn.decr(counter, reserved_i64(reserved)).await?;
         }
-        Ok(())
-    }
-
-    /// Releases what dead leases still hold in one counter of a budget
-    /// window's bucket: a lease whose record is gone was refused here or
-    /// elsewhere, settled or reaped elsewhere, or has expired, and holds
-    /// nothing. A lease whose record exists is in flight, or mid-admission,
-    /// and keeps its hold.
-    async fn release_dead_holds(
-        &self,
-        conn: &mut ConnectionManager,
-        caller: &str,
-        window: &WindowDemand,
-        bucket: WindowBucket,
-    ) -> Result<(), EngineError> {
-        let name = window.window.to_string();
-        let counter = held_in(window.metric);
-        let listed =
-            holds_key(&self.window_key(caller, &name, &window.scope, bucket.start, counter));
-        let holds: HashMap<String, u64> = conn
-            .hgetall(&listed)
-            .await
-            .map_err(|error| store_error(&error))?;
-        if holds.is_empty() {
-            return Ok(());
-        }
-        let records: Vec<String> = holds
-            .keys()
-            .map(|lease| self.lease_key(&LeaseId::new(lease.as_str())))
-            .collect();
-        // One round trip while every lease is alive: the usual case.
-        let alive: i64 = conn
-            .exists(&records)
-            .await
-            .map_err(|error| store_error(&error))?;
-        if usize::try_from(alive).unwrap_or(0) == holds.len() {
-            return Ok(());
-        }
-        let counter_key = self.window_key(caller, &name, &window.scope, bucket.start, counter);
-        for (lease, reserved) in holds {
-            let record = self.lease_key(&LeaseId::new(lease.as_str()));
-            let alive: bool = conn
-                .exists(&record)
-                .await
-                .map_err(|error| store_error(&error))?;
-            if !alive {
-                self.release_hold(conn, &listed, &counter_key, &lease, reserved)
-                    .await
-                    .map_err(|error| EngineError::Internal(error.to_string()))?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn expire(
-        &self,
-        conn: &mut ConnectionManager,
-        key: &str,
-        seconds: i64,
-    ) -> Result<(), EngineError> {
-        let _: bool = conn
-            .expire(key, seconds.max(1))
-            .await
-            .map_err(|error| store_error(&error))?;
         Ok(())
     }
 
@@ -919,7 +905,8 @@ impl RedisAdmissionBackend {
         Ok(())
     }
 
-    /// Acquires the new member/model in-flight slots for a rekey; on
+    /// Acquires the new member/model in-flight slots for a rekey, each
+    /// with the in-flight TTL an admission sets on the same keys; on
     /// saturation the slots taken so far roll back, so a refusal leaves
     /// nothing behind.
     async fn acquire_rekey_slots(
@@ -932,10 +919,7 @@ impl RedisAdmissionBackend {
     ) -> Result<(), EngineError> {
         if let Some(cap) = member_cap {
             let key = self.member_slot_key(member);
-            let count: i64 = conn
-                .incr(&key, 1)
-                .await
-                .map_err(|error| store_error(&error))?;
+            let count = incr_and_expire(conn, &key, 1, INFLIGHT_TTL.as_secs() as i64).await?;
             if count > i64::from(cap) {
                 let _: i64 = conn
                     .decr(&key, 1)
@@ -949,10 +933,7 @@ impl RedisAdmissionBackend {
         }
         if let Some(cap) = model_cap {
             let key = self.model_slot_key(member, model);
-            let count: i64 = conn
-                .incr(&key, 1)
-                .await
-                .map_err(|error| store_error(&error))?;
+            let count = incr_and_expire(conn, &key, 1, INFLIGHT_TTL.as_secs() as i64).await?;
             if count > i64::from(cap) {
                 let _: i64 = conn
                     .decr(&key, 1)
@@ -1023,14 +1004,7 @@ impl RedisAdmissionBackend {
                 .await
                 .map_err(|error| store_error(&error))?
             {
-                let _: i64 = conn
-                    .incr(&key, delta)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                let _: bool = conn
-                    .expire(&key, DAY_TTL.as_secs() as i64)
-                    .await
-                    .map_err(|error| store_error(&error))?;
+                let _: i64 = incr_and_expire(conn, &key, delta, DAY_TTL.as_secs() as i64).await?;
             }
         }
         Ok(())
@@ -1081,14 +1055,7 @@ impl RedisAdmissionBackend {
             && grow > 0
         {
             let resv = self.reserved_key(&record.caller, &today);
-            let after: i64 = conn
-                .incr(&resv, grow)
-                .await
-                .map_err(|error| store_error(&error))?;
-            let _: bool = conn
-                .expire(&resv, DAY_TTL.as_secs() as i64)
-                .await
-                .map_err(|error| store_error(&error))?;
+            let after = incr_and_expire(conn, &resv, grow, DAY_TTL.as_secs() as i64).await?;
             // `spent` is read strictly after the reservation, as every
             // admission reads it: a settle charges before it releases.
             let spent: Option<i64> = conn
@@ -1170,11 +1137,7 @@ impl RedisAdmissionBackend {
         // rpm: one request count per calendar minute.
         if let Some(rpm) = demand.rpm {
             let key = format!("{}:ad:rq:m:{}:{minute}", self.store.prefix, demand.caller);
-            let count: i64 = conn
-                .incr(&key, 1)
-                .await
-                .map_err(|error| store_error(&error))?;
-            self.expire(conn, &key, MINUTE_TTL.as_secs() as i64).await?;
+            let count = incr_and_expire(conn, &key, 1, MINUTE_TTL.as_secs() as i64).await?;
             if count > i64::from(rpm) {
                 let _: i64 = conn
                     .decr(&key, 1)
@@ -1191,11 +1154,7 @@ impl RedisAdmissionBackend {
         // rpd: one request count per UTC day.
         if let Some(rpd) = demand.rpd {
             let key = format!("{}:ad:rq:d:{}:{day}", self.store.prefix, demand.caller);
-            let count: i64 = conn
-                .incr(&key, 1)
-                .await
-                .map_err(|error| store_error(&error))?;
-            self.expire(conn, &key, DAY_TTL.as_secs() as i64).await?;
+            let count = incr_and_expire(conn, &key, 1, DAY_TTL.as_secs() as i64).await?;
             if count > i64::try_from(rpd).unwrap_or(i64::MAX) {
                 let _: i64 = conn
                     .decr(&key, 1)
@@ -1213,11 +1172,7 @@ impl RedisAdmissionBackend {
         if let Some(tpm) = demand.tpm {
             let key = self.token_key(demand.caller, minute);
             let amount = reserved_i64(demand.reserved_tokens);
-            let tokens: i64 = conn
-                .incr(&key, amount)
-                .await
-                .map_err(|error| store_error(&error))?;
-            self.expire(conn, &key, MINUTE_TTL.as_secs() as i64).await?;
+            let tokens = incr_and_expire(conn, &key, amount, MINUTE_TTL.as_secs() as i64).await?;
             if tokens > 0 && u64::try_from(tokens).unwrap_or(0) > tpm {
                 let _: i64 = conn
                     .decr(&key, amount)
@@ -1247,11 +1202,7 @@ impl RedisAdmissionBackend {
         let day = day_stamp(demand.now);
         if let (Some(budget), Some(estimate)) = (demand.budget_usd_per_day, demand.estimate_usd) {
             let resv = self.reserved_key(demand.caller, &day);
-            let reserved: i64 = conn
-                .incr(&resv, estimate)
-                .await
-                .map_err(|error| store_error(&error))?;
-            self.expire(conn, &resv, DAY_TTL.as_secs() as i64).await?;
+            let reserved = incr_and_expire(conn, &resv, estimate, DAY_TTL.as_secs() as i64).await?;
             let spent: Option<i64> = conn
                 .get(self.spent_key(demand.caller, &day))
                 .await
@@ -1301,49 +1252,70 @@ impl RedisAdmissionBackend {
         Ok(())
     }
 
-    /// Takes a hold in the counter a budget window holds in: what dead
-    /// leases left there goes back first, then the request's own reservation
-    /// is taken and listed under its lease. The counter's key, and its
-    /// value after the increment.
-    async fn take_hold(
+    /// One budget window's check and hold in a single server-side
+    /// script (one round trip): dead holds listed in the window are
+    /// reaped, the bucket is checked (a cost window against spent plus
+    /// reserved), and only an admitted request increments the counter
+    /// and is listed under its lease. A refusal takes nothing and lists
+    /// nothing, so it needs no rollback. Returns whether the request was
+    /// admitted, the counter as the script left it (before this request
+    /// on a refusal, after it on an admission) and the spent counter a
+    /// cost window read (zero for tokens).
+    async fn admit_budget_window(
         &self,
         conn: &mut ConnectionManager,
         caller: &str,
         lease: &str,
         window: &WindowDemand,
         bucket: WindowBucket,
-    ) -> Result<(String, i64), EngineError> {
-        self.release_dead_holds(conn, caller, window, bucket)
-            .await?;
-        let key = self.window_key(
+    ) -> Result<(bool, i64, i64), EngineError> {
+        let counter = self.window_key(
             caller,
             &window.window.to_string(),
             &window.scope,
             bucket.start,
             held_in(window.metric),
         );
-        let amount = reserved_i64(window.reserved);
-        let held: i64 = conn
-            .incr(&key, amount)
+        let spent = self.window_key(
+            caller,
+            &window.window.to_string(),
+            &window.scope,
+            bucket.start,
+            "spent",
+        );
+        let reply: Vec<i64> = redis::cmd("EVAL")
+            .arg(ADMIT_BUDGET_WINDOW)
+            .arg(3)
+            .arg(&counter)
+            .arg(holds_key(&counter))
+            .arg(&spent)
+            .arg(reserved_i64(window.reserved))
+            .arg(i64::try_from(window.max).unwrap_or(i64::MAX))
+            .arg(window_ttl(bucket).max(1))
+            .arg(holds_ttl(bucket).max(1))
+            .arg(lease)
+            .arg(format!("{}:lease:", self.store.prefix))
+            .arg(i64::from(window.metric == WindowMetric::Cost))
+            .query_async::<Vec<i64>>(conn)
             .await
             .map_err(|error| store_error(&error))?;
-        if let Err(error) = self.expire(conn, &key, window_ttl(bucket)).await {
-            // Not listed yet, so nothing can give this hold back later.
-            undo_unlisted(conn, &key, amount).await;
-            return Err(error);
+        // A reply that is not the script's three integers cannot be
+        // trusted to have checked anything.
+        if reply.len() != 3 {
+            return Err(EngineError::Internal(format!(
+                "admission store: budget window script answered {reply:?}"
+            )));
         }
-        if let Err(error) = self
-            .list_hold(conn, &key, lease, window.reserved, holds_ttl(bucket))
-            .await
-        {
-            take_back_unlisted(conn, &key, lease, amount).await;
-            return Err(error);
-        }
-        Ok((key, held))
+        let admitted = reply.first().copied().unwrap_or(0) != 0;
+        let current = reply.get(1).copied().unwrap_or(0);
+        let spent = reply.get(2).copied().unwrap_or(0);
+        Ok((admitted, current, spent))
     }
 
-    /// One budget window's check: reserve what the request takes and refuse,
-    /// having released it, when the bucket cannot hold it.
+    /// One budget window's check: reserve what the request takes and refuse
+    /// when the bucket cannot hold it. A requests window is one atomic
+    /// increment-with-expiry; a tokens or cost window is the single
+    /// admit_budget_window script.
     async fn check_window(
         &self,
         conn: &mut ConnectionManager,
@@ -1364,16 +1336,11 @@ impl RedisAdmissionBackend {
             )
         };
         let max = i64::try_from(window.max).unwrap_or(i64::MAX);
-        let amount = reserved_i64(window.reserved);
         let over = |used: u64| window.exhausted(bucket, now, WindowLoad { used, reserved: 0 });
         match window.metric {
             WindowMetric::Requests => {
                 let key = counter("rq");
-                let count: i64 = conn
-                    .incr(&key, 1)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                self.expire(conn, &key, window_ttl(bucket)).await?;
+                let count = incr_and_expire(conn, &key, 1, window_ttl(bucket)).await?;
                 if count > max {
                     let _: i64 = conn
                         .decr(&key, 1)
@@ -1383,43 +1350,24 @@ impl RedisAdmissionBackend {
                 }
             }
             WindowMetric::Tokens => {
-                let (key, held) = self.take_hold(conn, caller, lease, window, bucket).await?;
-                if held > max {
-                    self.release_hold(conn, &holds_key(&key), &key, lease, window.reserved)
-                        .await
-                        .map_err(|error| EngineError::Internal(error.to_string()))?;
-                    return Err(over(u64::try_from((held - amount).max(0)).unwrap_or(0)));
+                let (admitted, current, _spent) = self
+                    .admit_budget_window(conn, caller, lease, window, bucket)
+                    .await?;
+                if !admitted {
+                    return Err(over(u64::try_from(current.max(0)).unwrap_or(0)));
                 }
             }
             WindowMetric::Cost => {
-                let (reserved_key, reserved) =
-                    self.take_hold(conn, caller, lease, window, bucket).await?;
-                let spent: Option<i64> = conn
-                    .get(counter("spent"))
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                let spent = spent.unwrap_or(0);
-                if spent.saturating_add(reserved) > max {
-                    self.release_hold(
-                        conn,
-                        &holds_key(&reserved_key),
-                        &reserved_key,
-                        lease,
-                        window.reserved,
-                    )
-                    .await
-                    .map_err(|error| EngineError::Internal(error.to_string()))?;
-                    return Err(window.exhausted(
-                        bucket,
-                        now,
-                        WindowLoad::money(spent, reserved - amount),
-                    ));
+                let (admitted, current, spent) = self
+                    .admit_budget_window(conn, caller, lease, window, bucket)
+                    .await?;
+                if !admitted {
+                    return Err(window.exhausted(bucket, now, WindowLoad::money(spent, current)));
                 }
             }
         }
         Ok(())
     }
-
     /// Rolls back what the checks before a refusal committed, then answers
     /// the refusal.
     async fn refused(
@@ -1446,14 +1394,7 @@ impl RedisAdmissionBackend {
         // the window increments back — the request never happened.
         if demand.member_cap.is_some() {
             let key = self.member_slot_key(demand.member);
-            let count: i64 = conn
-                .incr(&key, 1)
-                .await
-                .map_err(|error| store_error(&error))?;
-            let _: bool = conn
-                .expire(&key, INFLIGHT_TTL.as_secs() as i64)
-                .await
-                .map_err(|error| store_error(&error))?;
+            let count = incr_and_expire(conn, &key, 1, INFLIGHT_TTL.as_secs() as i64).await?;
             if demand.member_cap.is_some_and(|cap| count > i64::from(cap)) {
                 let _: i64 = conn
                     .decr(&key, 1)
@@ -1473,14 +1414,7 @@ impl RedisAdmissionBackend {
         }
         if let Some(cap) = demand.model_cap {
             let key = self.model_slot_key(demand.member, demand.model);
-            let count: i64 = conn
-                .incr(&key, 1)
-                .await
-                .map_err(|error| store_error(&error))?;
-            let _: bool = conn
-                .expire(&key, INFLIGHT_TTL.as_secs() as i64)
-                .await
-                .map_err(|error| store_error(&error))?;
+            let count = incr_and_expire(conn, &key, 1, INFLIGHT_TTL.as_secs() as i64).await?;
             if count > i64::from(cap) {
                 let _: i64 = conn
                     .decr(&key, 1)

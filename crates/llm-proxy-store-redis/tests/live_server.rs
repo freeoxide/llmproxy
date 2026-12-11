@@ -19,9 +19,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use llm_proxy_core::{KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy};
+use llm_proxy_core::{
+    KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy, WindowMetric,
+};
 use llm_proxy_engine::{
     Admission, AdmissionClaim, AdmissionOutcome, CooldownReason, Cooldowns, EngineError, KeyPolicy,
+    LimitWindow, WindowRule,
 };
 use llm_proxy_protocol::core::ModelRef;
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived};
@@ -320,4 +323,44 @@ async fn live_cooldown_script_is_monotonic() {
             .await,
         "the other replica still sees the provider cooling"
     );
+}
+
+/// The budget-window script against the real server's script engine: a
+/// tokens window is taken by one replica in one script and refused to
+/// the other, with the refusal naming the live hold. This is the
+/// syntax check for the Lua the in-repo test server only runs natively.
+#[tokio::test]
+#[ignore = "needs a live Redis; set LLM_PROXY_TEST_REDIS"]
+async fn a_budget_window_script_is_valid_on_the_real_server() {
+    let store = store().await;
+    let caller = fresh_caller("winlua");
+    let keys = HashMap::from([(
+        caller.clone(),
+        KeyPolicy {
+            windows: vec![WindowRule::new(
+                LimitWindow::Week,
+                WindowMetric::Tokens,
+                1_000,
+                Vec::new(),
+            )],
+            ..KeyPolicy::default()
+        },
+    )]);
+    let replica_a = replica_admission(keys.clone(), pricing(), HashMap::new(), store.clone());
+    let replica_b = replica_admission(keys, pricing(), HashMap::new(), store);
+
+    replica_a
+        .reserve(&claim(&caller))
+        .await
+        .expect("the first claim takes the week's 1,000 tokens on the real server");
+    match replica_b.reserve(&claim(&caller)).await {
+        Err(EngineError::RateLimited { message, .. }) => {
+            assert!(
+                message.contains("tokens limit 1000 per week")
+                    && message.contains("(held 1000, this request 1000)"),
+                "the real script refused against the live hold: {message}"
+            );
+        }
+        other => panic!("the second claim must refuse on the shared window, got {other:?}"),
+    }
 }

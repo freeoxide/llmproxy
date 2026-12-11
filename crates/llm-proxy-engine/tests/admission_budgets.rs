@@ -1354,6 +1354,42 @@ fn guarded_engine(endpoint: String) -> (llm_proxy_engine::Engine, Arc<Settlement
     (engine, log)
 }
 
+/// A guard whose response rewrite always fails after a billed response.
+#[derive(Debug)]
+struct FailingResponseTransform;
+
+#[async_trait]
+impl Guard for FailingResponseTransform {
+    async fn transform_response(&self, _response: &mut CoreResponse) -> Result<(), EngineError> {
+        Err(EngineError::Internal(
+            "response transform exploded".to_owned(),
+        ))
+    }
+}
+
+/// Like [`guarded_engine`], but the response guard fails its rewrite and
+/// the ledger bus is kept, so the failed row can be read back.
+fn transform_failing_engine(
+    endpoint: String,
+) -> (
+    llm_proxy_engine::Engine,
+    Arc<SettlementLog>,
+    Arc<RecordingBus>,
+) {
+    let registry =
+        ProviderRegistry::from_providers(vec![provider(endpoint, None)]).expect("registry");
+    let log = Arc::new(SettlementLog::default());
+    let bus = Arc::new(RecordingBus::new());
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .admission(Arc::clone(&log) as Arc<dyn Admission>)
+        .guard(Arc::new(FailingResponseTransform))
+        .build()
+        .expect("engine");
+    (engine, log, bus)
+}
+
 /// The one settlement the log holds, with the usage and cost it carried.
 fn only_settlement(log: &SettlementLog) -> (bool, Option<Usage>, Option<Cost>) {
     let settled = log.settled.lock().expect("settlement log").clone();
@@ -1390,6 +1426,70 @@ async fn a_guard_rejected_response_still_charges_what_the_provider_billed() {
             .as_deref(),
         Some("0.0014"),
         "priced at the member's 0.0001 per token"
+    );
+}
+
+/// The non-streaming twin of the inspect rule: a guard whose
+/// `transform_response` fails still leaves the provider's billed usage
+/// and cost on the settlement and on the failed ledger row, exactly as
+/// an `inspect_response` rejection does.
+#[tokio::test]
+async fn a_failing_response_transform_still_charges_the_billed_usage_and_cost() {
+    let ok = spawn_upstream(upstream_always_ok()).await;
+    let (engine, log, bus) = transform_failing_engine(ok);
+
+    let error = engine
+        .execute(pool_engine_request("fake", "guarded-transform", false))
+        .await
+        .expect_err("the guard's transform fails");
+    match &error {
+        EngineError::Internal(message) => assert!(
+            message.contains("response transform exploded"),
+            "the transform error surfaces, got {error:?}"
+        ),
+        other => panic!("expected the transform's Internal error, got {other:?}"),
+    }
+
+    // Settlement charges what the provider billed (10 in / 4 out at
+    // 0.0001 per token), even though the request failed.
+    let (succeeded, usage, cost) = only_settlement(&log);
+    assert!(!succeeded, "the request failed from the client's view");
+    let usage = usage.expect("the billed usage reaches settlement");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (10, 4));
+    assert_eq!(
+        cost.map(|cost| cost.total.normalize().to_string())
+            .as_deref(),
+        Some("0.0014"),
+        "priced at the member's 0.0001 per token"
+    );
+
+    // And the failed ledger row carries that billed usage and cost.
+    let failed: Vec<llm_proxy_storage::ResponseFailed> = bus
+        .snapshot()
+        .iter()
+        .filter_map(|event| match event {
+            ProxyEvent::ResponseFailed(failed) => Some(failed.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed.len(), 1, "exactly one failed ledger row");
+    let row = failed.first().expect("the failed row");
+    assert_eq!(row.error_kind, "Internal");
+    let billed_usage = row
+        .usage
+        .as_ref()
+        .expect("the row carries the billed usage");
+    assert_eq!(
+        (billed_usage.input_tokens, billed_usage.output_tokens),
+        (10, 4)
+    );
+    assert_eq!(
+        row.cost
+            .as_ref()
+            .map(|cost| cost.total.normalize().to_string())
+            .as_deref(),
+        Some("0.0014"),
+        "the row carries the billed cost"
     );
 }
 

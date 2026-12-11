@@ -5,11 +5,12 @@
 //! lazy key expiry) over a real TCP socket on loopback, speaking RESP2.
 //!
 //! Limitation: this server cannot interpret Lua. `EVAL` runs only the
-//! crate's own cooldown set-if-greater script
-//! ([`crate::cooldowns::SET_IF_GREATER`]), executed natively — the compare
-//! and the writes of the reset and its reason under one lock, matching a
-//! real server's script atomicity — and rejects every other script with an
-//! error. The real Lua script is exercised by the ignored live suite
+//! crate's own scripts — the cooldown set-if-greater script
+//! ([`crate::cooldowns::SET_IF_GREATER`]), the increment-with-expiry
+//! script and the budget-window script — executed natively under the
+//! one lock that serializes commands, matching a real server's script
+//! atomicity, and rejects every other script with an error. The real
+//! Lua scripts are exercised by the ignored live suite
 //! (`tests/live_server.rs`).
 //!
 //! This exists so the store's client code runs against the real wire
@@ -48,6 +49,8 @@ struct Db {
     streams: Mutex<HashMap<String, Vec<String>>>,
     stream_seq: Mutex<u64>,
     trace: Mutex<Option<Vec<KeySnapshot>>>,
+    /// Command names recorded while logging is on, in arrival order.
+    command_log: Mutex<Option<Vec<String>>>,
     /// Held while one command, or one transaction's queued commands, run.
     gate: Mutex<()>,
     /// The faults a test armed, in the order they fire.
@@ -202,6 +205,27 @@ impl TestRedis {
             .take()
             .unwrap_or_default()
     }
+
+    /// Begin recording the name of every command received, in arrival
+    /// order, so a test can prove how many round trips a check costs.
+    pub fn start_command_log(&self) {
+        *self
+            .db
+            .command_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Vec::new());
+    }
+
+    /// Take the recorded command names and stop recording.
+    #[must_use]
+    pub fn take_command_log(&self) -> Vec<String> {
+        self.db
+            .command_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .unwrap_or_default()
+    }
 }
 
 fn serve_connection(stream: TcpStream, db: &Arc<Db>) {
@@ -217,6 +241,17 @@ fn serve_connection(stream: TcpStream, db: &Arc<Db>) {
             Some(args) => args,
             None => return,
         };
+        {
+            let mut log = db
+                .command_log
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(log) = log.as_mut()
+                && let Some(name) = args.first()
+            {
+                log.push(name.to_ascii_uppercase());
+            }
+        }
         if drops(db, &args) {
             return;
         }
@@ -500,18 +535,31 @@ fn handle_set(db: &Arc<Db>, rest: &[String]) -> String {
     simple("OK")
 }
 
-/// `EVAL script numkeys key ... arg ...` — only the crate's cooldown
-/// set-if-greater script is run, natively (the compare and the writes of
-/// the reset and its reason under one lock, the atomicity a real server
-/// gives every script); any other script is refused, because this server
-/// cannot interpret Lua.
+/// `EVAL script numkeys key ... arg ...` — only the crate's own scripts
+/// are run, natively and under the gate that serializes commands (the
+/// atomicity a real server gives every script); any other script is
+/// refused, because this server cannot interpret Lua.
 fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(script), Some(numkeys)) = (rest.first(), rest.get(1)) else {
         return error("EVAL needs a script and the number of keys");
     };
-    if script != crate::cooldowns::SET_IF_GREATER || numkeys != "2" {
-        return error("this test server only runs the crate's own scripts");
+    if script == crate::cooldowns::SET_IF_GREATER && numkeys == "2" {
+        return handle_eval_set_if_greater(db, rest);
     }
+    if script == crate::INCR_AND_EXPIRE && numkeys == "1" {
+        return handle_eval_incr_and_expire(db, rest);
+    }
+    if script == crate::ADMIT_BUDGET_WINDOW && numkeys == "3" {
+        return handle_eval_admit_budget_window(db, rest);
+    }
+    error("this test server only runs the crate's own scripts")
+}
+
+/// The cooldown set-if-greater script, natively: unless an equal or
+/// later reset is stored, store the reset and its reason with one
+/// expiry. `rest` follows the script and its key count: reset key,
+/// reason key, until, ttl seconds, reason.
+fn handle_eval_set_if_greater(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(key), Some(why_key), Some(until), Some(ttl), Some(reason)) = (
         rest.get(2),
         rest.get(3),
@@ -539,6 +587,189 @@ fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     integer(1)
 }
 
+/// The increment-with-expiry script, natively: `INCRBY` the key by the
+/// amount and set its TTL, returning the new value. A missing or
+/// expired key starts at zero, as `INCRBY` does.
+fn handle_eval_incr_and_expire(db: &Arc<Db>, rest: &[String]) -> String {
+    let (Some(key), Some(amount), Some(ttl)) = (rest.get(2), rest.get(3), rest.get(4)) else {
+        return error("EVAL needs one key and two arguments");
+    };
+    let (Ok(amount), Ok(ttl)) = (amount.parse::<i64>(), ttl.parse::<u64>()) else {
+        return error("EVAL arguments are not numbers");
+    };
+    let mut map = db
+        .strings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = live(&map, key)
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let next = current.saturating_add(amount);
+    map.insert(
+        key.to_owned(),
+        (next.to_string(), Some(now_ms() + ttl.saturating_mul(1_000))),
+    );
+    integer(next)
+}
+
+/// Reaps the dead holds listed in `holds` for the budget-window script,
+/// natively: a lease whose record key (lease_prefix .. field) does not
+/// exist holds nothing, so its amount leaves an existing counter and its
+/// listing is removed.
+fn reap_dead_budget_holds(db: &Arc<Db>, counter: &str, holds: &str, lease_prefix: &str) {
+    // The dead holds, as listed when the script starts.
+    let listed: Vec<(String, String)> = {
+        let map = db
+            .hashes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(holds)
+            .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+            .map_or_else(Vec::new, |(fields, _)| fields.clone())
+    };
+    for (field, held_raw) in &listed {
+        let lease_key = format!("{lease_prefix}{field}");
+        let alive = {
+            let map = db
+                .strings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live(&map, &lease_key).is_some()
+        };
+        if alive {
+            continue;
+        }
+        let held: i64 = held_raw.parse().unwrap_or(0);
+        if held != 0 {
+            let mut map = db
+                .strings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(value) = live(&map, counter) {
+                let current = value.parse::<i64>().unwrap_or(0);
+                let expiry = map.get(counter).and_then(|(_, at)| *at);
+                map.insert(
+                    counter.to_owned(),
+                    (current.saturating_sub(held).to_string(), expiry),
+                );
+            }
+        }
+        let mut map = db
+            .hashes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = map.get_mut(holds) {
+            entry.0.retain(|(name, _)| name != field);
+            if entry.0.is_empty() {
+                map.remove(holds);
+            }
+        }
+    }
+}
+
+/// The budget-window script, natively, mirroring the Lua exactly:
+/// reap dead holds listed in the holds hash (a lease is dead when its
+/// record key does not exist; only an existing counter is decremented),
+/// refuse without taking or listing anything when the amount would
+/// take the counter past the cap (with spent added for a cost window),
+/// else increment the counter, expire it, list the hold and expire the
+/// listing. Answers the three integers the Lua returns.
+fn handle_eval_admit_budget_window(db: &Arc<Db>, rest: &[String]) -> String {
+    let (
+        Some(counter),
+        Some(holds),
+        Some(spent_key),
+        Some(amount),
+        Some(max),
+        Some(window_ttl),
+        Some(holds_ttl),
+        Some(lease),
+        Some(lease_prefix),
+        Some(is_cost),
+    ) = (
+        rest.get(2),
+        rest.get(3),
+        rest.get(4),
+        rest.get(5),
+        rest.get(6),
+        rest.get(7),
+        rest.get(8),
+        rest.get(9),
+        rest.get(10),
+        rest.get(11),
+    )
+    else {
+        return error("EVAL needs three keys and seven arguments");
+    };
+    let (Ok(amount), Ok(max), Ok(window_ttl), Ok(holds_ttl)) = (
+        amount.parse::<i64>(),
+        max.parse::<i64>(),
+        window_ttl.parse::<u64>(),
+        holds_ttl.parse::<u64>(),
+    ) else {
+        return error("EVAL arguments are not numbers");
+    };
+    let is_cost = is_cost == "1";
+    reap_dead_budget_holds(db, counter, holds, lease_prefix);
+    let (current, spent) = {
+        let map = db
+            .strings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = live(&map, counter)
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        let spent = if is_cost {
+            live(&map, spent_key)
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        (current, spent)
+    };
+    let projected = current
+        .saturating_add(amount)
+        .saturating_add(if is_cost { spent } else { 0 });
+    if projected > max {
+        return format!("*3\r\n{}{}{}", integer(0), integer(current), integer(spent));
+    }
+    let held_now = current.saturating_add(amount);
+    {
+        let mut map = db
+            .strings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(
+            counter.to_owned(),
+            (
+                held_now.to_string(),
+                Some(now_ms() + window_ttl.saturating_mul(1_000)),
+            ),
+        );
+    }
+    if amount != 0 {
+        let mut map = db
+            .hashes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !hash_live(&map, holds) {
+            map.remove(holds);
+        }
+        let entry = map.entry(holds.to_owned()).or_default();
+        match entry.0.iter_mut().find(|(name, _)| name == lease) {
+            Some((_, stored)) => *stored = amount.to_string(),
+            None => entry.0.push((lease.to_owned(), amount.to_string())),
+        }
+        entry.1 = Some(now_ms() + holds_ttl.saturating_mul(1_000));
+    }
+    format!(
+        "*3\r\n{}{}{}",
+        integer(1),
+        integer(held_now),
+        integer(spent)
+    )
+}
 fn score_bound(raw: &str) -> Option<f64> {
     match raw.to_ascii_lowercase().as_str() {
         "-inf" | "-infinity" => Some(f64::NEG_INFINITY),

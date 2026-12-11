@@ -632,6 +632,39 @@ impl EngineBuilder {
 mod tests {
     use super::*;
 
+    /// A config source that always fails: neither in-tree implementor
+    /// can, so nothing exercised that `build` fails closed on load.
+    #[derive(Debug)]
+    struct FailingConfigSource;
+
+    impl ConfigSource for FailingConfigSource {
+        fn load(&self) -> Result<Arc<AppConfig>, EngineError> {
+            Err(EngineError::Internal("config source exploded".to_owned()))
+        }
+    }
+
+    #[test]
+    fn engine_builder_propagates_a_fallible_config_sources_error() {
+        let shared = Arc::new(ProxyClient::try_new().expect("client"));
+        let built = EngineBuilder::from_parts(
+            Arc::new(FailingConfigSource),
+            Arc::new(ProviderRegistry::empty()),
+            Arc::new(ProviderAdapterRegistry::builtin()),
+            shared,
+        )
+        .build();
+        match built {
+            Err(EngineError::Internal(message)) => {
+                assert!(
+                    message.contains("config source exploded"),
+                    "build must propagate the source's own error, got {message}"
+                );
+            }
+            Ok(_) => panic!("a fallible config source must fail the build closed"),
+            Err(other) => panic!("the source's error must propagate as-is, got {other:?}"),
+        }
+    }
+
     #[test]
     fn transport_table_picks_the_wired_egress_client_only_for_that_provider() {
         let shared = Arc::new(ProxyClient::try_new().expect("client"));

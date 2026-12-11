@@ -21,8 +21,9 @@ use llm_proxy_core::{
     WindowMetric,
 };
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, Affinity, CooldownReason, Cooldowns, EngineError,
-    KeyPolicy, LeaseId, LimitWindow, PolicyAdmission, RestingCooldown, Settlement, WindowRule,
+    Admission, AdmissionBackend, AdmissionClaim, AdmissionOutcome, Affinity, CooldownReason,
+    Cooldowns, EngineError, KeyPolicy, LeaseId, LimitWindow, PolicyAdmission, RestingCooldown,
+    Settlement, WindowRule,
 };
 use llm_proxy_storage::{EventBus, ProxyEvent};
 use llm_proxy_store_redis::{
@@ -117,6 +118,121 @@ fn day_stamp(now: OffsetDateTime) -> String {
 /// Unix-ms exactly as the cooldown store serializes a reset.
 fn unix_ms_of(at: OffsetDateTime) -> i64 {
     i64::try_from(at.unix_timestamp_nanos().div_euclid(1_000_000)).expect("unix ms fits i64")
+}
+
+/// Polls until `key` reads `value`, or the wait runs out.
+async fn wait_for_value(server: &TestRedis, key: &str, value: &str) {
+    let landed = async {
+        loop {
+            if server.get(key).as_deref() == Some(value) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), landed)
+        .await
+        .unwrap_or_else(|_| panic!("counter {key} becomes {value}"));
+}
+
+/// Settles `ticket` billed at `total` USD for 50 in / 50 out, the shape
+/// the cost-window tests share.
+fn settle_billed(
+    admission: &PolicyAdmission,
+    ticket: &llm_proxy_engine::AdmissionTicket,
+    total: &str,
+) {
+    let usage = llm_proxy_protocol::core::Usage {
+        input_tokens: 50,
+        output_tokens: 50,
+        ..llm_proxy_protocol::core::Usage::default()
+    };
+    let cost = llm_proxy_protocol::core::Cost {
+        input: "0".parse().expect("decimal"),
+        output: "0".parse().expect("decimal"),
+        cache_creation: "0".parse().expect("decimal"),
+        cache_read: "0".parse().expect("decimal"),
+        reasoning: "0".parse().expect("decimal"),
+        total: total.parse().expect("decimal"),
+    };
+    admission.settle(
+        ticket,
+        &AdmissionOutcome {
+            succeeded: true,
+            usage: Some(&usage),
+            cost: Some(&cost),
+        },
+    );
+}
+
+/// What a refused cost-window claim must leave behind: the spent and
+/// reserved counters as they stood, `holds` live holds listed, and a
+/// refusal message naming every part of `message_parts`.
+struct RefusalExpectation<'a> {
+    spent: &'a str,
+    reserved: &'a str,
+    holds: usize,
+    message_parts: &'a [&'a str],
+}
+
+/// Asserts one claim of `request` is refused by the cost window in a
+/// single `EVAL`, naming what it counted, and taking and listing
+/// nothing: both counters and the hold list are as they stood.
+async fn assert_cost_refusal_leaks_no_hold(
+    server: &TestRedis,
+    admission: &PolicyAdmission,
+    request: &AdmissionClaim<'_>,
+    spent_key: &str,
+    reserved_key: &str,
+    expected: RefusalExpectation<'_>,
+) {
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let holds_before: HashMap<String, i64> = raw
+        .hgetall(format!("{reserved_key}:held"))
+        .await
+        .expect("hold list");
+    assert_eq!(
+        holds_before.len(),
+        expected.holds,
+        "live holds stand: {holds_before:?}"
+    );
+
+    server.start_command_log();
+    let (message, _) = refusal_of(admission.reserve(request).await);
+    let log = server.take_command_log();
+    assert_eq!(
+        log.iter().filter(|name| name.as_str() == "EVAL").count(),
+        1,
+        "the refusing cost check is one EVAL round trip, got {log:?}"
+    );
+    for part in expected.message_parts {
+        assert!(
+            message.contains(part),
+            "the refusal names {part:?} it counted: {message}"
+        );
+    }
+    assert_eq!(
+        server.get(reserved_key).as_deref(),
+        Some(expected.reserved),
+        "the refusal took nothing from the reserved counter"
+    );
+    assert_eq!(
+        server.get(spent_key).as_deref(),
+        Some(expected.spent),
+        "the refusal took nothing from the spent counter"
+    );
+    let holds_after: HashMap<String, i64> = raw
+        .hgetall(format!("{reserved_key}:held"))
+        .await
+        .expect("hold list");
+    assert_eq!(
+        holds_after, holds_before,
+        "the refusal leaked no hold and listed none"
+    );
 }
 
 /// Sum of the named counters in one traced snapshot; a missing key counts 0.
@@ -1593,103 +1709,81 @@ async fn an_expired_lease_releases_its_window_holds() {
         .expect("both windows are free again");
 }
 
-/// A connection dropped while a hold is being taken must leave the window
-/// as it was: neither a second hold (a listed hold over a counter that was
-/// already decremented is released again by the next check) nor one that
-/// no request holds (an increment nothing lists is never given back). So
-/// the failed check gives the increment back only once the entry is
-/// confirmed away, and gives it back whenever nothing lists the hold. Cut
-/// off before that, the hold stays listed and counted until the next check
-/// gives it back.
+/// A connection dropped while a budget window's script is in flight
+/// leaves the window as it was: the script either runs whole (the hold
+/// taken and listed together) or, as here where the connection goes
+/// before the script runs, not at all. Neither a second hold (a listed
+/// hold over a counter that was already decremented is released again
+/// by the next check) nor one that no request holds (an increment
+/// nothing lists is never given back) can be left behind, because the
+/// increment and its listing are the one script.
 #[tokio::test]
-async fn a_hold_left_half_taken_by_a_dropped_connection_is_taken_back_once() {
-    // The commands that go unanswered and the keys they name, then what
-    // the failed check leaves: the counter, and how many holds are listed.
-    for (dropped, left) in [
-        (vec![("HSET", ":held")], (Some("0"), 0)),
-        (vec![("EXPIRE", ":held")], (Some("0"), 0)),
-        (vec![("EXPIRE", ":tok")], (Some("0"), 0)),
-        (
-            vec![("EXPIRE", ":held"), ("HDEL", ":held")],
-            (Some("1000"), 1),
-        ),
-    ] {
-        let server = TestRedis::start().expect("bind the in-process test Redis");
-        let (_now, clock) = sunday_clock();
-        // 1,000 tokens a week: one claim of 500 in and 500 out fills it.
-        let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Tokens, 1_000)]);
-        let admission = replica_admission(
-            keys,
-            pricing(),
-            HashMap::new(),
-            RedisStore::connect(&server.url(), "test")
-                .await
-                .expect("connect"),
-        )
-        .with_clock({
-            let clock = Arc::clone(&clock);
-            move || clock()
-        });
-        let request = claim("key", "p", "m");
-        let tokens = format!("test:ad:win:key:week::{}:tok", at("2026-11-16T00:00:00Z"));
-        let client = redis::Client::open(server.url()).expect("client");
-        let inspect = client
-            .get_multiplexed_async_connection()
+async fn a_hold_whose_budget_window_script_never_ran_is_not_taken_at_all() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    // 1,000 tokens a week: one claim of 500 in and 500 out fills it.
+    let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Tokens, 1_000)]);
+    let admission = replica_admission(
+        keys,
+        pricing(),
+        HashMap::new(),
+        RedisStore::connect(&server.url(), "test")
             .await
-            .expect("raw connection");
-        let state = || async {
-            let mut conn = inspect.clone();
-            let listed: HashMap<String, i64> = conn
-                .hgetall(format!("{tokens}:held"))
-                .await
-                .expect("hold list");
-            (server.get(&tokens), listed)
-        };
+            .expect("connect"),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let request = claim("key", "p", "m");
+    let tokens = format!("test:ad:win:key:week::{}:tok", at("2026-11-16T00:00:00Z"));
+    let client = redis::Client::open(server.url()).expect("client");
+    let inspect = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let state = || async {
+        let mut conn = inspect.clone();
+        let listed: HashMap<String, i64> = conn
+            .hgetall(format!("{tokens}:held"))
+            .await
+            .expect("hold list");
+        (server.get(&tokens), listed)
+    };
 
-        let failure = format!(
-            "{} dropped",
-            dropped
-                .iter()
-                .map(|(command, on)| format!("{command} on {on}"))
-                .collect::<Vec<_>>()
-                .join(", then ")
-        );
-        for (command, on) in &dropped {
-            server.drop_next(command, on);
-        }
-        let error = admission
-            .reserve(&request)
-            .await
-            .expect_err("the check fails on the dropped connection");
-        assert!(
-            matches!(error, EngineError::Internal(_)),
-            "{failure}: got {error:?}"
-        );
-        let (counter, listed) = state().await;
-        assert_eq!(
-            (counter.as_deref(), listed.len()),
-            left,
-            "{failure}: got {counter:?} and {listed:?}"
-        );
+    // The connection goes on the budget window script itself: what the
+    // check was about to do never happens.
+    server.drop_next("EVAL", ":tok");
+    let error = admission
+        .reserve(&request)
+        .await
+        .expect_err("the check fails on the dropped connection");
+    assert!(matches!(error, EngineError::Internal(_)), "got {error:?}");
+    let (counter, listed) = state().await;
+    assert_eq!(
+        (counter.as_deref(), listed.len()),
+        (None, 0),
+        "no increment and no listing may survive a script that never ran: got {counter:?} and {listed:?}"
+    );
 
-        // The window still fits exactly one hold.
-        admission
-            .reserve(&request)
-            .await
-            .expect("the window is as free as before the failure");
-        let (counter, listed) = state().await;
-        assert_eq!(
-            (counter.as_deref(), listed.len()),
-            (Some("1000"), 1),
-            "{failure}: got {counter:?} and {listed:?}"
-        );
-        let (message, _) = refusal_of(admission.reserve(&request).await);
-        assert!(
-            message.contains("tokens limit 1000 per week")
-                && message.contains("(held 1000, this request 1000)"),
-            "{failure}: a hold given back twice would have let this through: {message}"
-        );
-    }
+    // The window still fits exactly one hold: nothing was taken twice
+    // and nothing is held by a request that never got in.
+    admission
+        .reserve(&request)
+        .await
+        .expect("the window is as free as before the failure");
+    let (counter, listed) = state().await;
+    assert_eq!(
+        (counter.as_deref(), listed.len()),
+        (Some("1000"), 1),
+        "got {counter:?} and {listed:?}"
+    );
+    let (message, _) = refusal_of(admission.reserve(&request).await);
+    assert!(
+        message.contains("tokens limit 1000 per week")
+            && message.contains("(held 1000, this request 1000)"),
+        "a hold given back twice would have let this through: {message}"
+    );
 }
 
 #[tokio::test]
@@ -2086,7 +2180,7 @@ async fn a_lease_reaped_before_its_counters_moved_releases_nothing() {
     // The dying replica's connection goes down on the first counter it
     // moves, and again on the delete that would take its lease back out.
     // The lease's id is not known ahead, so that fault names any key.
-    server.drop_next("INCRBY", &format!(":ad:tok:key:{minute}"));
+    server.drop_next("EVAL", &format!(":ad:tok:key:{minute}"));
     server.drop_next("DEL", "");
     let error = admission_of(dying.clone())
         .reserve(&claim("key", "p", "m"))
@@ -2449,4 +2543,557 @@ async fn a_rekey_that_would_exceed_the_shared_budget_is_refused() {
         Some("1000"),
         "the original estimate was released, the second lease's stands"
     );
+}
+
+/// Fix 05-7 under concurrency: two leases of one caller failing over to
+/// the pricier member together cannot both grow into room the budget has
+/// for one. Exactly one rekey is admitted, the other is refused on the
+/// budget, and the shared day reservation ends at the budget, not above
+/// it (asserted on the final counter value: a refused rekey's growth is
+/// visible until its rollback lands, so no trace assertion is made).
+#[tokio::test]
+async fn two_concurrent_rekeys_of_one_caller_admit_exactly_one_to_the_pricier_member() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "reprice-race")
+        .await
+        .expect("connect");
+    let admission = Arc::new(PolicyAdmission::over_backend(
+        budgeted("0.011"),
+        reprice_pricing("0.000002", "0.00002"),
+        HashMap::new(),
+        Arc::new(RedisAdmissionBackend::new(store)),
+    ));
+
+    // Two leases on a at 0.001 each; either one alone can grow to b's
+    // 0.01 inside the 0.011 budget, but both together cannot.
+    let first = admission
+        .reserve(&claim("key", "a", "m"))
+        .await
+        .expect("a's estimate fits");
+    let second = admission
+        .reserve(&claim("key", "a", "m"))
+        .await
+        .expect("a's estimate fits twice");
+    let day = resv_key("reprice-race", OffsetDateTime::now_utc());
+    assert_eq!(server.get(&day).as_deref(), Some("2000"));
+
+    let (one, two) = tokio::join!(
+        admission.rekey(&first, "b", "m"),
+        admission.rekey(&second, "b", "m"),
+    );
+    let results = [one, two];
+    let admitted = results.iter().filter(|result| result.is_ok()).count();
+    let refused: Vec<&EngineError> = results
+        .iter()
+        .filter_map(|result| result.as_ref().err())
+        .collect();
+    assert_eq!(
+        admitted, 1,
+        "exactly one rekey fits the budget: {results:?}"
+    );
+    assert_eq!(refused.len(), 1, "the other rekey is refused: {results:?}");
+    assert!(
+        matches!(refused[0], EngineError::BudgetExhausted { .. }),
+        "the loser refuses on the budget, got {:?}",
+        refused[0]
+    );
+
+    let final_value: i64 = server
+        .get(&day)
+        .expect("the reservation counter stands")
+        .parse()
+        .expect("an integer counter");
+    assert_eq!(
+        final_value, 11_000,
+        "one lease kept its 0.001 and one grew to 0.01"
+    );
+    assert!(
+        final_value <= 11_000,
+        "the final reservation {final_value} is not above the 0.011 USD budget"
+    );
+}
+
+/// The earlier-day branch of a rekey's re-pricing: a lease made
+/// yesterday and repriced today to a pricier member keeps its
+/// reservation on its own day's counter — that counter moves by
+/// `new - old` and carries its expiry on the move — while the new
+/// estimate parked on today's counter for the budget check alone is
+/// taken back off completely, leaving today at 0.
+#[tokio::test]
+async fn a_rekey_of_a_yesterday_lease_moves_yesterday_and_undoes_todays_park() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "reprice-earlier-day")
+        .await
+        .expect("connect");
+    let backend = RedisAdmissionBackend::new(store.clone());
+    // The clock the reservation is made with reads yesterday; the
+    // rekey's budget check reads the real today, as a failover that
+    // crosses midnight does.
+    let yesterday = OffsetDateTime::now_utc() - Duration::from_secs(86_400);
+    let admission = PolicyAdmission::over_backend(
+        budgeted("0.011"),
+        reprice_pricing("0.000002", "0.00002"),
+        HashMap::new(),
+        Arc::new(backend.clone()),
+    )
+    .with_clock(move || yesterday);
+
+    let ticket = admission
+        .reserve(&claim("key", "a", "m"))
+        .await
+        .expect("a's estimate fits yesterday");
+    let old_day = resv_key("reprice-earlier-day", yesterday);
+    assert_eq!(
+        server.get(&old_day).as_deref(),
+        Some("1000"),
+        "a's estimate stands on yesterday's counter"
+    );
+    let today = resv_key("reprice-earlier-day", OffsetDateTime::now_utc());
+    assert_eq!(
+        server.get(&today),
+        None,
+        "nothing stands on today's counter yet"
+    );
+
+    let now_ms = || {
+        u64::try_from(
+            OffsetDateTime::now_utc()
+                .unix_timestamp_nanos()
+                .div_euclid(1_000_000),
+        )
+        .expect("the clock fits")
+    };
+    // `DAY_TTL` is 48 hours.
+    const DAY_MS: u64 = 48 * 3_600 * 1_000;
+    let before = now_ms();
+    admission
+        .rekey(&ticket, "b", "m")
+        .await
+        .expect("b's pricier estimate fits today's budget");
+    let after = now_ms();
+
+    assert_eq!(
+        server.get(&old_day).as_deref(),
+        Some("10000"),
+        "yesterday's counter moved by new - old (10000 - 1000)"
+    );
+    let expiry = server
+        .expiry_ms(&old_day)
+        .expect("yesterday's counter must carry a TTL after the move");
+    assert!(
+        (before + DAY_MS - 5_000..=after + DAY_MS).contains(&expiry),
+        "yesterday's counter must expire about 48 hours (DAY_TTL) after the \
+         move, not at {expiry}"
+    );
+    assert_eq!(
+        server.get(&today).as_deref(),
+        Some("0"),
+        "today's temporary park is completely undone"
+    );
+
+    // Settlement releases the re-priced estimate from yesterday's counter,
+    // the day the lease was made on, and touches nothing on today's.
+    backend
+        .settle_async(
+            ticket
+                .lease
+                .as_ref()
+                .expect("the redis backend issues a lease"),
+            &Settlement {
+                now: OffsetDateTime::now_utc(),
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle");
+    assert_eq!(
+        server.get(&old_day).as_deref(),
+        Some("0"),
+        "settlement releases the re-priced estimate from yesterday's counter"
+    );
+    assert_eq!(
+        server.get(&today).as_deref(),
+        Some("0"),
+        "settlement touches nothing on today's counter"
+    );
+}
+
+/// A slot key first created by a rekey carries the in-flight TTL, like
+/// one an admission creates: the reserve that takes the slot sets the
+/// expiry in the same step, so a leaked remainder ends within the hour
+/// instead of standing forever.
+#[tokio::test]
+async fn a_slot_first_created_by_a_rekey_carries_a_ttl() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "rekey-ttl")
+        .await
+        .expect("connect");
+    let backend = RedisAdmissionBackend::new(store.clone());
+    let admission = PolicyAdmission::over_backend(
+        budgeted("0.011"),
+        reprice_pricing("0.000002", "0.00002"),
+        HashMap::new(),
+        Arc::new(backend.clone()),
+    );
+    // No caps on the reserve, so the lease holds no slot anywhere yet.
+    let ticket = admission
+        .reserve(&claim("key", "a", "m"))
+        .await
+        .expect("a's estimate fits");
+    let lease = ticket
+        .lease
+        .as_ref()
+        .expect("the redis backend issues a lease");
+    let member_slot = "rekey-ttl:ad:infl:m:b";
+    let model_slot = "rekey-ttl:ad:infl:mm:b:m";
+    assert_eq!(server.get(member_slot), None, "no member slot stands yet");
+    assert_eq!(server.get(model_slot), None, "no model slot stands yet");
+
+    let now_ms = || {
+        u64::try_from(
+            OffsetDateTime::now_utc()
+                .unix_timestamp_nanos()
+                .div_euclid(1_000_000),
+        )
+        .expect("the clock fits")
+    };
+    // `INFLIGHT_TTL` is one hour: a wrong TTL (a minute's or a day's, say)
+    // must fail this test, not merely the absence of one.
+    const INFLIGHT_MS: u64 = 3_600_000;
+    let before = now_ms();
+    backend
+        .rekey(&lease.clone(), "b", "m", Some(2), Some(2), None, None)
+        .await
+        .expect("the rekey takes b's slots");
+    let after = now_ms();
+
+    assert_eq!(server.get(member_slot).as_deref(), Some("1"));
+    assert_eq!(server.get(model_slot).as_deref(), Some("1"));
+    for slot in [member_slot, model_slot] {
+        let expiry = server
+            .expiry_ms(slot)
+            .expect("the slot a rekey created must carry a TTL");
+        assert!(
+            (before + INFLIGHT_MS - 5_000..=after + INFLIGHT_MS).contains(&expiry),
+            "the {slot} slot a rekey created must expire about an hour \
+             (INFLIGHT_TTL) after the rekey, not at {expiry}"
+        );
+    }
+}
+
+/// Plan 04 L7: a tokens budget window is checked and held in one script
+/// round trip. The wire log proves the admission, a live refusal and a
+/// dead-hold reap each cost one EVAL and none of the old separate
+/// hold-list, existence, increment or expiry commands; the refusals leak
+/// no hold, and a dead lease's hold is given back inside the same script
+/// that takes the new one, exactly once.
+#[tokio::test]
+async fn a_budget_window_check_is_one_script_and_reaps_dead_holds_without_leaking() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Tokens, 1_000)]);
+    let admission = replica_admission(
+        keys,
+        pricing(),
+        HashMap::new(),
+        RedisStore::connect(&server.url(), "test")
+            .await
+            .expect("connect"),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let request = claim("key", "p", "m");
+    let tokens = format!("test:ad:win:key:week::{}:tok", at("2026-11-16T00:00:00Z"));
+    let client = redis::Client::open(server.url()).expect("client");
+    let inspect = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let listed = |counter: String| {
+        let mut conn = inspect.clone();
+        async move {
+            let holds: HashMap<String, i64> = conn
+                .hgetall(format!("{counter}:held"))
+                .await
+                .expect("hold list");
+            holds
+        }
+    };
+    let evals_in = |log: &[String]| log.iter().filter(|name| name.as_str() == "EVAL").count();
+    let assert_one_script = |log: &[String]| {
+        assert_eq!(
+            evals_in(log),
+            1,
+            "the budget window check is one EVAL round trip, got {log:?}"
+        );
+        for separate in ["HGETALL", "HSET", "EXISTS", "INCR", "INCRBY", "EXPIRE"] {
+            assert!(
+                !log.iter().any(|name| name == separate),
+                "the check must not issue a separate {separate} command, got {log:?}"
+            );
+        }
+    };
+
+    server.start_command_log();
+    let held = admission
+        .reserve(&request)
+        .await
+        .expect("the claim holds the week's 1,000 tokens");
+    assert_one_script(&server.take_command_log());
+    assert_eq!(server.get(&tokens).as_deref(), Some("1000"));
+    let lease_of =
+        |ticket: &llm_proxy_engine::AdmissionTicket| ticket.lease.clone().expect("a lease");
+
+    // A live hold refuses the next claim in one script, taking and
+    // listing nothing: counter and hold list are as they stood.
+    server.start_command_log();
+    let (message, _) = refusal_of(admission.reserve(&request).await);
+    assert!(
+        message.contains("tokens limit 1000 per week"),
+        "got {message}"
+    );
+    assert_one_script(&server.take_command_log());
+    assert_eq!(server.get(&tokens).as_deref(), Some("1000"));
+    assert_eq!(listed(tokens.clone()).await.len(), 1, "no leaked hold");
+
+    // The holder's record is gone (settled, reaped or expired elsewhere)
+    // but its hold still stands counted: the next check gives it back
+    // inside its own script and holds the window itself.
+    let record = format!("test:lease:{}", lease_of(&held).as_str());
+    let mut raw = inspect.clone();
+    let _: i64 = raw.del(&record).await.expect("claim the lease record");
+    server.start_command_log();
+    let retaken = admission
+        .reserve(&request)
+        .await
+        .expect("the dead hold is reaped by the check that retakes the window");
+    assert_one_script(&server.take_command_log());
+    assert_eq!(
+        server.get(&tokens).as_deref(),
+        Some("1000"),
+        "the dead hold left the counter once and the new hold took its place"
+    );
+    let holds = listed(tokens.clone()).await;
+    assert_eq!(holds.len(), 1, "only the new hold is listed: {holds:?}");
+    assert!(
+        holds.contains_key(lease_of(&retaken).as_str()),
+        "the listed hold is the new lease's: {holds:?}"
+    );
+    let (message, _) = refusal_of(admission.reserve(&request).await);
+    assert!(
+        message.contains("(held 1000, this request 1000)"),
+        "a hold given back twice would have let this through: {message}"
+    );
+}
+
+/// The cost twin of the one-script check: spent plus reserved plus this
+/// request is what the script refuses on, in one EVAL, and a refusal
+/// leaves the reserved counter and the hold list exactly as they stood.
+#[tokio::test]
+async fn a_cost_budget_window_script_counts_spent_plus_reserved_and_refuses_without_leaking() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let keys = with_windows(vec![window(
+        LimitWindow::Week,
+        WindowMetric::Cost,
+        2_500_000,
+    )]);
+    let admission = replica_admission(
+        keys,
+        pricing(),
+        HashMap::new(),
+        RedisStore::connect(&server.url(), "test")
+            .await
+            .expect("connect"),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let request = claim("key", "p", "m");
+    let week = at("2026-11-16T00:00:00Z");
+    let spent_key = format!("test:ad:win:key:week::{week}:spent");
+    let reserved_key = format!("test:ad:win:key:week::{week}:resv");
+
+    let billed = admission
+        .reserve(&request)
+        .await
+        .expect("1 USD estimated of 2.5");
+    assert_eq!(server.get(&reserved_key).as_deref(), Some("1000000"));
+
+    settle_billed(&admission, &billed, "0.1");
+    wait_for_value(&server, &spent_key, "100000").await;
+    wait_for_value(&server, &reserved_key, "0").await;
+
+    // Two more 1 USD holds fit beside the 0.1 spent (2.1 of 2.5), each
+    // admitted by one script.
+    server.start_command_log();
+    let second = admission
+        .reserve(&request)
+        .await
+        .expect("the second claim fits beside the spent 0.1");
+    let log = server.take_command_log();
+    assert_eq!(
+        log.iter().filter(|name| name.as_str() == "EVAL").count(),
+        1,
+        "the cost window check is one EVAL round trip, got {log:?}"
+    );
+    admission
+        .reserve(&request)
+        .await
+        .expect("the third claim fits: 0.1 spent + 2 reserved of 2.5");
+    assert_eq!(server.get(&reserved_key).as_deref(), Some("2000000"));
+
+    // The next would take spent + reserved + this request to 3.1 of 2.5:
+    // refused by one script, naming the spent and reserved it counted,
+    // and leaking no hold.
+    assert_cost_refusal_leaks_no_hold(
+        &server,
+        &admission,
+        &request,
+        &spent_key,
+        &reserved_key,
+        RefusalExpectation {
+            spent: "100000",
+            reserved: "2000000",
+            holds: 2,
+            message_parts: &[
+                "spent 0.1 USD",
+                "reserved in flight 2 USD",
+                "this request 1 USD",
+            ],
+        },
+    )
+    .await;
+
+    // Discriminating case: the refusal above would also have happened had
+    // the script ignored `spent` (reserved 2 + this request 1 > 2.5).
+    // Settle the second hold billed at 1.6 USD instead: spent is now 1.7
+    // (0.1 + 1.6) and one 1.0 hold stands, so spent + reserved + this
+    // request (3.7) exceeds 2.5 while reserved + this request (2.0) does
+    // not. Only a script that counts `spent` refuses the next claim — and
+    // it must still do so in a single EVAL, leaking no hold.
+    settle_billed(&admission, &second, "1.6");
+    wait_for_value(&server, &spent_key, "1700000").await;
+    wait_for_value(&server, &reserved_key, "1000000").await;
+
+    assert_cost_refusal_leaks_no_hold(
+        &server,
+        &admission,
+        &request,
+        &spent_key,
+        &reserved_key,
+        RefusalExpectation {
+            spent: "1700000",
+            reserved: "1000000",
+            holds: 1,
+            message_parts: &[
+                "spent 1.7 USD",
+                "reserved in flight 1 USD",
+                "this request 1 USD",
+            ],
+        },
+    )
+    .await;
+}
+
+/// A corrupt lease record must not wedge the reaper: it is logged,
+/// deleted with its index entry, and the pass goes on to reap the valid
+/// expired lease behind it. A later pass finds nothing to trip on.
+#[tokio::test]
+async fn a_corrupt_lease_record_is_deleted_and_the_reaper_moves_on() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "corrupt-reap")
+        .await
+        .expect("connect");
+    let backend = RedisAdmissionBackend::new(store.clone()).with_lease_ttl(Duration::from_secs(60));
+    let admission = PolicyAdmission::over_backend(
+        budgeted("3"),
+        pricing(),
+        HashMap::new(),
+        Arc::new(backend.clone()),
+    );
+    let reserved_at = OffsetDateTime::now_utc();
+    let valid = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the valid lease is admitted");
+    let valid_lease = valid
+        .lease
+        .clone()
+        .expect("the redis backend issues a lease");
+    let day = day_stamp(reserved_at);
+    assert_eq!(
+        server
+            .get(&format!("corrupt-reap:ad:resv:key:{day}"))
+            .as_deref(),
+        Some("1000000")
+    );
+
+    // A corrupt record, indexed first (score 0 sorts before every real
+    // deadline), so the pass meets it before the valid lease.
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let corrupt_record = "corrupt-reap:lease:corrupt-lease";
+    let _: () = raw
+        .set(corrupt_record, "{not json")
+        .await
+        .expect("plant the corrupt record");
+    let _: usize = raw
+        .zadd("corrupt-reap:leases", "corrupt-lease", 0)
+        .await
+        .expect("index the corrupt lease first");
+
+    let past = reserved_at + Duration::from_secs(120);
+    let reaped = backend
+        .reap_expired(past)
+        .await
+        .expect("the pass survives the corrupt record");
+    assert_eq!(reaped, 1, "the valid expired lease behind it is reaped");
+    assert_eq!(
+        server.get(corrupt_record),
+        None,
+        "the corrupt record is deleted"
+    );
+    assert_eq!(
+        server
+            .get(&format!("corrupt-reap:ad:resv:key:{day}"))
+            .as_deref(),
+        Some("0"),
+        "the valid lease's reservation is released"
+    );
+
+    let mut raw = raw.clone();
+    let indexed: Vec<String> = raw
+        .zrangebyscore("corrupt-reap:leases", "-inf", "+inf")
+        .await
+        .expect("the lease index");
+    assert!(
+        indexed.iter().all(|id| id != "corrupt-lease"),
+        "the corrupt lease's index entry is removed: {indexed:?}"
+    );
+    assert!(
+        indexed.iter().all(|id| id != valid_lease.as_str()),
+        "the reaped lease's index entry is removed too: {indexed:?}"
+    );
+
+    assert_eq!(
+        backend
+            .reap_expired(past)
+            .await
+            .expect("a later pass is clean"),
+        0,
+        "nothing is left for the next pass to trip on"
+    );
+    admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the reaped budget admits again");
 }

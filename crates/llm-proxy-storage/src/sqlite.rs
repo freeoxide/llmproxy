@@ -2069,6 +2069,46 @@ CREATE TABLE IF NOT EXISTS requests (
         assert_eq!(bus.dropped_events(), 0);
     }
 
+    /// `close` is the only path that signals the writer, so a poisoned
+    /// shutdown lock must not skip the signal: the sender behind the
+    /// poisoned lock is still usable, and close flushes as usual.
+    #[tokio::test]
+    async fn close_recovers_from_a_poisoned_shutdown_lock_and_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = Arc::new(SqliteEventBus::open(&db, unbounded()).expect("open ledger"));
+        for i in 0..7 {
+            bus.emit(&received_event(&format!("p{i}"), "laptop"));
+        }
+
+        // Poison the shutdown lock: a thread panics while holding it.
+        let poisoner = Arc::clone(&bus);
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoner
+                .shutdown_tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            panic!("poison the shutdown lock on purpose");
+        });
+        assert!(handle.join().is_err(), "the poisoning thread panicked");
+        assert!(
+            bus.shutdown_tx.is_poisoned(),
+            "the shutdown lock really is poisoned before close"
+        );
+
+        let closer = Arc::clone(&bus);
+        let closed = tokio::task::spawn_blocking(move || closer.close()).await;
+        closed.expect("close recovers from the poisoned lock without panicking");
+
+        let conn = reader(&db);
+        assert_eq!(
+            scalar(&conn, "SELECT COUNT(*) FROM requests"),
+            7,
+            "close flushed everything queued despite the poisoned lock"
+        );
+        assert_eq!(bus.dropped_events(), 0);
+    }
+
     #[tokio::test]
     async fn retention_pass_prunes_by_age_then_row_cap() {
         let dir = tempfile::tempdir().unwrap();

@@ -1177,6 +1177,30 @@ async fn usage_requests_pages_and_filters() {
     }
 }
 
+/// A non-integer `limit` is a client mistake like an out-of-range one:
+/// 400 in the invalid-request envelope, never a 500 or a silently
+/// defaulted page.
+#[tokio::test]
+async fn usage_requests_rejects_a_non_integer_limit() {
+    let (app, _ledger) = surface_with_usage().await;
+    let refused = app
+        .clone()
+        .oneshot(get("/usage/requests?limit=abc"))
+        .await
+        .expect("response");
+    assert_eq!(
+        refused.status(),
+        StatusCode::BAD_REQUEST,
+        "a non-integer limit must answer 400"
+    );
+    let body = json_body(refused).await;
+    assert_eq!(
+        body["error"]["type"].as_str(),
+        Some("invalid_request_error"),
+        "the refusal uses the invalid-request envelope, got {body}"
+    );
+}
+
 #[tokio::test]
 async fn usage_keys_lists_the_callers() {
     let (app, _ledger) = surface_with_usage().await;

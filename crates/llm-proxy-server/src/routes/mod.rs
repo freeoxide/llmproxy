@@ -779,11 +779,11 @@ mod tests {
         assert!(cors_layer_for(Some(&origins)).is_some());
     }
 
-    #[test]
-    fn source_guards_forbid_global_model_routing() {
-        // Model routing is per-provider by URL; a global model route must be
-        // reintroduced nowhere in the route modules. Each file is cut at its
-        // first `#[cfg(test)]` so the guard list below does not trip itself.
+    /// The source guard itself: Err naming the first forbidden pattern
+    /// a module's production code (everything before its first
+    /// #[cfg(test)] ) contains, Ok when it contains none. Extracted so
+    /// the negative case can be shown without a violating module.
+    fn check_route_source_guards(name: &str, src: &str) -> Result<(), String> {
         let forbidden = [
             "resolve_model_route",
             "ModelRoute",
@@ -791,6 +791,24 @@ mod tests {
             "ModelRouteError",
             "ProviderModelConfig",
         ];
+        let prod = src
+            .split_once("#[cfg(test)]")
+            .map(|(prod, _)| prod)
+            .unwrap_or(src);
+        for pattern in &forbidden {
+            if prod.contains(pattern) {
+                return Err(format!(
+                    "routes/{name} production code must not contain '{pattern}' "
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn source_guards_forbid_global_model_routing() {
+        // Model routing is per-provider by URL; a global model route must be
+        // reintroduced nowhere in the route modules.
         let modules = [
             ("chat.rs", include_str!("chat.rs")),
             ("messages.rs", include_str!("messages.rs")),
@@ -806,20 +824,42 @@ mod tests {
             ("mod.rs", include_str!("mod.rs")),
         ];
         for (file, source) in modules {
-            let prod = source
-                .split_once("#[cfg(test)]")
-                .map(|(prod, _)| prod)
-                .unwrap_or(source);
-            for pattern in &forbidden {
-                assert!(
-                    !prod.contains(pattern),
-                    "routes/{file} production code must not contain '{pattern}' \
-                     (route modules resolve providers by URL, not a global model route)"
-                );
-            }
+            check_route_source_guards(file, source).unwrap_or_else(|violation| {
+                panic!(
+                    "{violation} (route modules resolve providers by URL, not a global model route)"
+                )
+            });
         }
     }
+
+    #[test]
+    fn source_guards_reject_a_module_that_routes_by_model() {
+        // The negative case the guard exists for: a synthetic module
+        // whose production code reintroduces a global model route.
+        let violating = "pub fn handler() { let _ = resolve_model_route(\"m\"); }";
+        let rejection = check_route_source_guards("synthetic.rs", violating)
+            .expect_err("a module naming the global model route must be refused");
+        assert!(
+            rejection.contains("synthetic.rs") && rejection.contains("resolve_model_route"),
+            "the refusal names the module and the pattern: {rejection}"
+        );
+
+        let clean = "pub fn handler() { /* providers resolve by URL */ }";
+        assert!(
+            check_route_source_guards("synthetic.rs", clean).is_ok(),
+            "a module with no global model routing passes"
+        );
+
+        // A pattern that appears only in tests is the guard list
+        // describing itself, not production routing: it passes.
+        let test_only = "fn prod() {}\n#[cfg(test)]\nfn t() { let _ = ModelRoute; }";
+        assert!(
+            check_route_source_guards("synthetic.rs", test_only).is_ok(),
+            "patterns after the test cut are not production code"
+        );
+    }
 }
+
 #[cfg(test)]
 mod auth_gate_tests {
     use super::*;
