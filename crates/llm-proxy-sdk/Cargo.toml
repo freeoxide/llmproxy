@@ -17,7 +17,7 @@ workspace = true
 default = ["server", "sqlite", "tiktoken"]
 # Real BPE token counting, forwarded to llm-proxy-engine's `tiktoken`
 # feature.
-tiktoken = ["llm-proxy-engine/tiktoken"]
+tiktoken = ["llm-proxy-engine/tiktoken", "llm-proxy-server?/tiktoken"]
 # The axum router binding (llm-proxy-server), for mounting in an existing app.
 server = ["dep:llm-proxy-server"]
 # The persistent SQLite usage ledger.
@@ -31,7 +31,7 @@ guardrails = ["llm-proxy-server/guardrails"]
 # The non-chat endpoint families on the router (plan 09 step 7).
 endpoint-families = ["llm-proxy-server/endpoint-families"]
 # Everything the standalone daemon needs.
-full = ["server", "sqlite", "admin"]
+full = ["server", "sqlite", "admin", "tiktoken"]
 
 [dependencies]
 llm-proxy-core = { workspace = true }

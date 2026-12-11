@@ -48,10 +48,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       # tomllib is stdlib only from Python 3.11 and the ubuntu-22.04 image
       # ships 3.10.12, so the version checks pin the interpreter they run on.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Assert every binding version string is the same version
@@ -156,17 +156,17 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Download every wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: wheels-*
           merge-multiple: true
           path: dist
       - name: Download the sdist
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: sdist
           path: dist
@@ -192,8 +192,8 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 20
           registry-url: "https://registry.npmjs.org"
@@ -201,12 +201,12 @@ jobs:
         working-directory: bindings/node
         run: npm ci
       - name: Download the generated loader for the main package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: node-loader
           path: bindings/node
       - name: Download every prebuilt binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: node-binary-*
           merge-multiple: true

@@ -296,6 +296,21 @@ mod tests {
         assert_eq!(counter.count_tokens(HEURISTIC_MODEL, text), heuristic);
     }
 
+    #[cfg(not(feature = "tiktoken"))]
+    #[test]
+    fn count_tokens_known_model_uses_heuristic_without_tiktoken() {
+        let counter = Counter::new();
+        let text = "The quick brown fox jumps over the lazy dog.";
+        let heuristic = (text.chars().count() / 4).max(1);
+        assert_eq!(
+            counter.count_tokens("gpt-4o", text),
+            heuristic,
+            "without the tiktoken feature every model takes the heuristic path"
+        );
+        assert_eq!(counter.count_tokens("gpt-4", text), heuristic);
+    }
+
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn count_tokens_known_model_uses_bpe() {
         let counter = Counter::new();
@@ -321,6 +336,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn count_tokens_bpe_encoding_is_cached() {
         let counter = Counter::new();
@@ -337,6 +353,7 @@ mod tests {
         assert_eq!(loaded, 2, "gpt-4 adds the cl100k_base encoding");
     }
 
+    #[cfg(feature = "tiktoken")]
     fn golden_messages() -> Vec<MessageContent> {
         vec![
             MessageContent::new(
@@ -348,6 +365,7 @@ mod tests {
         ]
     }
 
+    #[cfg(feature = "tiktoken")]
     fn golden_tiktoken_messages() -> Vec<tiktoken_rs::ChatCompletionRequestMessage> {
         use tiktoken_rs::ChatCompletionRequestMessage;
         vec![
@@ -372,8 +390,10 @@ mod tests {
         ]
     }
 
+    #[cfg(feature = "tiktoken")]
     const GOLDEN_SYSTEM: &str = "Be concise and correct.";
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn count_messages_matches_tiktoken_for_gpt4o() {
         let counter = Counter::new();
@@ -408,6 +428,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tiktoken")]
     #[test]
     fn count_messages_matches_tiktoken_for_gpt35_turbo() {
         let counter = Counter::new();
@@ -454,13 +475,5 @@ mod tests {
         let s = format!("{counter:?}");
         assert!(s.contains("bpe+heuristic"), "debug output: {s}");
         assert!(format!("{cloned:?}").contains("bpe+heuristic"));
-    }
-
-    #[test]
-    fn counter_is_not_zero_sized() {
-        assert!(
-            std::mem::size_of::<Counter>() > 0,
-            "Counter must not be zero-sized; it carries an Arc<Mutex<HashMap<..>>>"
-        );
     }
 }

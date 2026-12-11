@@ -552,23 +552,8 @@ mod hot_reload_signal {
         let after_addr = spawn_upstream("after-reload").await;
         let marker = "after-reload";
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let bind = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("probe bind")
-            .local_addr()
-            .expect("probe addr");
-        write_live_provider(dir.path(), &before_addr.to_string());
-        write_e2e_config(dir.path(), bind);
-
-        let mut child = Command::new(env!("CARGO_BIN_EXE_llm-proxy"))
-            .args(["serve", "--config"])
-            .arg(dir.path().join("config.toml"))
-            .env("HOME", dir.path())
-            .env("NO_PROXY", "127.0.0.1")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("server starts");
+        let daemon = start_daemon(&before_addr);
+        let bind = daemon.addr;
 
         let post = |body: &str| -> String {
             let mut stream = TcpStream::connect(bind).expect("connect");
@@ -588,18 +573,8 @@ mod hot_reload_signal {
         };
         let body = r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":8}"#;
 
-        // Wait for the server to accept, then check the pre-reload upstream.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            assert!(Instant::now() < deadline, "server never started accepting");
-            if let Some(status) = child.try_wait().expect("child state") {
-                panic!("server exited early: {status:?}");
-            }
-            if TcpStream::connect(bind).is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // The startup helper above waited for the listening line; check the
+        // pre-reload upstream.
         let reply = post(body);
         assert!(reply.contains("200"), "pre-reload request: {reply:.200}");
         assert!(
@@ -608,9 +583,9 @@ mod hot_reload_signal {
         );
 
         // Point the provider at the other upstream and signal SIGHUP.
-        write_live_provider(dir.path(), &after_addr.to_string());
+        write_live_provider(daemon.dir_path(), &after_addr.to_string());
         let status = Command::new("kill")
-            .args(["-HUP", &child.id().to_string()])
+            .args(["-HUP", &daemon.child.id().to_string()])
             .status()
             .expect("kill runs");
         assert!(status.success(), "SIGHUP sent");
@@ -633,9 +608,143 @@ mod hot_reload_signal {
             std::thread::sleep(Duration::from_millis(50));
         }
 
+        // `daemon` drops here, stopping the server even if an assertion
+        // above panicked.
+    }
+
+    /// Why a daemon is not serving.
+    enum NotServing {
+        /// Another test's daemon bound a port of this one first.
+        PortTaken,
+        /// What the daemon logged before it exited, or before the wait ran out.
+        Failed(String),
+    }
+
+    fn stop_child(child: &mut std::process::Child) {
         if let Err(error) = child.kill().and_then(|()| child.wait().map(drop)) {
             eprintln!("failed to stop the reload-e2e server: {error}");
         }
+    }
+
+    /// A running daemon for the SIGHUP reload test. Dropping it always
+    /// stops a still-running child, so a failed assertion afterwards
+    /// cannot leak an orphaned `llm-proxy serve` process.
+    struct ReloadDaemon {
+        child: std::process::Child,
+        _dir: tempfile::TempDir,
+        addr: std::net::SocketAddr,
+        log: std::path::PathBuf,
+    }
+
+    impl ReloadDaemon {
+        fn dir_path(&self) -> &std::path::Path {
+            self._dir.path()
+        }
+
+        /// Waits until the daemon logs that it listens, as tls_listener does.
+        fn wait_until_listening(&mut self) -> Result<(), NotServing> {
+            let started = Instant::now();
+            loop {
+                let written = std::fs::read_to_string(&self.log).unwrap_or_default();
+                if written.contains("llm-proxy listening") {
+                    return Ok(());
+                }
+                match self.child.try_wait() {
+                    Err(error) => {
+                        stop_child(&mut self.child);
+                        let written = std::fs::read_to_string(&self.log).unwrap_or_default();
+                        return Err(NotServing::Failed(format!(
+                            "the daemon state cannot be read: {error}; daemon output: {written}"
+                        )));
+                    }
+                    Ok(Some(_)) if written.contains("Address already in use") => {
+                        return Err(NotServing::PortTaken);
+                    }
+                    Ok(Some(status)) => {
+                        return Err(NotServing::Failed(format!(
+                            "server exited during startup ({status}): {written}"
+                        )));
+                    }
+                    Ok(None) => {}
+                }
+                if started.elapsed() >= Duration::from_secs(15) {
+                    stop_child(&mut self.child);
+                    let written = std::fs::read_to_string(&self.log).unwrap_or_default();
+                    return Err(NotServing::Failed(format!(
+                        "server never logged that it listens: {written}"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for ReloadDaemon {
+        fn drop(&mut self) {
+            // A daemon that already exited, on a port it could not bind,
+            // has nothing to stop.
+            match self.child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => stop_child(&mut self.child),
+                Err(error) => {
+                    eprintln!(
+                        "failed to read the reload-e2e server state while stopping it: {error}"
+                    );
+                    stop_child(&mut self.child);
+                }
+            }
+        }
+    }
+
+    /// Starts the daemon the way tls_listener::start does: the probe port
+    /// can be taken by another test's daemon between the probe bind and the
+    /// daemon's own bind, so both streams go to a file, an "Address already
+    /// in use" exit is retried on a freshly picked port (up to five times),
+    /// and any other startup failure panics with the captured daemon output.
+    fn start_daemon(before: &std::net::SocketAddr) -> ReloadDaemon {
+        const BIND_ATTEMPTS: usize = 5;
+        for attempt in 0..BIND_ATTEMPTS {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let bind = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("probe bind")
+                .local_addr()
+                .expect("probe addr");
+            write_live_provider(dir.path(), &before.to_string());
+            write_e2e_config(dir.path(), bind);
+            let log = dir.path().join("daemon.log");
+            let output = std::fs::File::create(&log).expect("log file");
+            let child = Command::new(env!("CARGO_BIN_EXE_llm-proxy"))
+                .args(["serve", "--config"])
+                .arg(dir.path().join("config.toml"))
+                .env("HOME", dir.path())
+                .env("NO_PROXY", "127.0.0.1")
+                .env("RUST_LOG", "info")
+                .env_remove("RUST_LOG_FORMAT")
+                .stdout(Stdio::from(output.try_clone().expect("log handle")))
+                .stderr(Stdio::from(output))
+                .spawn()
+                .expect("server starts");
+            let mut daemon = ReloadDaemon {
+                child,
+                _dir: dir,
+                addr: bind,
+                log,
+            };
+            let outcome = daemon.wait_until_listening();
+            let last = attempt + 1 == BIND_ATTEMPTS;
+            match outcome {
+                Ok(()) => return daemon,
+                Err(NotServing::PortTaken) if !last => {}
+                Err(NotServing::PortTaken) => {
+                    let output = std::fs::read_to_string(&daemon.log).unwrap_or_default();
+                    panic!(
+                        "{BIND_ATTEMPTS} ports in a row were taken before the daemon could bind them; daemon output: {output}"
+                    )
+                }
+                Err(NotServing::Failed(message)) => panic!("{message}"),
+            }
+        }
+        panic!("no attempt was made");
     }
 
     fn write_live_provider(dir: &std::path::Path, endpoint: &str) {

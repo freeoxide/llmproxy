@@ -6870,6 +6870,37 @@ endpoint = "https://example.com/v1"
     }
 
     #[test]
+    fn validate_rejects_pool_name_exceeding_length_limit() {
+        let pool = PoolConfig {
+            name: "a".repeat(MAX_PROVIDER_NAME_LEN + 1),
+            members: vec!["alpha".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
+            retry: Default::default(),
+            affinity: Default::default(),
+            health: Default::default(),
+        };
+        assert!(matches!(
+            validate_pool_config(&pool),
+            Err(ConfigValidationError::InvalidProviderNameFormat { .. })
+        ));
+    }
+
+    #[test]
+    fn validate_accepts_pool_name_at_max_length() {
+        let pool = PoolConfig {
+            name: "a".repeat(MAX_PROVIDER_NAME_LEN),
+            members: vec!["alpha".to_owned()],
+            strategy: Default::default(),
+            weights: Default::default(),
+            retry: Default::default(),
+            affinity: Default::default(),
+            health: Default::default(),
+        };
+        validate_pool_config(&pool).unwrap();
+    }
+
+    #[test]
     fn model_pricing_parses_from_toml_with_quoted_decimals() {
         let raw = r#"
 [provider]

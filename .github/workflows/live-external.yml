@@ -29,12 +29,12 @@ jobs:
       LLM_PROXY_TEST_MCP_CLIENT: "1"
       LLM_PROXY_TEST_INSPECTOR: "@modelcontextprotocol/inspector@2.14.0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           # server-everything@2.2.1 declares engines.node >= 24; on 22 the
           # server exits at startup and the readiness poll below times out.
@@ -68,7 +68,7 @@ jobs:
       LLM_PROXY_TEST_RERANK_URL: http://127.0.0.1:18082/v1
       LLM_PROXY_TEST_AUDIO_URL: http://127.0.0.1:18084/v1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1

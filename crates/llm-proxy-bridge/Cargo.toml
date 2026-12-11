@@ -18,7 +18,7 @@ llm-proxy-core = { workspace = true }
 llm-proxy-protocol = { workspace = true }
 llm-proxy-adapters = { workspace = true }
 llm-proxy-transport = { workspace = true }
-llm-proxy-engine = { workspace = true }
+llm-proxy-engine = { workspace = true, features = ["tiktoken"] }
 llm-proxy-storage = { workspace = true, default-features = false }
 futures = "0.3"
 secrecy = { workspace = true }

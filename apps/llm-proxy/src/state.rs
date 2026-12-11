@@ -1521,6 +1521,113 @@ usd_per_day = "1.00"
             .expect("close the state's ledger");
     }
 
+    /// 05-4: a failed request the provider billed is spend too. A ledger
+    /// whose only row is a `ResponseFailed` carrying usage and cost through
+    /// `ResponseFailed::with_billed` rebuilds, after a restart, a day
+    /// budget that admission refuses with 402.
+    #[tokio::test]
+    async fn load_toml_state_seeds_day_budgets_from_a_failed_billed_row() {
+        use llm_proxy_engine::EngineError;
+        use llm_proxy_protocol::core::{Cost, ModelRef, Usage, UsageProvenance};
+        use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived, ResponseFailed};
+        use std::io::Write;
+
+        let ledger_dir = tempfile::tempdir().unwrap();
+        let db_path = ledger_dir.path().join("usage.db");
+        let bus = llm_proxy_storage::SqliteEventBus::open(
+            &db_path,
+            llm_proxy_storage::RetentionPolicy {
+                max_age: None,
+                max_rows: None,
+                prune_every: std::time::Duration::from_secs(3600),
+            },
+        )
+        .expect("seed ledger");
+        let now = time::OffsetDateTime::now_utc();
+        let model = ModelRef {
+            requested: "m".to_owned(),
+            upstream: None,
+        };
+        bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
+            request_id: "failed-1".to_owned(),
+            timestamp: now,
+            caller: "laptop".to_owned(),
+            provider: "seeded".to_owned(),
+            route_kind: "messages".to_owned(),
+            client_protocol: "anthropic".to_owned(),
+            model: model.clone(),
+            streaming: false,
+            body_hash: "digest".to_owned(),
+            session_id: None,
+        }));
+        let failed = ResponseFailed::new(
+            "failed-1",
+            Some("seeded"),
+            Some(&model),
+            "Upstream",
+            "upstream exploded",
+            502,
+            None,
+        )
+        .with_billed(
+            Some(Usage {
+                input_tokens: 100,
+                output_tokens: 10,
+                provenance: UsageProvenance::ProviderReported,
+                ..Usage::default()
+            }),
+            Some(Cost {
+                input: rust_decimal::Decimal::ZERO,
+                output: rust_decimal::Decimal::ZERO,
+                cache_creation: rust_decimal::Decimal::ZERO,
+                cache_read: rust_decimal::Decimal::ZERO,
+                reasoning: rust_decimal::Decimal::ZERO,
+                total: rust_decimal::Decimal::new(100, 2),
+            }),
+        );
+        bus.emit(&ProxyEvent::ResponseFailed(failed));
+        tokio::task::spawn_blocking(move || bus.close())
+            .await
+            .expect("close the seed ledger");
+
+        // A 1 USD day budget, already spent in full by the failed row. The
+        // tiny assumed output and per-token prices keep this request's own
+        // estimate near zero, so only the seeded spend can refuse it.
+        let dir = tempfile::tempdir().unwrap();
+        let budget = "\n[auth.clients.laptop.budget]\nusd_per_day = \"1.00\"\n\
+                      assumed_max_output_tokens = 10\n";
+        let path = windowed_config(dir.path(), Some(&db_path), budget);
+        {
+            let mut provider_file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.path().join("providers/seeded.toml"))
+                .expect("provider file");
+            writeln!(
+                provider_file,
+                "\n[provider.pricing.m]\ninput = \"0.000001\"\noutput = \"0.000001\""
+            )
+            .expect("pricing lines");
+        }
+
+        let state = state_over(&path).await;
+        let error = state
+            .engine()
+            .expect("engine")
+            .execute(laptop_request())
+            .await
+            .expect_err("the failed row's billed spend fills the day budget");
+        assert!(
+            matches!(&error, EngineError::BudgetExhausted { message, .. } if message.contains("daily budget")),
+            "admission must refuse on the seeded day spend, got {error:?}"
+        );
+        assert_eq!(error.status_code(), 402);
+
+        let closer = std::sync::Arc::clone(state.event_bus());
+        tokio::task::spawn_blocking(move || llm_proxy_storage::EventBus::close(&*closer))
+            .await
+            .expect("close the state's ledger");
+    }
+
     fn write_provider_file(dir: &std::path::Path, egress: Option<&str>) {
         let egress_section = egress.unwrap_or_default();
         std::fs::create_dir_all(dir.join("providers")).unwrap();

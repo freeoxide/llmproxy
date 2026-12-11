@@ -23,9 +23,9 @@ workspace = true
 
 [features]
 default = ["tiktoken"]
-# Real BPE token counting, forwarded to llm-proxy-engine's `tiktoken`
-# feature.
-tiktoken = ["llm-proxy-engine/tiktoken"]
+# Real BPE token counting, forwarded to both llm-proxy-engine's and
+# llm-proxy-server's `tiktoken` features.
+tiktoken = ["llm-proxy-engine/tiktoken", "llm-proxy-server/tiktoken"]
 # Replica-shared stores (plan 09 step 1): `[replica]` in config refuses to
 # start without the matching feature.
 store-redis = ["dep:llm-proxy-store-redis"]

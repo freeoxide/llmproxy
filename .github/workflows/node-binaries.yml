@@ -67,7 +67,7 @@ jobs:
             build_targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
             artifact: node-binary-win32
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1
@@ -78,7 +78,7 @@ jobs:
         shell: bash
         run: |
           cargo metadata --locked --format-version 1 --manifest-path bindings/node/Cargo.toml > /dev/null
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 20
       # napi's --cross-compile builds the C half (ring) through zig; the two
@@ -125,14 +125,14 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the prebuilt binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: bindings/node/*.node
           if-no-files-found: error
       - name: Upload the generated loader for the main package
         if: matrix.build_mode == 'native-with-loader'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: node-loader
           path: |
@@ -166,20 +166,20 @@ jobs:
             os: macos-15
             binary_artifact: node-binary-darwin
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 20
       - name: Install pinned dependencies
         working-directory: bindings/node
         run: npm ci
       - name: Download the generated loader
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: node-loader
           path: bindings/node
       - name: Download the platform binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.binary_artifact }}
           path: bindings/node
@@ -240,17 +240,17 @@ jobs:
         run: |
           Remove-Item -Recurse -Force "$env:USERPROFILE\.cargo","$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
           if (Get-Command cargo,rustc -ErrorAction SilentlyContinue) { throw "cargo is still on PATH" }
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 20
       - name: Download the generated loader
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: node-loader
           path: bindings/node
       - name: Download the platform binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ matrix.binary_artifact }}
           path: binaries
