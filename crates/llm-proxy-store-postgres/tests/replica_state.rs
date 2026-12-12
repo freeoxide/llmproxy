@@ -25,8 +25,9 @@ use llm_proxy_core::{
     WindowMetric,
 };
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, Affinity, CooldownReason, Cooldowns, EngineError,
-    KeyPolicy, LimitWindow, RestingCooldown, Settlement, WindowRule,
+    Admission, AdmissionBackend, AdmissionClaim, AdmissionOutcome, Affinity, CooldownReason,
+    Cooldowns, EngineError, KeyPolicy, LeaseId, LimitWindow, ReservationDemand, RestingCooldown,
+    Settlement, WindowDemand, WindowRule,
 };
 use llm_proxy_protocol::core::ModelRef;
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived};
@@ -1159,40 +1160,149 @@ async fn a_pin_recorded_by_one_replica_holds_on_another_until_the_purge_drops_it
 #[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
 async fn usage_events_append_to_the_shared_table() {
     let store = store().await;
-    let bus = PostgresEventBus::new(store.clone());
-    let request_id = format!("req-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
-    bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
-        request_id: request_id.clone(),
-        timestamp: OffsetDateTime::now_utc(),
-        caller: "key".to_owned(),
-        provider: "p".to_owned(),
-        route_kind: "messages".to_owned(),
-        client_protocol: "anthropic".to_owned(),
-        model: ModelRef {
-            requested: "m".to_owned(),
-            upstream: None,
-        },
-        streaming: false,
-        body_hash: "abc".to_owned(),
-        session_id: None,
-    }));
-    bus.close();
-    let lands = async {
-        loop {
-            if let Ok(1) = store
-                .count_usage_events_where("request_id", &request_id)
-                .await
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    let bus = Arc::new(PostgresEventBus::new(store.clone()));
+    let marker = format!(
+        "req-close-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let event = |request_id: String| {
+        ProxyEvent::RequestReceived(RequestReceived {
+            request_id,
+            timestamp: OffsetDateTime::now_utc(),
+            caller: marker.clone(),
+            provider: "p".to_owned(),
+            route_kind: "messages".to_owned(),
+            client_protocol: "anthropic".to_owned(),
+            model: ModelRef {
+                requested: "m".to_owned(),
+                upstream: None,
+            },
+            streaming: false,
+            body_hash: "abc".to_owned(),
+            session_id: None,
+        })
     };
-    tokio::time::timeout(Duration::from_secs(10), lands)
+    for index in 0..20 {
+        bus.emit(&event(format!("{marker}-{index}")));
+    }
+    // close is a blocking flush (the production shutdown wraps it in
+    // spawn_blocking the same way): when it returns, everything queued
+    // is in the table, with no polling.
+    let closing = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closing.close())
         .await
-        .expect("the event reaches the shared table");
+        .expect("close task");
+    assert_eq!(
+        store
+            .count_usage_events_where("caller", &marker)
+            .await
+            .expect("count the flushed events"),
+        20,
+        "close flushed every queued event before returning"
+    );
+
+    // A second close is harmless.
+    let closing = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closing.close())
+        .await
+        .expect("second close task");
+
+    // Emitting after close drops the event and counts it: the writer is
+    // gone, so nothing can land later.
+    let dropped = bus.dropped_events();
+    bus.emit(&event(format!("{marker}-late")));
+    assert_eq!(
+        bus.dropped_events(),
+        dropped + 1,
+        "an event emitted after close is counted as dropped"
+    );
+    assert_eq!(
+        store
+            .count_usage_events_where("request_id", &format!("{marker}-late"))
+            .await
+            .expect("count the late event"),
+        0,
+        "an event emitted after close never reaches the table"
+    );
 }
 
+/// Two concurrent `close` calls wait for the same drain: while the
+/// writer is blocked on the usage table, neither caller may return,
+/// because the queue is not yet flushed. The second caller used to
+/// find the done receiver already taken by the first and return at
+/// once, while events were still only in the channel.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn concurrent_close_calls_wait_for_the_same_drain_on_postgres() {
+    let store = store().await;
+    let bus = Arc::new(PostgresEventBus::new(store.clone()));
+    let marker = format!(
+        "req-concurrent-close-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+
+    // Hold the usage table so the writer cannot land its batch: any
+    // close returning now would be returning before the drain.
+    let url = test_url().expect("LLM_PROXY_TEST_POSTGRES must be set");
+    let mut holder = raw_client(&url).await;
+    let held = holder.transaction().await.expect("holder transaction");
+    held.execute("LOCK TABLE usage_events IN SHARE ROW EXCLUSIVE MODE", &[])
+        .await
+        .expect("lock the usage table");
+
+    let event = |index: usize| {
+        ProxyEvent::RequestReceived(RequestReceived {
+            request_id: format!("{marker}-{index}"),
+            timestamp: OffsetDateTime::now_utc(),
+            caller: marker.clone(),
+            provider: "p".to_owned(),
+            route_kind: "messages".to_owned(),
+            client_protocol: "anthropic".to_owned(),
+            model: ModelRef {
+                requested: "m".to_owned(),
+                upstream: None,
+            },
+            streaming: false,
+            body_hash: "abc".to_owned(),
+            session_id: None,
+        })
+    };
+    for index in 0..20 {
+        bus.emit(&event(index));
+    }
+
+    let observer = raw_client(&url).await;
+    let first = {
+        let closing = Arc::clone(&bus);
+        tokio::task::spawn_blocking(move || closing.close())
+    };
+    wait_for_blocked(&observer, 1).await;
+    let second = {
+        let closing = Arc::clone(&bus);
+        tokio::task::spawn_blocking(move || closing.close())
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !first.is_finished(),
+        "the first concurrent close returned before the queue drained"
+    );
+    assert!(
+        !second.is_finished(),
+        "the second concurrent close returned before the queue drained"
+    );
+
+    held.commit().await.expect("release the usage table");
+    finishes("first close", first).await;
+    finishes("second close", second).await;
+    assert_eq!(
+        store
+            .count_usage_events_where("caller", &marker)
+            .await
+            .expect("count the flushed events"),
+        20,
+        "both closes returned only after every queued event landed"
+    );
+}
 /// Per-member output prices in USD per token, for the rekey-repricing
 /// mirror of the in-process backend (fix 05-7).
 fn reprice_pricing(a_output: &str, b_output: &str) -> HashMap<(String, String), ModelPricing> {
@@ -1352,4 +1462,661 @@ async fn a_rekey_that_would_exceed_the_shared_budget_is_refused() {
     tokio::time::timeout(Duration::from_secs(10), released)
         .await
         .expect("the refund released the original estimate");
+}
+
+/// Two callers failing over in opposite directions at the same moment
+/// (A -> B and B -> A) must never deadlock each other: the member and
+/// model slot rows a rekey touches are taken in one deterministic order,
+/// so the two transactions queue instead of waiting in a cycle. The
+/// advisory caller lock cannot help here - it serialises only
+/// transactions of the same caller - so fresh callers and members per
+/// round keep every round a genuine cross-caller race. On the old
+/// argument-order code Postgres aborts one rekey with a deadlock
+/// (SQLSTATE 40P01), surfacing as an Internal engine error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn concurrent_cross_caller_rekeys_never_deadlock() {
+    let store = store().await;
+    let nonce = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    for round in 0..50 {
+        let caller_a = format!("rekey-race-a-{nonce}-{round}");
+        let caller_b = format!("rekey-race-b-{nonce}-{round}");
+        let member_a = format!("rekey-race-member-a-{nonce}-{round}");
+        let member_b = format!("rekey-race-member-b-{nonce}-{round}");
+        let price = || ModelPricing {
+            input: "0.001".parse().expect("decimal"),
+            output: "0.001".parse().expect("decimal"),
+            ..ModelPricing::default()
+        };
+        let pricing = HashMap::from([
+            ((member_a.clone(), "m".to_owned()), price()),
+            ((member_b.clone(), "m".to_owned()), price()),
+        ]);
+        let caps = HashMap::from([
+            (
+                member_a.clone(),
+                (Some(10_u32), HashMap::from([("m".to_owned(), 10_u32)])),
+            ),
+            (
+                member_b.clone(),
+                (Some(10_u32), HashMap::from([("m".to_owned(), 10_u32)])),
+            ),
+        ]);
+        let keys = HashMap::from([
+            (caller_a.clone(), KeyPolicy::default()),
+            (caller_b.clone(), KeyPolicy::default()),
+        ]);
+        let admission = Arc::new(replica_admission(keys, pricing, caps, store.clone()));
+        let ticket_a = admission
+            .reserve(&claim_on(&caller_a, &member_a))
+            .await
+            .expect("caller A holds a lease on member A");
+        let ticket_b = admission
+            .reserve(&claim_on(&caller_b, &member_b))
+            .await
+            .expect("caller B holds a lease on member B");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let to_b = {
+            let admission = Arc::clone(&admission);
+            let barrier = Arc::clone(&barrier);
+            let member_b = member_b.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                admission.rekey(&ticket_a, &member_b, "m").await
+            })
+        };
+        let to_a = {
+            let admission = Arc::clone(&admission);
+            let member_a = member_a.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                admission.rekey(&ticket_b, &member_a, "m").await
+            })
+        };
+        for (what, handle) in [("A->B", to_b), ("B->A", to_a)] {
+            let result = tokio::time::timeout(Duration::from_secs(30), handle)
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: rekey {what} never finished"))
+                .expect("rekey task");
+            assert!(
+                result.is_ok(),
+                "round {round}: concurrent cross-caller rekey {what} must succeed, got {result:?}"
+            );
+        }
+    }
+}
+/// Parity with the Redis store: a lease reserved under a policy with no
+/// `tpm` limit never added its estimate to the minute's token counter,
+/// so settling it must not subtract that estimate either - doing so eats
+/// tokens another same-minute lease reserved under a `tpm` limit. The
+/// policy changes between reserve and settle here (two replicas over one
+/// store, the second carrying the limit), which is the case the Redis
+/// store zeroes `reserved_tokens` for unless the key had `tpm`.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn settling_a_lease_without_tpm_does_not_eat_another_leases_tokens() {
+    let store = store().await;
+    let backend = PostgresAdmissionBackend::new(store.clone());
+    let caller = format!(
+        "tpm-parity-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let (_now, clock) = sunday_clock();
+    let with_clock = |admission: llm_proxy_engine::PolicyAdmission| {
+        admission.with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        })
+    };
+    let no_tpm = with_clock(replica_admission(
+        HashMap::from([(caller.clone(), KeyPolicy::default())]),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    ));
+    let with_tpm = with_clock(replica_admission(
+        HashMap::from([(
+            caller.clone(),
+            KeyPolicy {
+                limits: KeyWindowLimits {
+                    tpm: Some(150),
+                    ..KeyWindowLimits::default()
+                },
+                ..KeyPolicy::default()
+            },
+        )]),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    ));
+    // 50 in + 50 out = 100 reserved tokens per claim.
+    let full = AdmissionClaim {
+        estimated_input_tokens: 50,
+        max_output_tokens: Some(50),
+        ..claim(&caller)
+    };
+
+    let untracked = no_tpm
+        .reserve(&full)
+        .await
+        .expect("a lease under the policy with no tpm limit");
+    let tracked = with_tpm
+        .reserve(&full)
+        .await
+        .expect("100 of the 150 tpm reserved by the tracked lease");
+    drop(tracked);
+
+    // Settle the untracked lease with no usage: it reserved nothing in
+    // the minute counter, so the tracked lease's 100 must still stand.
+    backend
+        .settle_async(
+            untracked.lease.as_ref().expect("a lease"),
+            &Settlement {
+                now: clock(),
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle the untracked lease");
+
+    let (message, _) = refusal_of(with_tpm.reserve(&full).await);
+    assert!(
+        message.contains("tpm limit 150"),
+        "the tracked lease's tokens must survive the untracked settle: {message}"
+    );
+}
+
+/// When the bucket current at settlement cannot be placed (here: a hold
+/// whose window name this build does not know, as a mixed-version fleet
+/// can hold), settlement still releases the hold into the bucket it was
+/// taken in - the lease rows are already deleted, so nothing else ever
+/// releases it. The usage itself is not charged to any window.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn settling_with_an_unplaceable_bucket_releases_the_hold_it_took() {
+    let store = store().await;
+    let backend = PostgresAdmissionBackend::new(store.clone());
+    let caller = format!(
+        "unplaced-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let started = OffsetDateTime::now_utc();
+    let clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync> = Arc::new(move || started);
+    let admission = replica_admission(
+        with_windows(
+            &caller,
+            vec![window(
+                LimitWindow::Cycle { seconds: 5 * 3_600 },
+                WindowMetric::Tokens,
+                100,
+            )],
+        ),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let full = AdmissionClaim {
+        estimated_input_tokens: 50,
+        max_output_tokens: Some(50),
+        ..claim(&caller)
+    };
+    let ticket = admission
+        .reserve(&full)
+        .await
+        .expect("100 of 100 window tokens held");
+    let lease = ticket.lease.as_ref().expect("a lease").as_str().to_owned();
+
+    // Rename this hold and its counter row to a window name this build
+    // cannot place, as a lease written by another build would look.
+    let url = test_url().expect("LLM_PROXY_TEST_POSTGRES must be set");
+    let client = raw_client(&url).await;
+    let renamed = client
+        .execute(
+            "UPDATE admission_lease_windows SET window_name = 'cycle-unplaceable' \
+             WHERE lease_id = CAST($1::text AS uuid)",
+            &[&lease],
+        )
+        .await
+        .expect("rename the lease hold");
+    assert_eq!(renamed, 1, "exactly this lease's hold was renamed");
+    let renamed = client
+        .execute(
+            "UPDATE admission_windows SET window_name = 'cycle-unplaceable' \
+             WHERE caller = $1 AND window_name = 'cycle-18000'",
+            &[&caller],
+        )
+        .await
+        .expect("rename the counter row");
+    assert_eq!(renamed, 1, "exactly this caller's bucket was renamed");
+
+    backend
+        .settle_async(
+            ticket.lease.as_ref().expect("a lease"),
+            &Settlement {
+                now: started,
+                succeeded: true,
+                usage_tokens: Some(10),
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle succeeds despite the unplaceable bucket");
+
+    let row = client
+        .query_one(
+            "SELECT tokens FROM admission_windows \
+             WHERE caller = $1 AND window_name = 'cycle-unplaceable'",
+            &[&caller],
+        )
+        .await
+        .expect("read the bucket the hold was taken in");
+    assert_eq!(
+        row.get::<_, i64>(0),
+        0,
+        "the hold is released into its own bucket and the unplaceable usage is not charged"
+    );
+}
+
+/// A failover that changes only the model on the same member must not
+/// be refused at the member cap: the lease already holds that
+/// member's sole slot, its net in-flight count does not change, and
+/// taking the same row twice (acquire then release) would read as a
+/// second slot briefly held.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn a_same_member_rekey_at_the_member_cap_succeeds_on_postgres() {
+    let store = store().await;
+    let backend = PostgresAdmissionBackend::new(store.clone());
+    let nonce = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let caller = format!("rekey-same-member-{nonce}");
+    let member = format!("rekey-same-member-owner-{nonce}");
+    let price = || ModelPricing {
+        input: "0.001".parse().expect("decimal"),
+        output: "0.001".parse().expect("decimal"),
+        ..ModelPricing::default()
+    };
+    let pricing = HashMap::from([
+        ((member.clone(), "m".to_owned()), price()),
+        ((member.clone(), "m2".to_owned()), price()),
+    ]);
+    let caps = HashMap::from([(member.clone(), (Some(1_u32), HashMap::new()))]);
+    let admission = Arc::new(replica_admission(
+        HashMap::from([(caller.clone(), KeyPolicy::default())]),
+        pricing,
+        caps,
+        store,
+    ));
+
+    let ticket = admission
+        .reserve(&claim_on(&caller, &member))
+        .await
+        .expect("the lease holds the member's only slot");
+    admission
+        .rekey(&ticket, &member, "m2")
+        .await
+        .expect("a same-member rekey at the cap is a no-op for the member slot");
+
+    // The slot is still held exactly once: a second reserve on the
+    // member is refused at the cap.
+    let refused = admission
+        .reserve(&claim_on(&caller, &member))
+        .await
+        .expect_err("the member slot is still held after the rekey");
+    assert!(matches!(refused, EngineError::Overloaded { .. }));
+
+    // Settling releases it, and the member can be reserved again.
+    backend
+        .settle_async(
+            ticket.lease.as_ref().expect("a lease"),
+            &Settlement {
+                now: OffsetDateTime::now_utc(),
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle the rekeyed lease");
+    admission
+        .reserve(&claim_on(&caller, &member))
+        .await
+        .expect("settlement released the member slot");
+}
+/// One budget-window demand over the whole key, in the backend's units.
+fn window_demand(
+    window: LimitWindow,
+    metric: WindowMetric,
+    max: u64,
+    reserved: u64,
+) -> WindowDemand {
+    WindowDemand {
+        window,
+        scope: Arc::from(""),
+        metric,
+        max,
+        reserved,
+    }
+}
+
+fn cost_day(max: u64, reserved: u64) -> WindowDemand {
+    window_demand(LimitWindow::Day, WindowMetric::Cost, max, reserved)
+}
+
+fn cost_week(max: u64, reserved: u64) -> WindowDemand {
+    window_demand(LimitWindow::Week, WindowMetric::Cost, max, reserved)
+}
+
+fn tokens_day(max: u64, reserved: u64) -> WindowDemand {
+    window_demand(LimitWindow::Day, WindowMetric::Tokens, max, reserved)
+}
+
+/// One backend reservation on the given member and model "m", carrying
+/// only the given budget windows.
+fn backend_demand<'a>(
+    now: OffsetDateTime,
+    caller: &'a str,
+    member: &'a str,
+    windows: &'a [WindowDemand],
+) -> ReservationDemand<'a> {
+    ReservationDemand {
+        now,
+        caller,
+        member,
+        model: "m",
+        rpm: None,
+        tpm: None,
+        rpd: None,
+        budget_usd_per_day: None,
+        estimate_usd: None,
+        reserved_tokens: 0,
+        member_cap: None,
+        model_cap: None,
+        windows,
+    }
+}
+
+/// Settles a lease as a failed request that charged nothing, without
+/// waiting on the fire-and-forget trait method.
+async fn settle_failed_backend(
+    backend: &PostgresAdmissionBackend,
+    lease: &LeaseId,
+    now: OffsetDateTime,
+) {
+    backend
+        .settle_async(
+            lease,
+            &Settlement {
+                now,
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle the lease");
+}
+
+/// The Postgres mirror of the in-memory backend's re-pricing contract: a
+/// growth past the cap is refused with nothing moved, a shrink and the
+/// restore of the original amount always succeed, and a growth within
+/// the cap is released in full by a later settlement.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn rekey_windows_growth_refusal_shrink_and_restore_are_atomic_on_postgres() {
+    let backend = PostgresAdmissionBackend::new(store().await);
+    let caller = format!(
+        "rekeywin-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let now = OffsetDateTime::now_utc();
+    let held = cost_day(100_000, 10_000);
+    let lease = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            std::slice::from_ref(&held),
+        ))
+        .await
+        .expect("the first hold fits");
+
+    let refused = backend
+        .rekey_windows(&lease, &[cost_day(100_000, 200_000)])
+        .await
+        .expect_err("growth past the cap must refuse");
+    assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            &[cost_day(100_000, 90_000)],
+        ))
+        .await
+        .expect("the refused growth left the original hold unchanged");
+    settle_failed_backend(&backend, &probe, now).await;
+
+    backend
+        .rekey_windows(&lease, &[cost_day(100_000, 5_000)])
+        .await
+        .expect("a shrink always succeeds");
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            &[cost_day(100_000, 95_000)],
+        ))
+        .await
+        .expect("the shrunk hold leaves the full remainder");
+    settle_failed_backend(&backend, &probe, now).await;
+    backend
+        .rekey_windows(&lease, std::slice::from_ref(&held))
+        .await
+        .expect("restoring the original hold succeeds");
+
+    backend
+        .rekey_windows(&lease, &[cost_day(100_000, 30_000)])
+        .await
+        .expect("growth within the cap succeeds");
+    settle_failed_backend(&backend, &lease, now).await;
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            &[cost_day(100_000, 100_000)],
+        ))
+        .await
+        .expect("settlement released the re-priced hold in full");
+    settle_failed_backend(&backend, &probe, now).await;
+}
+
+/// A tokens hold re-prices against the window's combined used-plus-held
+/// counter exactly as a cost hold does against spent plus reserved: a
+/// growth past the cap is refused (as the rate refusal tokens admit
+/// returns), and a growth within it is released in full at settlement.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn rekey_windows_grows_a_tokens_hold_and_settle_releases_it_on_postgres() {
+    let backend = PostgresAdmissionBackend::new(store().await);
+    let caller = format!(
+        "rekeywin-tokens-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let now = OffsetDateTime::now_utc();
+    let held = tokens_day(100_000, 10_000);
+    let lease = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            std::slice::from_ref(&held),
+        ))
+        .await
+        .expect("the first hold fits");
+
+    let refused = backend
+        .rekey_windows(&lease, &[tokens_day(100_000, 200_000)])
+        .await
+        .expect_err("growth past the cap must refuse");
+    assert!(matches!(refused, EngineError::RateLimited { .. }));
+
+    backend
+        .rekey_windows(&lease, &[tokens_day(100_000, 30_000)])
+        .await
+        .expect("growth within the cap succeeds");
+    settle_failed_backend(&backend, &lease, now).await;
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            &[tokens_day(100_000, 100_000)],
+        ))
+        .await
+        .expect("settlement released the re-priced tokens hold in full");
+    settle_failed_backend(&backend, &probe, now).await;
+}
+
+/// The whole move is refused when any one window would overflow: the
+/// day growth, which fits its own window, must not move either.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn rekey_windows_refuses_the_whole_move_when_any_window_would_overflow_on_postgres() {
+    let backend = PostgresAdmissionBackend::new(store().await);
+    let caller = format!(
+        "rekeywin-multi-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let now = OffsetDateTime::now_utc();
+    let day = cost_day(100_000, 10_000);
+    let week = cost_week(50_000, 10_000);
+    let lease = backend
+        .admit(&backend_demand(now, &caller, "a", &[day, week]))
+        .await
+        .expect("both holds fit");
+
+    let refused = backend
+        .rekey_windows(
+            &lease,
+            &[cost_day(100_000, 90_000), cost_week(50_000, 60_000)],
+        )
+        .await
+        .expect_err("the week window refuses the move");
+    assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            &[cost_day(100_000, 20_000), cost_week(50_000, 40_000)],
+        ))
+        .await
+        .expect("no hold moved");
+    settle_failed_backend(&backend, &probe, now).await;
+    settle_failed_backend(&backend, &lease, now).await;
+}
+
+/// An unknown lease is logged and ignored, exactly as rekey treats
+/// one: the call the failover ladder makes on a purged lease must not
+/// surface as a failure.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn rekey_windows_for_an_unknown_lease_is_a_noop_on_postgres() {
+    let backend = PostgresAdmissionBackend::new(store().await);
+    let unknown = LeaseId::new("00000000-0000-0000-0000-000000000001");
+    backend
+        .rekey_windows(&unknown, &[cost_day(100_000, 10_000)])
+        .await
+        .expect("an unknown lease is a no-op");
+}
+
+/// The sequence a failover drives, end to end on the shared store:
+/// admit on the first member, re-price the cost hold, move the slots
+/// to the second member, then settle - after which the window holds
+/// nothing, the slots are released on the new member, and the whole
+/// window can be held again.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn admit_rekey_windows_rekey_settle_leaves_no_held_counters_on_postgres() {
+    let store = store().await;
+    let backend = PostgresAdmissionBackend::new(store.clone());
+    let nonce = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let caller = format!("rekeywin-seq-{nonce}");
+    let member_a = format!("rekeywin-seq-a-{nonce}");
+    let member_b = format!("rekeywin-seq-b-{nonce}");
+    let now = OffsetDateTime::now_utc();
+
+    let held = cost_day(100_000, 10_000);
+    let mut demand = backend_demand(now, &caller, &member_a, std::slice::from_ref(&held));
+    demand.member_cap = Some(10);
+    demand.model_cap = Some(10);
+    let lease = backend.admit(&demand).await.expect("the first hold fits");
+
+    backend
+        .rekey_windows(&lease, &[cost_day(100_000, 25_000)])
+        .await
+        .expect("growth within the cap succeeds");
+    backend
+        .rekey(&lease, &member_b, "m", Some(10), Some(10), None, None)
+        .await
+        .expect("the slot move succeeds");
+    settle_failed_backend(&backend, &lease, now).await;
+
+    let url = test_url().expect("LLM_PROXY_TEST_POSTGRES must be set");
+    let client = raw_client(&url).await;
+    let row = client
+        .query_one(
+            "SELECT spent_usd, reserved_usd FROM admission_windows WHERE caller = $1 AND window_name = 'day'",
+            &[&caller],
+        )
+        .await
+        .expect("read the window the hold was taken in");
+    assert_eq!(
+        (row.get::<_, i64>(0), row.get::<_, i64>(1)),
+        (0, 0),
+        "settlement released the re-priced hold and charged nothing"
+    );
+    for member in [&member_a, &member_b] {
+        let row = client
+            .query_one(
+                "SELECT count FROM admission_inflight_members WHERE member = $1",
+                &[member],
+            )
+            .await
+            .expect("read the member slot");
+        assert_eq!(
+            row.get::<_, i64>(0),
+            0,
+            "no in-flight slot remains on {member}"
+        );
+    }
+    let remaining = client
+        .query_one(
+            "SELECT count(*) FROM admission_leases WHERE caller = $1",
+            &[&caller],
+        )
+        .await
+        .expect("count the caller's leases");
+    assert_eq!(remaining.get::<_, i64>(0), 0, "the lease is settled away");
+
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            &member_b,
+            &[cost_day(100_000, 100_000)],
+        ))
+        .await
+        .expect("settlement released the re-priced hold in full");
+    settle_failed_backend(&backend, &probe, now).await;
 }

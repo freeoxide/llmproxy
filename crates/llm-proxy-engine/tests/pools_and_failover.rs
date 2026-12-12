@@ -5586,7 +5586,11 @@ struct RejectingStreamGuard;
 
 #[async_trait]
 impl Guard for RejectingStreamGuard {
-    async fn inspect_event(&self, _event: &CoreEvent) -> Result<GuardDecision, EngineError> {
+    async fn inspect_event(
+        &self,
+        _stream: llm_proxy_engine::StreamId,
+        _event: &CoreEvent,
+    ) -> Result<GuardDecision, EngineError> {
         Ok(GuardDecision::Reject(
             "refused by the stream guard".to_owned(),
         ))

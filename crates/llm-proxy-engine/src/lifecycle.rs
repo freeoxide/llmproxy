@@ -4,8 +4,8 @@
 //! settlement. This module was extracted from the axum layer so the server,
 //! an SDK embedder and the bindings all run the same pipeline.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
@@ -23,7 +23,7 @@ use llm_proxy_storage::{
     AttemptOutcome, ProxyEvent, RequestReceived, ResponseCompleted, ResponseFailed,
 };
 use rust_decimal::Decimal;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
@@ -39,7 +39,7 @@ use crate::health::CooldownReason;
 use crate::traits::{
     AdmissionClaim, AdmissionOutcome, AdmissionTicket, CacheEntry, CacheKey, CredentialFeedback,
     CredentialPick, CredentialQuery, GuardDecision, ResolvedTarget, RoutePlan, RouteQuery,
-    UnsettledLeaseGuard,
+    StreamId, UnsettledLeaseGuard,
 };
 use crate::types::{ClientDialect, EngineRequest, EngineResponse, EngineStream};
 use crate::{EngineInner, ProviderAdapterTarget};
@@ -51,6 +51,12 @@ const TRUNCATED_STREAM_MESSAGE: &str = "upstream stream ended before the respons
 /// Client-facing message for a stream that fails to decode after the first
 /// byte was committed; generic because it is sent in-band.
 const PROVIDER_DECODE_CLIENT_MESSAGE: &str = "provider response decode error";
+
+/// Client-facing wording for an internal failure with no client-actionable
+/// detail: the same generic message the HTTP layer renders for
+/// `EngineError::Internal` on the pre-commit/head path, so one failure
+/// reads the same on both surfaces.
+const INTERNAL_ERROR_CLIENT_MESSAGE: &str = "internal server error";
 
 /// The inbound header the audit's session-attribution evidence uses
 /// (backlog 17): the session selector Claude Code sends.
@@ -119,7 +125,25 @@ fn compute_cost(usage: &Usage, pricing: &ModelPricing) -> Cost {
     }
 
     let input = priced(usage.input_tokens, pricing.input);
-    let output = priced(usage.output_tokens, pricing.output);
+    // `output_tokens` already includes the reasoning subset. With no
+    // separate reasoning price the whole total bills at the output rate;
+    // with one, only the visible remainder does and the reasoning tokens
+    // bill at the reasoning rate — never both on the same token.
+    let reasoning_tokens = usage.reasoning_tokens.unwrap_or(0).max(0);
+    let (output, reasoning) = if pricing.reasoning > Decimal::ZERO {
+        // Clamp at zero, not just saturate: a report whose reasoning subset
+        // exceeds the output total would otherwise bill a negative visible
+        // remainder (and can drive the total negative against a low
+        // reasoning price). The reasoning cost is clamped likewise, so
+        // neither part can go negative.
+        let visible = usage.output_tokens.saturating_sub(reasoning_tokens).max(0);
+        (
+            priced(visible, pricing.output),
+            priced(reasoning_tokens, pricing.reasoning).max(Decimal::ZERO),
+        )
+    } else {
+        (priced(usage.output_tokens, pricing.output), Decimal::ZERO)
+    };
     // A reported 1-hour share of the cache writes is priced apart: at the
     // 1-hour price when the model quotes one, otherwise as an ordinary
     // write. The rest of the total is 5-minute writes.
@@ -144,7 +168,6 @@ fn compute_cost(usage: &Usage, pricing: &ModelPricing) -> Cost {
         usage.cache_read_input_tokens.unwrap_or(0),
         pricing.cache_read,
     );
-    let reasoning = priced(usage.reasoning_tokens.unwrap_or(0), pricing.reasoning);
     let total = [input, output, cache_creation, cache_read, reasoning]
         .into_iter()
         .reduce(sum)
@@ -357,6 +380,24 @@ async fn resolve_attempt(
         .providers
         .get(&configured.provider_name)
         .is_some_and(|p| p.passthrough_auth);
+    // Fail-closed passthrough pick: a passthrough member with no
+    // presented credential cannot fall back to a configured key (that
+    // would bill the operator for a client that brought no key of its
+    // own), and both ladders treat this error as terminal - the
+    // non-streaming `?` propagates it and the streaming ladder stops
+    // with it - so a credential-less request is never failed over onto
+    // a static-key member. Sharing was already disabled for this
+    // request (`sharing_identity`). The client contract is unchanged:
+    // `Unauthorized` (401, fixed client text) exactly as before this
+    // check existed; the remedy is carried in the log detail here (and
+    // in the variant's own documentation), not in the client message.
+    if passthrough && inbound.is_none() {
+        tracing::warn!(
+            provider = %configured.provider_name,
+            "passthrough route requires the caller's own credential; no credential was presented"
+        );
+        return Err(EngineError::Unauthorized);
+    }
     let keys = credential_pool(inner, &configured.provider_name);
     let cooling = inner
         .health
@@ -1351,6 +1392,133 @@ const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 /// silently truncated map keys.
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
 
+/// The identity one request may share cached, joined and replayed
+/// responses under: the caller its cache / single-flight / stream-share /
+/// idempotency / semantic keys are scoped by, the effective body digest
+/// those keys use, and whether sharing is allowed at all. Computed once
+/// per request attempt and threaded to every key-construction site in
+/// both pipelines; the ledger always keeps the real caller and the raw
+/// body digest, neither of which this replaces.
+#[derive(Debug, Clone)]
+struct SharingIdentity {
+    caller: String,
+    body_hash: String,
+    sharing_allowed: bool,
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    fn digit(nibble: u8) -> char {
+        match nibble {
+            0 => '0',
+            1 => '1',
+            2 => '2',
+            3 => '3',
+            4 => '4',
+            5 => '5',
+            6 => '6',
+            7 => '7',
+            8 => '8',
+            9 => '9',
+            10 => 'a',
+            11 => 'b',
+            12 => 'c',
+            13 => 'd',
+            14 => 'e',
+            _ => 'f',
+        }
+    }
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(digit(byte >> 4));
+        out.push(digit(byte & 0x0f));
+    }
+    out
+}
+
+/// Computes the sharing identity for `req`: with
+/// no guard configured the raw body digest is the effective digest and
+/// nothing changes; with at least one request guard, the effective
+/// digest is SHA-256(raw body_hash || SHA-256(canonical JSON of the
+/// post-guard core)) in hex, so two raw bodies differing only in fields
+/// the core does not carry stay distinct while a changed guard rewrite
+/// of the same raw body keys differently.
+fn sharing_identity(
+    inner: &EngineInner,
+    req: &EngineRequest,
+    passthrough: bool,
+) -> SharingIdentity {
+    let body_hash = if inner.guards.is_empty() || req.body_hash.is_empty() {
+        req.body_hash.clone()
+    } else {
+        use sha2::{Digest as _, Sha256};
+        let canonical = serde_json::to_vec(&req.core).unwrap_or_default();
+        let core_digest = Sha256::digest(&canonical);
+        let mut hasher = Sha256::new();
+        hasher.update(req.body_hash.as_bytes());
+        hasher.update(core_digest);
+        hex_lower(&hasher.finalize())
+    };
+    // Passthrough auth: the caller is usually "anonymous" while the
+    // presented credential is the tenant's real upstream identity, so
+    // sharing must key on a keyed digest of that credential — never the
+    // credential itself, and never a digest an offline party could
+    // brute-force against a captured key. With no credential presented
+    // the request shares nothing at all.
+    let (caller, sharing_allowed) = if !passthrough {
+        (req.caller.clone(), true)
+    } else {
+        match req.inbound.auth.as_ref() {
+            None => (req.caller.clone(), false),
+            Some(credential) => {
+                use sha2::{Digest as _, Sha256};
+                let mut hasher = Sha256::new();
+                hasher.update(process_sharing_key());
+                hasher.update(credential.expose_secret().as_bytes());
+                (
+                    format!("{}:{}", req.caller, hex_lower(&hasher.finalize())),
+                    true,
+                )
+            }
+        }
+    };
+    SharingIdentity {
+        caller,
+        body_hash,
+        sharing_allowed,
+    }
+}
+
+/// Whether any candidate in the plan forwards the client's own
+/// credential. Decided over the whole plan, not the first configured
+/// candidate: candidate order is settled later (cooldowns, strategy,
+/// affinity) and the ladder may fail over, so the member that actually
+/// serves - and whose credential the upstream sees - can be any of them.
+/// If any member is passthrough, sharing is credential-scoped (or, with
+/// no credential presented, disabled) for the whole request.
+fn passthrough_for_plan(inner: &EngineInner, plan: &RoutePlan) -> bool {
+    plan.candidates.iter().any(|candidate| {
+        inner
+            .providers
+            .get(&candidate.target.provider_name)
+            .is_some_and(|provider| provider.passthrough_auth)
+    })
+}
+
+/// The per-process sharing key: 32 random bytes built once from two
+/// UUIDv4s, so a credential digest is unforgeable and unlinkable across
+/// processes and never leaves this one.
+fn process_sharing_key() -> &'static [u8; 32] {
+    static PROCESS_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    PROCESS_KEY.get_or_init(|| {
+        let first = uuid::Uuid::new_v4().into_bytes();
+        let second = uuid::Uuid::new_v4().into_bytes();
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(&first);
+        key[16..].copy_from_slice(&second);
+        key
+    })
+}
+
 /// Slot 4's outcome for one request.
 enum IdempotencyStep {
     /// The opt-in is off or the request carried no key: nothing to do.
@@ -1369,7 +1537,11 @@ enum IdempotencyStep {
 fn idempotency_step(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
+    sharing: &SharingIdentity,
 ) -> Result<IdempotencyStep, EngineError> {
+    if !sharing.sharing_allowed {
+        return Ok(IdempotencyStep::Ignored);
+    }
     let Some(store) = &inner.idempotency else {
         return Ok(IdempotencyStep::Ignored);
     };
@@ -1384,11 +1556,17 @@ fn idempotency_step(
             "Idempotency-Key is longer than {MAX_IDEMPOTENCY_KEY_LEN} characters"
         )));
     }
-    // The match carries the provider route: body bytes alone do not say
-    // which provider served them, so a key reused across routes must not
-    // replay the first route's response under the second's name.
+    // The match carries the provider route and the RAW body digest:
+    // body bytes alone do not say which provider served them, so a key
+    // reused across routes must not replay the first route's response
+    // under the second's name, and the body-mismatch check compares raw
+    // digests. The claim key is scoped by the effective (post-guard)
+    // digest, and the store falls back to the raw-body match under the
+    // same caller + key, so an identical re-sent raw body replays even
+    // if a guard rewrite changed since - while a different raw body
+    // under the same key is still a mismatch.
     let matched = IdemMatch::new(&req.provider_name, req.route_kind, &req.body_hash);
-    match store.claim(&req.caller, key, &matched) {
+    match store.claim(&sharing.caller, key, &sharing.body_hash, &matched) {
         IdempotencyAcquire::Claim(claim) => Ok(IdempotencyStep::Claimed(claim)),
         IdempotencyAcquire::InFlight => Err(EngineError::IdempotencyInFlight),
         IdempotencyAcquire::Replay(outcome) => Ok(IdempotencyStep::Replay(outcome)),
@@ -1481,7 +1659,8 @@ async fn run_once_attempt(
 
     // Slot 4: claim the idempotency key — before the cache, single-flight
     // and budget checks (plan 06 step 3).
-    let idempotency = idempotency_step(inner, req)?;
+    let sharing = sharing_identity(inner, req, passthrough_for_plan(inner, &plan));
+    let idempotency = idempotency_step(inner, req, &sharing)?;
     if let IdempotencyStep::Replay(outcome) = &idempotency {
         // A stored outcome answers immediately — unless the first request
         // ran in the other mode, whose outcome this mode cannot render.
@@ -1506,19 +1685,20 @@ async fn run_once_attempt(
     // 06 step 4). Only complete non-streaming responses are served from the
     // cache.
     let cache_key = CacheKey {
-        caller: &req.caller,
+        caller: &sharing.caller,
         provider: &req.provider_name,
         route_kind: req.route_kind,
         model: &first_model,
         request: &req.core,
-        body_hash: &req.body_hash,
+        body_hash: &sharing.body_hash,
         streaming: false,
     };
-    if let Some(entry) = inner
-        .cache
-        .lookup(&cache_key)
-        .await
-        .map_err(|error| EngineError::Internal(format!("cache lookup: {error}")))?
+    if sharing.sharing_allowed
+        && let Some(entry) = inner
+            .cache
+            .lookup(&cache_key)
+            .await
+            .map_err(|error| EngineError::Internal(format!("cache lookup: {error}")))?
         && entry.events.is_empty()
     {
         tracing::debug!(
@@ -1549,7 +1729,7 @@ async fn run_once_attempt(
     // digest there is no safe identity, so identical requests cannot be
     // merged.
     let mut lead = None;
-    if !req.body_hash.is_empty() {
+    if sharing.sharing_allowed && !req.body_hash.is_empty() {
         match inner.singleflight.acquire(&cache_key) {
             FlightAcquire::Join(follower) => {
                 // Identical request from this caller already in flight:
@@ -1625,7 +1805,17 @@ async fn run_once_attempt(
     // below, which settle explicitly.
     let mut settle_guard = UnsettledLeaseGuard::new(Arc::clone(&inner.admission), &ticket);
 
-    match run_ladder_once(inner, req, plan, order, &ticket, &cache_key).await {
+    match run_ladder_once(
+        inner,
+        req,
+        plan,
+        order,
+        &ticket,
+        &cache_key,
+        sharing.sharing_allowed,
+    )
+    .await
+    {
         Ok(response) => {
             // run_ladder_once settled on success (slot 13) before
             // returning; dropping here must not settle twice.
@@ -1665,6 +1855,10 @@ async fn run_once_attempt(
               classification, cooldowns and the deadline read as a unit; \
               splitting the arms would scatter the ladder state they mutate"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one ladder run: the reserved request, its plan and order, the ticket and the sharing key it stores under"
+)]
 async fn run_ladder_once(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
@@ -1672,6 +1866,7 @@ async fn run_ladder_once(
     order: Vec<usize>,
     ticket: &AdmissionTicket,
     cache_key: &CacheKey<'_>,
+    sharing_allowed: bool,
 ) -> Result<EngineResponse, LadderFailure> {
     let mut ladder = Ladder {
         session_id: session_id_of(req),
@@ -1732,6 +1927,9 @@ async fn run_ladder_once(
             ladder.seq += 1;
             let attempt_start = Instant::now();
 
+            // A pick failure here (notably the fail-closed passthrough
+            // no-credential error from resolve_attempt) is terminal:
+            // propagate, never fail over to the next member.
             let attempt = resolve_attempt(
                 inner,
                 &candidate,
@@ -1943,7 +2141,9 @@ async fn run_ladder_once(
                 response: core_resp.clone(),
                 events: Vec::new(),
             };
-            inner.cache.store(cache_key, &entry).await;
+            if sharing_allowed {
+                inner.cache.store(cache_key, &entry).await;
+            }
 
             pin_served(
                 inner,
@@ -2151,7 +2351,8 @@ async fn execute_stream_attempt(
 
     // Slot 4: claim the idempotency key (plan 06 step 3), before
     // single-flight and budget checks.
-    let idempotency = match idempotency_step(&inner, &req) {
+    let sharing = sharing_identity(&inner, &req, passthrough_for_plan(&inner, &plan));
+    let idempotency = match idempotency_step(&inner, &req, &sharing) {
         Ok(step) => step,
         Err(error) => {
             emit_response_failed(
@@ -2192,14 +2393,14 @@ async fn execute_stream_attempt(
 
     // Slot 5: join or lead per-caller stream single-flight (plan 06 step 2).
     let mut stream_lead = None;
-    if !req.body_hash.is_empty() {
+    if sharing.sharing_allowed && !req.body_hash.is_empty() {
         let stream_key = CacheKey {
-            caller: &req.caller,
+            caller: &sharing.caller,
             provider: &req.provider_name,
             route_kind: req.route_kind,
             model: &first_model,
             request: &req.core,
-            body_hash: &req.body_hash,
+            body_hash: &sharing.body_hash,
             streaming: true,
         };
         match inner.stream_shares.acquire(&stream_key) {
@@ -2391,11 +2592,21 @@ struct StreamContext {
     /// identical concurrent requests from the same caller may join it
     /// (plan 06 step 2).
     share: Option<Arc<StreamShare>>,
+    /// The events forwarded to this stream's client, collected for its
+    /// `Idempotency-Key` claim independently of the single-flight share:
+    /// the share cap bounds sharing, never this collector, so a zero or
+    /// exhausted share still completes the claim with the full sequence.
+    /// `Some` exactly when this request holds a claim.
+    idem_events: Option<Vec<CoreEvent>>,
     /// The route's affinity policy and the request's session id: the stream
     /// records its pin with the head's usage at commit and with its final
     /// usage at the end.
     affinity: AffinityConfig,
     session_id: Option<String>,
+    /// The engine-assigned id of this committed stream attempt (0 until
+    /// commit assigns one): handed to every guard inspection of this
+    /// stream and dropped via end_stream when it ends.
+    stream_id: StreamId,
     /// Milliseconds from the request's start to the first event that was not
     /// an `Error`, once one has been captured.
     ttft_ms: Option<u64>,
@@ -2434,8 +2645,10 @@ impl StreamContext {
             ticket,
             credential_id,
             share: None,
+            idem_events: None,
             affinity: AffinityConfig::default(),
             session_id: None,
+            stream_id: StreamId::new(0),
             ttft_ms: None,
         }
     }
@@ -2525,9 +2738,29 @@ fn record_failed_attempt(
 }
 
 fn capture_lifecycle(ctx: &mut StreamContext, event: &CoreEvent) {
+    tap_event(ctx, event);
+    capture_state(ctx, event);
+}
+
+/// Taps one forwarded event into the single-flight share (cap-bounded,
+/// for joiners) and, when this request holds an idempotency claim, into
+/// the claim's own uncapped collector. Callers tap only events cleared
+/// to forward (post-vetting, plus engine-synthetic in-band events).
+fn tap_event(ctx: &mut StreamContext, event: &CoreEvent) {
     if let Some(share) = &ctx.share {
         share.record(event);
     }
+    if let Some(events) = &mut ctx.idem_events {
+        events.push(event.clone());
+    }
+}
+
+/// Captures only the lifecycle state (first-token time, usage, stop
+/// reason, upstream id) and taps nothing into the share: the post-commit
+/// path captures state before the guards vet an event — so a rejected
+/// event's reported usage is still billed — and taps the share only once
+/// the event is cleared to forward.
+fn capture_state(ctx: &mut StreamContext, event: &CoreEvent) {
     if ctx.ttft_ms.is_none() && !matches!(event, CoreEvent::Error { .. }) {
         ctx.ttft_ms = Some(
             ctx.start
@@ -2569,6 +2802,85 @@ async fn emit_in_band_error(
     tx.send(event).await.is_ok()
 }
 
+/// Yields one in-band `CoreEvent::Error` for a guard rejection or guard
+/// failure after commit. The kind names the proxy-policy origin (a
+/// rejection is the client's invalid request; a guard failure is
+/// internal), never `Upstream`: no upstream fault occurred.
+async fn emit_in_band_guard_error(
+    ctx: &mut StreamContext,
+    tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    error: &EngineError,
+) -> bool {
+    // A rejection's reason is client-facing by design; a guard failure's
+    // detail is not - like the head path's generic 500, the client gets
+    // only the generic internal message and the detail stays in the
+    // ledger row the deferred failure writes.
+    let (kind, message) = match error {
+        EngineError::InvalidRequest(_) => {
+            (CoreStreamErrorKind::InvalidRequest, error.client_message())
+        }
+        _ => (
+            CoreStreamErrorKind::Internal,
+            INTERNAL_ERROR_CLIENT_MESSAGE.to_owned(),
+        ),
+    };
+    let event = CoreEvent::Error {
+        error: llm_proxy_protocol::core::CoreStreamError::new(kind, message),
+    };
+    capture_lifecycle(ctx, &event);
+    tx.send(event).await.is_ok()
+}
+
+/// Records a post-commit guard rejection on the stream's deferred failure
+/// (the first failure wins, billed at settlement), emits the one in-band
+/// guard error unless one already reached the client, and marks the
+/// rejection so no further content is forwarded. The caller stops
+/// reading the upstream.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the committed stream's flags are the state being settled; grouping them would hide it"
+)]
+async fn note_guard_rejection(
+    inner: &EngineInner,
+    ctx: &mut StreamContext,
+    tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    error: &EngineError,
+    failure: &mut Option<EngineError>,
+    in_band_error_emitted: &mut bool,
+    client_gone: &mut bool,
+    guard_rejected: &mut bool,
+) {
+    *guard_rejected = true;
+    if failure.is_none() {
+        inner.metrics.record_failure();
+        *failure = Some(error.clone());
+    }
+    if !*in_band_error_emitted {
+        if emit_in_band_guard_error(ctx, tx, error).await {
+            *in_band_error_emitted = true;
+        } else {
+            *client_gone = true;
+        }
+    }
+}
+/// Emits one in-band error event unless one already reached the client;
+/// records the outcome on the caller's flags (emitted, or client gone).
+async fn emit_in_band_once(
+    ctx: &mut StreamContext,
+    tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    emitted: &mut bool,
+    client_gone: &mut bool,
+    message: &str,
+) {
+    if *emitted {
+        return;
+    }
+    if emit_in_band_error(ctx, tx, message).await {
+        *emitted = true;
+    } else {
+        *client_gone = true;
+    }
+}
 fn record_stream_success(inner: &EngineInner, ctx: &StreamContext) {
     inner
         .metrics
@@ -2642,8 +2954,19 @@ fn core_event_message(event: &CoreEvent) -> &str {
     }
 }
 
-/// Captures lifecycle state for and forwards the final events; `false` when
-/// the client went away.
+/// How forwarding final (trailing-frame / decoder-finish) events ended.
+enum FinalEmit {
+    /// Every event was vetted, tapped and forwarded.
+    Sent,
+    /// The client went away mid-forwarding.
+    ClientGone,
+    /// A guard refused (or errored on) an event before it was forwarded.
+    GuardRejected(EngineError),
+}
+
+/// Captures lifecycle state for, vets, and forwards the final events.
+/// Records no row and settles nothing: the caller (the committed stream's
+/// single settlement) owns the terminal row.
 ///
 /// Holds `&mut StreamContext` across the awaits (the send backs up on a slow
 /// client); `&mut` of a `Send` struct is `Send`, unlike `&`.
@@ -2651,17 +2974,63 @@ async fn emit_final_events(
     inner: &Arc<EngineInner>,
     ctx: &mut StreamContext,
     tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    stream: StreamId,
     events: Vec<CoreEvent>,
-) -> bool {
+) -> FinalEmit {
+    // Capture the whole batch's lifecycle state first: usage a decoder
+    // reports after an event a guard rejects (same batch) was still
+    // reported by the provider and must be billed.
+    for core_event in &events {
+        capture_state(ctx, core_event);
+    }
     for core_event in events {
-        capture_lifecycle(ctx, &core_event);
+        capture_state(ctx, &core_event);
+        if let Some(error) = vet_event(inner, stream, &core_event).await {
+            return FinalEmit::GuardRejected(error);
+        }
+        tap_event(ctx, &core_event);
         if tx.send(core_event).await.is_err() {
-            record_client_cancelled(inner, ctx);
-            ctx.settle(inner, false);
-            return false;
+            return FinalEmit::ClientGone;
         }
     }
-    true
+    FinalEmit::Sent
+}
+
+/// Forwards final events and folds the outcome into the committed stream's
+/// flags: a guard rejection becomes the deferred failure (one in-band
+/// guard error), a dead client marks `client_gone`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the committed stream's flags are the state being settled; grouping them would hide it"
+)]
+async fn forward_final_events(
+    inner: &Arc<EngineInner>,
+    ctx: &mut StreamContext,
+    tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    stream: StreamId,
+    events: Vec<CoreEvent>,
+    failure: &mut Option<EngineError>,
+    in_band_error_emitted: &mut bool,
+    client_gone: &mut bool,
+    guard_rejected: &mut bool,
+) {
+    match emit_final_events(inner, ctx, tx, stream, events).await {
+        FinalEmit::Sent => {}
+        FinalEmit::ClientGone => *client_gone = true,
+        FinalEmit::GuardRejected(error) => {
+            note_guard_rejection(
+                inner,
+                ctx,
+                tx,
+                &error,
+                failure,
+                in_band_error_emitted,
+                client_gone,
+                guard_rejected,
+            )
+            .await;
+        }
+    }
 }
 
 /// Spawns the supervised streaming task and returns its event stream: the
@@ -2716,6 +3085,7 @@ fn build_core_event_stream(
                 last_error: None,
                 lead,
                 idempotency,
+                idem_events: Vec::new(),
                 last_billed: Billed::default(),
             };
             let order = stream.ladder.order.clone();
@@ -2810,6 +3180,7 @@ async fn commit_and_stream(
     tx: &tokio::sync::mpsc::Sender<CoreEvent>,
     cancel: &CancellationToken,
 ) {
+    committed.ctx.stream_id = StreamId::assign(&inner.stream_ids);
     let ladder = &mut stream.ladder;
     let member = committed.ctx.provider_name.clone();
     let head = std::mem::take(&mut committed.head);
@@ -2825,11 +3196,13 @@ async fn commit_and_stream(
     }
     // The head's usage is captured before the guards see it: a rejected
     // prefix was still billed by the provider, so its settlement charges
-    // what was reported (plan 05 step 6).
+    // what was reported (plan 05 step 6). The share is tapped only after
+    // the vetting below passes, so a rejected prefix never leaks into a
+    // joiner's replay.
     for core_event in &head {
-        capture_lifecycle(&mut committed.ctx, core_event);
+        capture_state(&mut committed.ctx, core_event);
     }
-    if let Some(error) = vet_prefix(inner, &head).await {
+    if let Some(error) = vet_prefix(inner, committed.ctx.stream_id, &head).await {
         // A guard rejection is proxy policy, not an upstream fault: no
         // failover, no cooldown, no credential penalty — but the upstream
         // streamed a billed prefix, so the attempt's failed row exists even
@@ -2849,8 +3222,12 @@ async fn commit_and_stream(
         let billed = committed.ctx.billed();
         signal_pre_stream_error(inner, stream, error.clone(), &billed);
         billed.settle_failed(inner, &committed.ctx.ticket);
+        end_guarded_stream(inner, committed.ctx.stream_id).await;
         stream.finish_stream(StreamEnd::Failed(error));
         return;
+    }
+    for core_event in &head {
+        tap_event(&mut committed.ctx, core_event);
     }
     // Same opt-in as the non-streaming path: only sticky pools pin. The
     // stream's end records its final usage over the head's.
@@ -2889,6 +3266,7 @@ async fn commit_and_stream(
         committed.ctx.settle(inner, false);
         // The leader's own caller is gone; joiners re-run the request rather
         // than fail for a stream they never saw.
+        end_guarded_stream(inner, committed.ctx.stream_id).await;
         stream.finish_stream(StreamEnd::Failed(EngineError::Internal(
             STREAM_LEADER_LOST.to_owned(),
         )));
@@ -2900,6 +3278,8 @@ async fn commit_and_stream(
         share.signal_committed();
     }
     let end = stream_committed(inner, &mut committed.ctx, tx, committed.stream, cancel).await;
+    stream.idem_events = committed.ctx.idem_events.take().unwrap_or_default();
+    end_guarded_stream(inner, committed.ctx.stream_id).await;
     // Publish the terminal outcome to single-flight joiners and store the
     // collected events for idempotent replay on a clean end only — a failed
     // stream releases the key so a retry executes (plan 06 steps 2 and 3).
@@ -2987,6 +3367,9 @@ async fn stream_attempt(
         stream.ladder.seq += 1;
         let attempt_start = Instant::now();
 
+        // Same terminal rule as the non-streaming ladder: a pick failure
+        // (notably the fail-closed passthrough no-credential error) stops
+        // the task here instead of failing over to the next member.
         let attempt = match resolve_attempt(
             inner,
             &candidate,
@@ -3140,6 +3523,10 @@ struct StreamLadder {
     /// The idempotency claim (plan 06 step 3): completed with the collected
     /// events on a clean end.
     idempotency: Option<IdempotencyClaim>,
+    /// The committed stream's claim-collected events (see
+    /// `StreamContext::idem_events`), handed over at stream end so the
+    /// claim completes even when the share cap exhausted the share.
+    idem_events: Vec<CoreEvent>,
     /// The last provider-reported usage a failed pre-commit prefix carried,
     /// with the cost it was billed at the reporting attempt's pricing: what
     /// settlement charges when every attempt fails and the task stops (the
@@ -3176,9 +3563,18 @@ impl StreamLadder {
             if matches!(end, StreamEnd::Clean)
                 && let Some(claim) = self.idempotency.take()
             {
+                // The claim's own collector holds the complete forwarded
+                // sequence independently of the share cap; the share's
+                // (possibly cap-truncated) list is only the fallback for
+                // a stream that somehow ran without a collector.
+                let events = if self.idem_events.is_empty() {
+                    share.collected()
+                } else {
+                    std::mem::take(&mut self.idem_events)
+                };
                 claim.complete(StoredOutcome {
                     response: None,
-                    events: share.collected(),
+                    events,
                 });
             }
             let outcome = match end {
@@ -3239,16 +3635,20 @@ fn decode_chunk(
     bytes: &Bytes,
     pending: &mut Vec<CoreEvent>,
 ) -> Result<(), EngineError> {
-    let frames = ctx
-        .sse_framer
-        .push_chunk(bytes)
-        .map_err(|e| EngineError::ProviderDecode(format!("stream framing error: {e}")))?;
+    let (frames, framing_error) = ctx.sse_framer.push_chunk(bytes);
+    // Frames decoded before a framing error still land in `pending` (and
+    // their usage is stashed by the caller) before the error surfaces.
     for frame in &frames {
         let events = ctx
             .decoder
             .decode_frame(frame)
             .map_err(|e| EngineError::ProviderDecode(format!("provider decode error: {e}")))?;
         pending.extend(events);
+    }
+    if let Some(error) = framing_error {
+        return Err(EngineError::ProviderDecode(format!(
+            "stream framing error: {error}"
+        )));
     }
     Ok(())
 }
@@ -3348,16 +3748,41 @@ async fn stop_with(
 
 /// Slot 11 for streams: the guards vet the buffered prefix; the first
 /// rejection wins.
-async fn vet_prefix(inner: &Arc<EngineInner>, pending: &[CoreEvent]) -> Option<EngineError> {
-    for core_event in pending {
-        for guard in &inner.guards {
-            match guard.inspect_event(core_event).await {
-                Ok(GuardDecision::Allow) => {}
-                Ok(GuardDecision::Reject(message)) => {
-                    return Some(EngineError::InvalidRequest(message));
-                }
-                Err(error) => return Some(error),
+/// Vets one decoded event with every guard in order: the first
+/// rejection (or guard error) wins.
+async fn vet_event(
+    inner: &Arc<EngineInner>,
+    stream: StreamId,
+    event: &CoreEvent,
+) -> Option<EngineError> {
+    for guard in &inner.guards {
+        match guard.inspect_event(stream, event).await {
+            Ok(GuardDecision::Allow) => {}
+            Ok(GuardDecision::Reject(message)) => {
+                return Some(EngineError::InvalidRequest(message));
             }
+            Err(error) => return Some(error),
+        }
+    }
+    None
+}
+
+/// Drops every guard's per-stream state for one ended stream. Called
+/// exactly once per assigned stream id, on every commit-stream exit.
+async fn end_guarded_stream(inner: &Arc<EngineInner>, stream: StreamId) {
+    for guard in &inner.guards {
+        guard.end_stream(stream).await;
+    }
+}
+
+async fn vet_prefix(
+    inner: &Arc<EngineInner>,
+    stream: StreamId,
+    pending: &[CoreEvent],
+) -> Option<EngineError> {
+    for core_event in pending {
+        if let Some(error) = vet_event(inner, stream, core_event).await {
+            return Some(error);
         }
     }
     None
@@ -3402,6 +3827,11 @@ async fn buffer_pre_commit(
     // The share joiners replay from (plan 06 step 2): the leader's events
     // are tapped as they are forwarded.
     ctx.share = stream_ladder.lead.as_ref().map(StreamLead::share);
+    // The claim collector runs independently of the share cap: a zero or
+    // exhausted share must not silently drop streaming idempotent storage.
+    if stream_ladder.idempotency.is_some() {
+        ctx.idem_events = Some(Vec::new());
+    }
     ctx.affinity = ladder.plan.affinity.clone();
     ctx.session_id = ladder.session_id.clone();
     let ladder_deadline = ladder.deadline;
@@ -3604,6 +4034,15 @@ async fn pre_commit_failure(
 /// in-band failures, finalize with the decoder's terminal, settle, and
 /// record the terminal row. The returned [`StreamEnd`] carries the failure
 /// for joiners and the idempotency claim: only a clean end is stored.
+///
+/// Exactly one terminal ledger row is written, at the very end, once the
+/// final billed usage is known: a failure discovered mid-stream is
+/// deferred (`failure`) rather than recorded on the spot, so usage a
+/// trailing frame reports afterwards lands on that one row instead of a
+/// second re-emitted one, and a client that disconnects while an in-band
+/// error is being delivered cannot add a cancelled row on top of the
+/// failure row. The first failure wins; a disconnect with no failure
+/// recorded is the one path that records the cancelled row.
 #[expect(
     clippy::too_many_lines,
     reason = "one committed-stream state machine: decode, forward, in-band failure, terminal flush and settlement read as a unit"
@@ -3616,99 +4055,151 @@ async fn stream_committed(
     cancel_clone: &CancellationToken,
 ) -> StreamEnd {
     // The first failure that marked this stream failed, if one did (in-band
-    // error, decode/framing fault, transport error, truncation), with the
-    // row it was recorded on. A client that went away mid-stream returns
-    // early instead.
-    let mut failure: Option<StreamFailure> = None;
+    // error, decode/framing fault, transport error, truncation). Its row
+    // is deferred to the settlement at the end of this function.
+    let mut failure: Option<EngineError> = None;
+    // The client went away (cancellation token, or a send that failed): no
+    // further event can reach it, so trailing/final forwarding is skipped
+    // and settlement records the outcome already known.
+    let mut client_gone = false;
+    // An in-band error event already reached the client: a later fault
+    // keeps this one instead of stacking a second error event.
+    let mut in_band_error_emitted = false;
+    // A guard refused a post-commit event: forwarding and trailing-frame
+    // decoding stop here; only the decoder's synthetic terminal (itself
+    // vetted) may still cross, keeping client framing valid.
+    let mut guard_rejected = false;
     'outer: loop {
         tokio::select! {
             _ = cancel_clone.cancelled() => {
-                inner.metrics.record_client_cancel();
-                record_client_cancelled(inner, ctx);
-                ctx.settle(inner, false);
-                return StreamEnd::Failed(EngineError::Internal(
-                    "client disconnected before the stream completed".to_owned(),
-                ));
+                client_gone = true;
+                break 'outer;
             }
             chunk = stream.next() => {
                 match chunk {
                     Some(Ok(bytes)) => {
-                        let frames = match ctx.sse_framer.push_chunk(&bytes) {
-                            Ok(frames) => frames,
-                            Err(e) => {
-                                let error = EngineError::ProviderDecode(format!(
-                                    "stream framing error: {e}"
-                                ));
-                                inner.metrics.record_failure();
-                                if !emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE)
-                                    .await
-                                {
-                                    record_client_cancelled(inner, ctx);
-                                }
-                                failure = Some(ctx.record_failure_row(inner, error));
-                                break 'outer;
-                            }
-                        };
+                        // Frames completed before a framing error are
+                        // forwarded (and their usage captured) below
+                        // before the stream fails on the error.
+                        let (frames, framing_error) = ctx.sse_framer.push_chunk(&bytes);
                         for frame in &frames {
                             let core_events = match ctx.decoder.decode_frame(frame) {
                                 Ok(events) => events,
                                 Err(e) => {
-                                    let error = EngineError::ProviderDecode(format!(
-                                        "provider decode error: {e}"
-                                    ));
-                                    inner.metrics.record_failure();
-                                    if !emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE)
-                                        .await
-                                    {
-                                        record_client_cancelled(inner, ctx);
+                                    if failure.is_none() {
+                                        inner.metrics.record_failure();
+                                        failure = Some(EngineError::ProviderDecode(
+                                            crate::error::fully_sanitize_upstream_error(
+                                                &format!("provider decode error: {e}"),
+                                            ),
+                                        ));
                                     }
-                                    failure = Some(ctx.record_failure_row(inner, error));
+                                    if !in_band_error_emitted {
+                                        if emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE)
+                                            .await
+                                        {
+                                            in_band_error_emitted = true;
+                                        } else {
+                                            client_gone = true;
+                                        }
+                                    }
                                     break 'outer;
                                 }
                             };
+                            // Capture the whole decoded batch's state
+                            // before vetting any of it: usage reported
+                            // after a rejecting event in this batch was
+                            // still reported by the provider and is billed.
+                            for core_event in &core_events {
+                                capture_state(ctx, core_event);
+                            }
                             for core_event in core_events {
-                                capture_lifecycle(ctx, &core_event);
-                                if matches!(core_event, CoreEvent::Error { .. }) {
+                                capture_state(ctx, &core_event);
+                                if let Some(error) = vet_event(inner, ctx.stream_id, &core_event).await {
+                                    note_guard_rejection(
+                                        inner,
+                                        ctx,
+                                        tx,
+                                        &error,
+                                        &mut failure,
+                                        &mut in_band_error_emitted,
+                                        &mut client_gone,
+                                        &mut guard_rejected,
+                                    )
+                                    .await;
+                                    break 'outer;
+                                }
+                                if let CoreEvent::Error { error: stream_error } = &core_event {
                                     // In-band upstream failure after visible
                                     // output: mark it for the client and the
                                     // ledger, then keep the framing valid.
-                                    let error = EngineError::ProviderDecode(
-                                        sanitize_upstream_error_body(core_event_message(
-                                            &core_event,
-                                        )),
+                                    // The client (and the share joiners)
+                                    // receive the sanitised message, never
+                                    // the upstream's verbatim text.
+                                    let sanitized = crate::error::fully_sanitize_upstream_error(
+                                        stream_error.message(),
                                     );
-                                    inner.metrics.record_failure();
-                                    failure = Some(ctx.record_failure_row(inner, error));
-                                    if tx.send(core_event).await.is_err() {
-                                        record_client_cancelled(inner, ctx);
-                                        ctx.settle(inner, false);
-                                        return StreamEnd::Failed(EngineError::Internal(
-                                            "client disconnected before the stream completed"
-                                                .to_owned(),
-                                        ));
+                                    let sanitized_event = CoreEvent::Error {
+                                        error: llm_proxy_protocol::core::CoreStreamError::new(
+                                            stream_error.kind,
+                                            sanitized.clone(),
+                                        ),
+                                    };
+                                    tap_event(ctx, &sanitized_event);
+                                    if failure.is_none() {
+                                        inner.metrics.record_failure();
+                                        failure = Some(EngineError::ProviderDecode(sanitized));
                                     }
+                                    if tx.send(sanitized_event).await.is_err() {
+                                        client_gone = true;
+                                        break 'outer;
+                                    }
+                                    in_band_error_emitted = true;
                                     continue;
                                 }
+                                tap_event(ctx, &core_event);
                                 if tx.send(core_event).await.is_err() {
-                                    record_client_cancelled(inner, ctx);
-                                    ctx.settle(inner, false);
-                                    return StreamEnd::Failed(EngineError::Internal(
-                                        "client disconnected before the stream completed"
-                                            .to_owned(),
-                                    ));
+                                    client_gone = true;
+                                    break 'outer;
                                 }
                             }
+                        }
+                        if let Some(e) = framing_error {
+                            if failure.is_none() {
+                                inner.metrics.record_failure();
+                                failure = Some(EngineError::ProviderDecode(
+                                    crate::error::fully_sanitize_upstream_error(&format!(
+                                        "stream framing error: {e}"
+                                    )),
+                                ));
+                            }
+                            if !in_band_error_emitted {
+                                if emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE)
+                                    .await
+                                {
+                                    in_band_error_emitted = true;
+                                } else {
+                                    client_gone = true;
+                                }
+                            }
+                            break 'outer;
                         }
                     }
                     Some(Err(e)) => {
                         let error = map_provider_error(&e, ctx.passthrough_auth);
-                        inner.metrics.record_failure();
-                        let sanitized =
-                            crate::error::fully_sanitize_upstream_error(&e.to_string());
-                        if !emit_in_band_error(ctx, tx, &sanitized).await {
-                            record_client_cancelled(inner, ctx);
+                        if failure.is_none() {
+                            inner.metrics.record_failure();
+                            failure = Some(error);
                         }
-                        failure = Some(ctx.record_failure_row(inner, error));
+                        if !in_band_error_emitted {
+                            let sanitized =
+                                crate::error::fully_sanitize_upstream_error(&e.to_string());
+                            if emit_in_band_error(ctx, tx, &sanitized).await {
+                                in_band_error_emitted = true;
+                            } else {
+                                client_gone = true;
+                            }
+                        }
                         break 'outer;
                     }
                     None => break 'outer,
@@ -3717,74 +4208,124 @@ async fn stream_committed(
         }
     }
 
-    // Flush any trailing partial SSE frame.
-    let trailing_frames = match ctx.sse_framer.finish() {
-        Ok(frames) => frames,
-        Err(e) => {
-            tracing::warn!(
-                request_id = %ctx.request_id,
-                error = %e,
-                "SSE framer finish error"
-            );
-            Vec::new()
-        }
-    };
-    for frame in &trailing_frames {
-        let events = match ctx.decoder.decode_frame(frame) {
-            Ok(events) => events,
-            Err(e) => {
-                tracing::warn!(
-                    request_id = %ctx.request_id,
-                    error = %e,
-                    "provider decode error on trailing frame"
-                );
+    if !client_gone {
+        // Flush any trailing partial SSE frame, surfacing a decode or
+        // framing failure there instead of swallowing it into a clean end.
+        let (trailing_frames, trailing_framing_error) = ctx.sse_framer.finish();
+        for frame in &trailing_frames {
+            if guard_rejected {
                 break;
             }
-        };
-        if !emit_final_events(inner, ctx, tx, events).await {
-            return StreamEnd::Failed(EngineError::Internal(
-                "client disconnected before the stream completed".to_owned(),
-            ));
-        }
-    }
-    if !ctx.decoder.saw_terminal() && failure.is_none() {
-        // The upstream ended without a terminal event: keep valid client
-        // framing (synthetic terminal below) but mark the failure in-band
-        // and in the ledger. Only when no in-band failure was already
-        // emitted — a framing, decode or transport error already crossed to
-        // the client, and a second terminal error event would duplicate it
-        // (the synthetic MessageStop below still keeps the framing valid).
-        let error = EngineError::ProviderDecode(TRUNCATED_STREAM_MESSAGE.to_owned());
-        inner.metrics.record_failure();
-        failure = Some(ctx.record_failure_row(inner, error));
-        let error = llm_proxy_protocol::core::CoreStreamError::new(
-            CoreStreamErrorKind::Upstream,
-            TRUNCATED_STREAM_MESSAGE.to_owned(),
-        );
-        let event = CoreEvent::Error { error };
-        capture_lifecycle(ctx, &event);
-        if tx.send(event).await.is_err() {
-            record_client_cancelled(inner, ctx);
-            ctx.settle(inner, false);
-            return StreamEnd::Failed(EngineError::Internal(
-                "client disconnected before the stream completed".to_owned(),
-            ));
-        }
-    }
-    match ctx.decoder.finish() {
-        Ok(final_events) => {
-            if !emit_final_events(inner, ctx, tx, final_events).await {
-                return StreamEnd::Failed(EngineError::Internal(
-                    "client disconnected before the stream completed".to_owned(),
-                ));
+            let events = match ctx.decoder.decode_frame(frame) {
+                Ok(events) => events,
+                Err(e) => {
+                    if failure.is_none() {
+                        inner.metrics.record_failure();
+                        failure = Some(EngineError::ProviderDecode(
+                            crate::error::fully_sanitize_upstream_error(&format!(
+                                "provider decode error: {e}"
+                            )),
+                        ));
+                    }
+                    emit_in_band_once(
+                        ctx,
+                        tx,
+                        &mut in_band_error_emitted,
+                        &mut client_gone,
+                        PROVIDER_DECODE_CLIENT_MESSAGE,
+                    )
+                    .await;
+                    break;
+                }
+            };
+            forward_final_events(
+                inner,
+                ctx,
+                tx,
+                ctx.stream_id,
+                events,
+                &mut failure,
+                &mut in_band_error_emitted,
+                &mut client_gone,
+                &mut guard_rejected,
+            )
+            .await;
+            if client_gone || guard_rejected {
+                break;
             }
         }
-        Err(e) => {
-            tracing::warn!(
-                request_id = %ctx.request_id,
-                error = %e,
-                "provider decoder finish error"
+        if !client_gone
+            && failure.is_none()
+            && let Some(e) = trailing_framing_error
+        {
+            inner.metrics.record_failure();
+            failure = Some(EngineError::ProviderDecode(
+                crate::error::fully_sanitize_upstream_error(&format!("stream framing error: {e}")),
+            ));
+            emit_in_band_once(
+                ctx,
+                tx,
+                &mut in_band_error_emitted,
+                &mut client_gone,
+                PROVIDER_DECODE_CLIENT_MESSAGE,
+            )
+            .await;
+        }
+        if !client_gone && !ctx.decoder.saw_terminal() && failure.is_none() {
+            // The upstream ended without a terminal event: keep valid client
+            // framing (synthetic terminal below) but mark the failure in-band
+            // and in the ledger. Only when no in-band failure was already
+            // emitted — a framing, decode or transport error already crossed
+            // to the client, and a second terminal error event would
+            // duplicate it (the synthetic MessageStop below still keeps the
+            // framing valid).
+            let error = EngineError::ProviderDecode(TRUNCATED_STREAM_MESSAGE.to_owned());
+            inner.metrics.record_failure();
+            failure = Some(error);
+            let error = llm_proxy_protocol::core::CoreStreamError::new(
+                CoreStreamErrorKind::Upstream,
+                TRUNCATED_STREAM_MESSAGE.to_owned(),
             );
+            let event = CoreEvent::Error { error };
+            capture_lifecycle(ctx, &event);
+            if tx.send(event).await.is_err() {
+                client_gone = true;
+            } else {
+                in_band_error_emitted = true;
+            }
+        }
+        if !client_gone {
+            match ctx.decoder.finish() {
+                Ok(final_events) => {
+                    forward_final_events(
+                        inner,
+                        ctx,
+                        tx,
+                        ctx.stream_id,
+                        final_events,
+                        &mut failure,
+                        &mut in_band_error_emitted,
+                        &mut client_gone,
+                        &mut guard_rejected,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    if failure.is_none() {
+                        inner.metrics.record_failure();
+                        failure = Some(EngineError::ProviderDecode(
+                            crate::error::fully_sanitize_upstream_error(&format!(
+                                "provider decode error: {e}"
+                            )),
+                        ));
+                    }
+                    if !in_band_error_emitted
+                        && !emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE).await
+                    {
+                        client_gone = true;
+                    }
+                }
+            }
         }
     }
     // The final usage replaces the head's on the pin, on a clean end and on
@@ -3800,24 +4341,23 @@ async fn stream_committed(
         .await;
     }
     match failure {
-        Some(failure) => {
-            // The stream's tail can report usage after the failure row was
-            // written (a trailing frame, or frames after an in-band error).
-            // Settlement charges it, so the row is brought level first.
-            let billed = ctx.billed();
-            if billed != failure.billed {
-                emit_response_failed(
-                    inner,
-                    &ctx.request_id,
-                    Some(ctx.provider_name.as_str()),
-                    Some(&ctx.ledger_model()),
-                    &failure.error,
-                    ctx.start,
-                    &billed,
-                );
+        Some(error) => {
+            // The one terminal row, written now that the final billed
+            // usage (trailing frames included) is known.
+            let recorded = ctx.record_failure_row(inner, error.clone());
+            recorded.billed.settle_failed(inner, &ctx.ticket);
+            if client_gone {
+                inner.metrics.record_client_cancel();
             }
-            billed.settle_failed(inner, &ctx.ticket);
-            StreamEnd::Failed(failure.error)
+            StreamEnd::Failed(error)
+        }
+        None if client_gone => {
+            inner.metrics.record_client_cancel();
+            record_client_cancelled(inner, ctx);
+            ctx.settle(inner, false);
+            StreamEnd::Failed(EngineError::Internal(
+                "client disconnected before the stream completed".to_owned(),
+            ))
         }
         None => {
             record_stream_success(inner, ctx);
@@ -3826,7 +4366,6 @@ async fn stream_committed(
         }
     }
 }
-
 /// The lifecycle facts a replayed stream carries onto its ledger row: the
 /// last usage delta and stop reason in the collected events.
 fn replay_lifecycle_of(events: &[CoreEvent]) -> (Option<Usage>, Option<StopReason>) {
@@ -4008,12 +4547,36 @@ async fn replay_next(mut state: StreamReplay) -> Option<(CoreEvent, StreamReplay
                 ),
             });
         }
-        // The leader ran to a clean terminal: the joiner's idempotency claim
+        if outcome.is_ok()
+            && share.exhausted()
+            && !events.iter().any(|event| {
+                matches!(
+                    event,
+                    CoreEvent::Error { .. } | CoreEvent::MessageStop { .. }
+                )
+            })
+        {
+            // The share exhausted mid-stream: the recorded prefix has no
+            // terminal. Close the replay with a truncation error and a
+            // synthetic terminal (the failure records on the replay's
+            // row) instead of a clean-looking truncated completion.
+            events.push(CoreEvent::Error {
+                error: llm_proxy_protocol::core::CoreStreamError::new(
+                    CoreStreamErrorKind::Upstream,
+                    "shared upstream stream ended before the response completed".to_owned(),
+                ),
+            });
+            events.push(CoreEvent::MessageStop {
+                stop_reason: StopReason::EndTurn,
+                stop_sequence: None,
+            });
+        } // The leader ran to a clean terminal: the joiner's idempotency claim
         // stores the very events this replay hands its caller, so a matching
         // retry replays them (a failed leader leaves the claim to drop,
         // releasing the key — failures are not stored). The leader has
         // published its outcome by now, so its own claim already completed.
         if outcome.is_ok()
+            && !share.exhausted()
             && let Some(claim) = state.idempotency.take()
         {
             claim.complete(StoredOutcome {
@@ -4313,6 +4876,46 @@ mod tests {
                 "a report with no split is priced whole, whatever the 1-hour price"
             );
         }
+    }
+
+    #[test]
+    fn reasoning_tokens_exceeding_output_never_bill_a_negative_visible_remainder() {
+        // A provider (or fake upstream) reporting reasoning 48 against an
+        // output total of 9 breaks the subset relation. The visible
+        // remainder clamps at zero; with an output price above the
+        // reasoning price an unclamped remainder would bill a negative
+        // output cost and, here, a negative total.
+        let usage = Usage {
+            output_tokens: 9,
+            reasoning_tokens: Some(48),
+            provenance: UsageProvenance::ProviderReported,
+            ..Usage::default()
+        };
+        let pricing = ModelPricing {
+            output: Decimal::new(2, 3),
+            reasoning: Decimal::new(1, 3),
+            ..ModelPricing::default()
+        };
+        let cost = compute_cost(&usage, &pricing);
+        assert_eq!(cost.output, Decimal::ZERO, "visible output clamps at zero");
+        assert_eq!(
+            cost.reasoning,
+            Decimal::new(48, 3),
+            "the reported reasoning tokens bill at the reasoning rate"
+        );
+        assert_eq!(cost.total, cost.reasoning, "nothing else was used");
+
+        // A negative reported reasoning count never bills negatively.
+        let usage = Usage {
+            output_tokens: 9,
+            reasoning_tokens: Some(-48),
+            provenance: UsageProvenance::ProviderReported,
+            ..Usage::default()
+        };
+        let cost = compute_cost(&usage, &pricing);
+        assert_eq!(cost.reasoning, Decimal::ZERO);
+        assert_eq!(cost.output, Decimal::new(18, 3));
+        assert_eq!(cost.total, cost.output, "nothing else was used");
     }
 
     #[test]

@@ -61,6 +61,7 @@ mod types;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use llm_proxy_adapters::{ProviderAdapterRegistry, ProviderAdapterTarget};
 use llm_proxy_core::{
@@ -77,7 +78,8 @@ pub use admission_backend::{
     Settlement, WindowBucket, WindowDemand, WindowLoad, WindowUsage, from_micro_usd, to_micro_usd,
 };
 pub use cache::{
-    IdempotencyClaim, IdempotencyStore, MemoryCache, SingleFlight, StoredOutcome, StreamShares,
+    DEFAULT_MAX_SHARED_STREAM_BYTES, IdempotencyClaim, IdempotencyStore, MemoryCache, SingleFlight,
+    StoredOutcome, StreamShares,
 };
 pub use catalog::{ModelCatalogService, write_catalog_atomic};
 pub use classification::{
@@ -97,7 +99,7 @@ pub use traits::{
     Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, AllowAllAdmission, Cache,
     CacheEntry, CacheKey, ConfigCredentialSource, ConfigSource, CredentialFeedback, CredentialPick,
     CredentialQuery, CredentialSource, EventBusSink, Guard, GuardDecision, InboundHeaders, NoCache,
-    RegistryRouter, ResolvedTarget, RoutePlan, RouteQuery, Router, StaticConfigSource,
+    RegistryRouter, ResolvedTarget, RoutePlan, RouteQuery, Router, StaticConfigSource, StreamId,
     SwappingConfigSource, UnsettledLeaseGuard, UsageSink,
 };
 pub use types::{ClientDialect, EngineRequest, EngineResponse, EngineStream, InboundRequest};
@@ -166,6 +168,10 @@ pub(crate) struct EngineInner {
     /// The opt-in `Idempotency-Key` store (plan 06 step 3); `None` when the
     /// feature is off, in which case the header is ignored.
     pub(crate) idempotency: Option<Arc<IdempotencyStore>>,
+    /// Assigns [`StreamId`]s to committed stream attempts (slot 11): one
+    /// counter per engine, so ids are unique across every stream this
+    /// engine serves.
+    pub(crate) stream_ids: AtomicU64,
 }
 
 impl std::fmt::Debug for EngineInner {
@@ -189,6 +195,7 @@ impl std::fmt::Debug for EngineInner {
             .field("singleflight", &self.singleflight)
             .field("stream_shares", &self.stream_shares)
             .field("idempotency", &self.idempotency)
+            .field("stream_ids", &self.stream_ids)
             .finish()
     }
 }
@@ -353,6 +360,7 @@ pub struct EngineBuilder {
     counter: Option<Counter>,
     cooldowns: Option<Arc<dyn Cooldowns>>,
     affinity: Option<Arc<dyn Affinity>>,
+    max_shared_stream_bytes: Option<usize>,
 }
 
 impl EngineBuilder {
@@ -378,6 +386,7 @@ impl EngineBuilder {
             counter: None,
             cooldowns: None,
             affinity: None,
+            max_shared_stream_bytes: None,
         }
     }
 
@@ -406,6 +415,7 @@ impl EngineBuilder {
             counter: None,
             cooldowns: None,
             affinity: None,
+            max_shared_stream_bytes: None,
         }
     }
 
@@ -540,6 +550,22 @@ impl EngineBuilder {
         self
     }
 
+    /// Cap what one stream share records, in conservatively estimated
+    /// event bytes (default: DEFAULT_MAX_SHARED_STREAM_BYTES, 8 MiB).
+    /// Past the cap a share stops recording and is marked exhausted: a
+    /// late joiner runs its own request instead of replaying it, while
+    /// a joiner that already joined replays the events recorded up to
+    /// the cap and then gets a synthetic truncation error and terminal,
+    /// not the leader's terminal. The leader's own stream is
+    /// unaffected.
+    /// A zero cap disables stream sharing entirely: no share is taken
+    /// or joined and every request runs its own upstream call.
+    #[must_use]
+    pub fn max_shared_stream_bytes(mut self, bytes: usize) -> Self {
+        self.max_shared_stream_bytes = Some(bytes);
+        self
+    }
+
     /// Assemble the engine.
     ///
     /// # Errors
@@ -597,6 +623,9 @@ impl EngineBuilder {
                     .with_affinity(Arc::clone(&affinity)),
             ),
         };
+        let max_shared_stream_bytes = self
+            .max_shared_stream_bytes
+            .unwrap_or(DEFAULT_MAX_SHARED_STREAM_BYTES);
         let inner = EngineInner {
             config: self.config,
             providers: self.providers,
@@ -619,8 +648,11 @@ impl EngineBuilder {
             ordering: ordering::OrderingState::default(),
             counter: self.counter.unwrap_or_default(),
             singleflight: Arc::new(SingleFlight::new()),
-            stream_shares: Arc::new(StreamShares::new()),
+            stream_shares: Arc::new(StreamShares::with_max_shared_stream_bytes(
+                max_shared_stream_bytes,
+            )),
             idempotency,
+            stream_ids: AtomicU64::new(0),
         };
         let inner = Arc::new(inner);
         crate::probe::spawn_pool_probes(&inner);

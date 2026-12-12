@@ -26,13 +26,35 @@ const COOLDOWN_GRACE_MS: u64 = 3_600_000;
 /// there and the reason `ARGV[3]` in `KEYS[2]` beside it, both for `ARGV[2]`
 /// seconds. Redis has no atomic set-if-greater command. The same script
 /// also reads legacy values left by older builds (plain integer ms)
-/// without change.
+/// without change, and treats a non-numeric stored value as absent
+/// rather than erroring.
 pub(crate) const SET_IF_GREATER: &str = r#"
+if redis.replicate_commands then redis.replicate_commands() end
 local cur = redis.call('GET', KEYS[1])
-if cur and tonumber(cur) >= tonumber(ARGV[1]) then return 0 end
+local current = cur and tonumber(cur)
+local want = tonumber(ARGV[1]) or 0
+if current and current >= want then return 0 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
 redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[2])
 return 1
+"#;
+
+/// Deletes an expired cooldown record conditionally: drops KEYS[1]
+/// and its reason KEYS[2] only when the stored reset is still a number
+/// at or before ARGV[1] (now, unix-ms). A fresh cooldown another
+/// replica wrote after the reader's GET — its reset in the future —
+/// is left standing. Returns 1 when deleted, 0 otherwise.
+pub(crate) const DELETE_EXPIRED_COOLDOWN: &str = r#"
+if redis.replicate_commands then redis.replicate_commands() end
+local cur = redis.call('GET', KEYS[1])
+if not cur then return 0 end
+local current = tonumber(cur)
+local now = tonumber(ARGV[1])
+if current and now and current <= now then
+  redis.call('DEL', KEYS[1], KEYS[2])
+  return 1
+end
+return 0
 "#;
 
 fn unix_ms(at: OffsetDateTime) -> i64 {
@@ -103,7 +125,18 @@ impl RedisCooldowns {
         };
         let until_ms = until_ms?;
         if until_ms <= unix_ms(now) {
-            if let Err(error) = conn.del::<&[&str], i64>(&[key, why_key]).await {
+            // Conditional on the stored reset still being expired: a
+            // fresh cooldown another replica wrote after the GET above
+            // carries a later reset and survives this delete.
+            let deleted = redis::cmd("EVAL")
+                .arg(DELETE_EXPIRED_COOLDOWN)
+                .arg(2)
+                .arg(key)
+                .arg(why_key)
+                .arg(unix_ms(now))
+                .query_async::<i64>(&mut conn)
+                .await;
+            if let Err(error) = deleted {
                 tracing::warn!(%error, "deleting an expired cooldown record failed");
             }
             None

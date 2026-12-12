@@ -391,14 +391,14 @@ async fn a_non_streaming_served_copy_shows_its_own_latency_as_its_ttft() {
     let bus = Arc::new(RecordingBus::new());
     let engine = build_engine(endpoint, Arc::clone(&bus), None);
 
-    let (leader, joiner) = futures::future::join(
+    let (leader, joiner) = Box::pin(futures::future::join(
         engine.execute(
             engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-lead"),
         ),
         engine.execute(
             engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-join"),
         ),
-    )
+    ))
     .await;
     leader.expect("the leader is answered");
     joiner.expect("the joiner shares the leader's answer");
@@ -436,7 +436,7 @@ async fn single_flight_is_scoped_to_the_caller() {
 
     let a = engine.execute(engine_request(false, "same body", "caller-a", None));
     let b = engine.execute(engine_request(false, "same body", "caller-b", None));
-    let (a, b) = futures::future::join(a, b).await;
+    let (a, b) = Box::pin(futures::future::join(a, b)).await;
     a.expect("caller a runs");
     b.expect("caller b runs");
     assert_eq!(
@@ -472,7 +472,7 @@ async fn a_single_flight_leader_failure_fails_its_joiners() {
     let joiner = engine.execute(
         engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     assert!(
         matches!(leader, Err(EngineError::Upstream { status: 500, .. })),
         "the leader fails"
@@ -536,7 +536,7 @@ async fn identical_concurrent_streams_share_one_upstream_call() {
     let joiner = engine.execute_stream(
         engine_request(true, "shared stream", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     let leader = leader.expect("leader streams");
     let joiner = joiner.expect("joiner joins the shared stream");
 
@@ -947,7 +947,7 @@ async fn idempotency_keys_are_scoped_to_the_caller() {
         "caller-b",
         Some("key-1"),
     ));
-    let (a, b) = futures::future::join(a, b).await;
+    let (a, b) = Box::pin(futures::future::join(a, b)).await;
     a.expect("caller a runs under its own key claim");
     b.expect("another caller's key claim must not 409 or replay for this one");
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
@@ -1302,7 +1302,6 @@ fn total_usage_tokens(usage: &llm_proxy_protocol::core::Usage) -> u64 {
         usage.output_tokens,
         usage.cache_creation_input_tokens.unwrap_or(0),
         usage.cache_read_input_tokens.unwrap_or(0),
-        usage.reasoning_tokens.unwrap_or(0),
     ]
     .into_iter()
     .map(|count| u64::try_from(count).unwrap_or(0))
@@ -1860,7 +1859,7 @@ async fn a_stream_joiner_completes_its_idempotency_claim_from_the_shared_outcome
         engine_request(true, "joiner idem", "caller-a", Some("joiner-key"))
             .with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     let leader_events = collect_stream(leader.expect("leader streams")).await;
     let joiner_events = collect_stream(joiner.expect("joiner joins the shared stream")).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1949,7 +1948,7 @@ async fn an_admission_refusal_reaches_single_flight_joiners() {
     let joiner = engine.execute(
         engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
 
     let leader_err = leader.expect_err("the leader is refused");
     let joiner_err = joiner.expect_err("the joiner is refused the same way");
@@ -2049,7 +2048,7 @@ async fn a_streaming_joiner_gets_the_leaders_pre_stream_error_not_a_broken_200()
     let joiner = engine.execute_stream(
         engine_request(true, "shared stream", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
 
     let leader_err = leader.expect_err("the leader's stream fails pre-commit");
     let joiner_err = joiner.expect_err("the joiner must fail the same way, not stream a 200");
@@ -2089,7 +2088,7 @@ async fn a_streaming_joiner_of_a_failed_shared_stream_records_a_failed_row() {
     let joiner = engine.execute_stream(
         engine_request(true, "shared stream", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     let leader = leader.expect("the leader committed before failing");
     let joiner = joiner.expect("the joiner still gets the committed stream");
 
@@ -2410,7 +2409,7 @@ async fn a_streaming_leaders_admission_refusal_reaches_its_joiners() {
     let joiner = engine.execute_stream(
         engine_request(true, "shared stream", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
 
     let leader_err = leader.expect_err("the leader is refused");
     let joiner_err = joiner.expect_err("the joiner is refused the same way");
@@ -3095,7 +3094,7 @@ async fn single_flight_registries_drain_after_every_kind_of_end() {
     );
     let leader = failing_engine.execute(engine_request(false, "drain failing", "caller-a", None));
     let joiner = failing_engine.execute(engine_request(false, "drain failing", "caller-a", None));
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     assert!(
         matches!(leader, Err(EngineError::Upstream { status: 500, .. })),
         "the leader fails: {leader:?}"
@@ -3169,7 +3168,7 @@ async fn single_flight_registries_drain_after_every_kind_of_end() {
     let joiner = stream_engine.execute_stream(
         engine_request(true, "drain clean stream", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     let leader_events = collect_stream(leader.expect("leader streams")).await;
     let joiner_events = collect_stream(joiner.expect("joiner joins the shared stream")).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -3218,5 +3217,986 @@ async fn single_flight_registries_drain_after_every_kind_of_end() {
         in_flight(&failed_stream_engine),
         (0, 0),
         "the mid-stream failure releases its share"
+    );
+}
+
+/// A guard that rewrites every request text to a caller-controlled
+/// replacement, so a test can change the rewrite between requests that
+/// carry the identical raw body.
+#[derive(Debug)]
+struct RewriteGuard {
+    replacement: Arc<std::sync::Mutex<String>>,
+}
+
+#[async_trait]
+impl Guard for RewriteGuard {
+    async fn transform_request(&self, request: &mut CoreRequest) -> Result<(), EngineError> {
+        let replacement = self.replacement.lock().expect("replacement lock").clone();
+        for message in &mut request.messages {
+            for content in &mut message.content {
+                if let CoreContent::Text { text, .. } = content {
+                    *text = replacement.clone();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_changed_guard_rewrite_of_the_same_raw_body_misses_the_cache() {
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let replacement = Arc::new(std::sync::Mutex::new("rewrite-a".to_owned()));
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .guard(Arc::new(RewriteGuard {
+            replacement: Arc::clone(&replacement),
+        }))
+        .cache(Arc::new(MemoryCache::new(Duration::from_secs(60), 16)))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+
+    // One raw body (same prompt, same raw-body digest) under rewrite-a:
+    // stored, then hit.
+    engine
+        .execute(engine_request(false, "same raw prompt", "caller-a", None))
+        .await
+        .expect("first request runs");
+    engine
+        .execute(engine_request(false, "same raw prompt", "caller-a", None))
+        .await
+        .expect("second request hits under the same rewrite");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "the same rewrite of the same raw body is a cache hit"
+    );
+
+    // The guard's rule changes what it produces from that identical raw
+    // body: the entry stored under the old rewrite must not answer.
+    *replacement.lock().expect("replacement lock") = "rewrite-b".to_owned();
+    engine
+        .execute(engine_request(false, "same raw prompt", "caller-a", None))
+        .await
+        .expect("changed rewrite runs its own upstream call");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "a different post-guard request must miss the entry stored under the old rewrite"
+    );
+
+    // Two raw bodies that differ only outside the core (different raw
+    // digests, same core, same rewrite) stay distinct entries.
+    let other_raw = engine_request(false, "same raw prompt", "caller-a", None)
+        .with_body_hash("a-different-raw-body".to_owned());
+    engine
+        .execute(other_raw)
+        .await
+        .expect("other raw body runs");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        3,
+        "the raw digest is part of the effective key, not the post-guard core alone"
+    );
+}
+
+fn passthrough_provider(endpoint: String) -> ProviderConfig {
+    let mut provider = provider(endpoint);
+    provider.passthrough_auth = true;
+    provider
+}
+
+fn build_passthrough_engine(
+    endpoint: String,
+    bus: Arc<RecordingBus>,
+    cache: Option<MemoryCache>,
+    idempotency: bool,
+) -> Engine {
+    let registry =
+        ProviderRegistry::from_providers(vec![passthrough_provider(endpoint)]).expect("registry");
+    let mut config = test_config();
+    if idempotency {
+        config.server.idempotency = IdempotencyConfig {
+            enabled: true,
+            ttl: Duration::from_secs(3600),
+            max_entries: 1024,
+        };
+    }
+    let mut builder = EngineBuilder::new(config)
+        .providers(Arc::new(registry))
+        .event_bus(bus as Arc<dyn EventBus>);
+    if let Some(cache) = cache {
+        builder = builder.cache(Arc::new(cache));
+    }
+    builder.build().expect("engine builds")
+}
+
+fn with_credential(mut request: EngineRequest, credential: Option<&str>) -> EngineRequest {
+    request.inbound.auth =
+        credential.map(|credential| secrecy::SecretString::from(credential.to_owned()));
+    request
+}
+
+#[tokio::test]
+async fn passthrough_credentials_share_neither_cache_nor_idempotent_replays() {
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_passthrough_engine(
+        endpoint,
+        Arc::clone(&bus),
+        Some(MemoryCache::new(Duration::from_secs(60), 16)),
+        true,
+    );
+
+    let tenant_a = || {
+        with_credential(
+            engine_request(false, "passthrough prompt", "anonymous", Some("idem-1")),
+            Some("tenant-a-token"),
+        )
+    };
+    let tenant_b = || {
+        with_credential(
+            engine_request(false, "passthrough prompt", "anonymous", Some("idem-1")),
+            Some("tenant-b-token"),
+        )
+    };
+
+    engine.execute(tenant_a()).await.expect("tenant a runs");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    engine
+        .execute(tenant_b())
+        .await
+        .expect("tenant b runs its own call, not a's copy");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "a different presented credential must miss tenant a's cache entry and idempotent outcome"
+    );
+
+    engine
+        .execute(tenant_b())
+        .await
+        .expect("tenant b replays its own outcome");
+    engine
+        .execute(tenant_a())
+        .await
+        .expect("tenant a replays its own outcome");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "the same credential twice still hits / replays as before"
+    );
+
+    let no_credential = with_credential(
+        engine_request(false, "passthrough prompt", "anonymous", Some("idem-1")),
+        None,
+    );
+    match engine.execute(no_credential).await {
+        Err(error @ EngineError::Unauthorized) => {
+            assert_eq!(error.status_code(), 401);
+            assert_eq!(error.client_message(), "unauthorized");
+        }
+        other => panic!(
+            "no credential on a passthrough provider: expected Unauthorized (401), got {other:?}"
+        ),
+    }
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "the credential-less request never reached the upstream or a shared entry"
+    );
+}
+
+async fn spawn_delayed_stream_upstream() -> (String, Arc<AtomicUsize>) {
+    let stream_calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&stream_calls);
+    let app = Router::new().route(
+        "/{*path}",
+        axum::routing::post(move || {
+            let calls = Arc::clone(&counted);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let chunks = vec![
+                    bytes::Bytes::from_static(
+                        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+                    ),
+                    bytes::Bytes::from_static(
+                        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"shared\"}}\n\n",
+                    ),
+                    bytes::Bytes::from_static(
+                        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                ];
+                let body_stream =
+                    futures::stream::iter(chunks).map(Ok::<_, std::convert::Infallible>);
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(body_stream),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let endpoint = spawn_upstream(app).await;
+    (endpoint, stream_calls)
+}
+
+#[tokio::test]
+async fn passthrough_credentials_do_not_join_single_flights_or_stream_shares() {
+    let upstream = CountingUpstream::new(Duration::from_millis(150));
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let engine = build_passthrough_engine(endpoint, Arc::new(RecordingBus::new()), None, false);
+
+    let a = with_credential(
+        engine_request(false, "flight prompt", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let b = with_credential(
+        engine_request(false, "flight prompt", "anonymous", None),
+        Some("tenant-b-token"),
+    );
+    let (first, second) =
+        Box::pin(futures::future::join(engine.execute(a), engine.execute(b))).await;
+    first.expect("tenant a flight runs");
+    second.expect("tenant b flight runs its own call");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "different credentials never join one single flight"
+    );
+
+    let a = with_credential(
+        engine_request(false, "flight prompt two", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let a2 = with_credential(
+        engine_request(false, "flight prompt two", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let (first, second) =
+        Box::pin(futures::future::join(engine.execute(a), engine.execute(a2))).await;
+    first.expect("leader runs");
+    second.expect("same-credential joiner shares");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        3,
+        "the same credential twice still joins the flight (one more upstream call)"
+    );
+}
+
+#[tokio::test]
+async fn passthrough_credentials_do_not_join_stream_shares() {
+    let (stream_endpoint, stream_calls) = spawn_delayed_stream_upstream().await;
+    let stream_engine =
+        build_passthrough_engine(stream_endpoint, Arc::new(RecordingBus::new()), None, false);
+
+    let a = with_credential(
+        engine_request(true, "stream prompt", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let b = with_credential(
+        engine_request(true, "stream prompt", "anonymous", None),
+        Some("tenant-b-token"),
+    );
+    let (leader, joiner) = futures::future::join(
+        stream_engine.execute_stream(a),
+        stream_engine.execute_stream(b),
+    )
+    .await;
+    let _ = collect_stream(leader.expect("tenant a streams")).await;
+    let _ = collect_stream(joiner.expect("tenant b streams its own share")).await;
+    assert_eq!(
+        stream_calls.load(Ordering::SeqCst),
+        2,
+        "different credentials never join one stream share"
+    );
+
+    let a = with_credential(
+        engine_request(true, "stream prompt two", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let a2 = with_credential(
+        engine_request(true, "stream prompt two", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let (leader, joiner) = futures::future::join(
+        stream_engine.execute_stream(a),
+        stream_engine.execute_stream(a2),
+    )
+    .await;
+    let _ = collect_stream(leader.expect("leader streams")).await;
+    let _ = collect_stream(joiner.expect("same-credential joiner shares")).await;
+    assert_eq!(
+        stream_calls.load(Ordering::SeqCst),
+        3,
+        "the same credential twice still joins the stream share (one more upstream call)"
+    );
+}
+
+#[tokio::test]
+async fn without_passthrough_auth_presented_credentials_do_not_change_sharing() {
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_engine(
+        endpoint,
+        Arc::clone(&bus),
+        Some(MemoryCache::new(Duration::from_secs(60), 16)),
+    );
+    let a = with_credential(
+        engine_request(false, "plain prompt", "anonymous", None),
+        Some("ignored-token-a"),
+    );
+    let b = with_credential(
+        engine_request(false, "plain prompt", "anonymous", None),
+        Some("ignored-token-b"),
+    );
+    engine.execute(a).await.expect("first runs");
+    engine.execute(b).await.expect("second is a cache hit");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "a non-passthrough provider keys sharing exactly as before"
+    );
+}
+
+fn build_stream_cap_engine(
+    endpoint: String,
+    max_shared_stream_bytes: Option<usize>,
+    bus: Arc<RecordingBus>,
+) -> Engine {
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
+    let mut builder = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(bus as Arc<dyn EventBus>);
+    if let Some(cap) = max_shared_stream_bytes {
+        builder = builder.max_shared_stream_bytes(cap);
+    }
+    builder.build().expect("engine builds")
+}
+
+/// A counting SSE upstream: message_start, `text_count` identical text
+/// deltas with no delay, then message_stop after `stop_delay`. The pause
+/// before the stop is the window a test uses to launch a joiner while
+/// the leader is provably mid-stream.
+async fn spawn_gated_stream_upstream(
+    text_count: usize,
+    stop_delay: Duration,
+) -> (String, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/{*path}",
+        axum::routing::post(move || {
+            let calls = Arc::clone(&counted);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut chunks: Vec<(bytes::Bytes, Duration)> = vec![(
+                    bytes::Bytes::from_static(
+                        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+                    ),
+                    Duration::ZERO,
+                )];
+                for _ in 0..text_count {
+                    chunks.push((
+                        bytes::Bytes::from_static(
+                            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"0123456789\"}}\n\n",
+                        ),
+                        Duration::ZERO,
+                    ));
+                }
+                chunks.push((
+                    bytes::Bytes::from_static(
+                        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                    stop_delay,
+                ));
+                let body_stream = futures::stream::iter(chunks)
+                    .then(|(chunk, delay)| async move {
+                        tokio::time::sleep(delay).await;
+                        Ok::<_, std::convert::Infallible>(chunk)
+                    });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(body_stream),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    (spawn_upstream(app).await, calls)
+}
+
+fn count_text_deltas(events: &[CoreEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, CoreEvent::TextDelta { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn a_late_joiner_of_an_over_cap_stream_runs_its_own_request() {
+    // 512 bytes of estimated share size: the start event plus roughly
+    // the first five 10-byte deltas fit; the share exhausts well before
+    // the tenth delta the test waits for.
+    let (endpoint, calls) = spawn_gated_stream_upstream(12, Duration::from_millis(600)).await;
+    let engine = build_stream_cap_engine(endpoint, Some(512), Arc::new(RecordingBus::new()));
+
+    let leader = engine
+        .execute_stream(engine_request(true, "cap prompt", "caller-a", None))
+        .await
+        .expect("leader commits");
+    let mut leader_events = leader.head;
+    let mut leader_tail = leader.tail;
+    while count_text_deltas(&leader_events) < 10 {
+        let event = leader_tail.next().await.expect("leader delta arrives");
+        leader_events.push(event);
+    }
+
+    // The leader is parked before its stop chunk and its share is far
+    // past the cap: a joiner arriving now must run its own upstream
+    // call instead of replaying the exhausted share.
+    let joiner = engine
+        .execute_stream(engine_request(true, "cap prompt", "caller-a", None))
+        .await
+        .expect("late joiner runs its own stream");
+    let joiner_events = collect_stream(joiner).await;
+    assert_eq!(
+        count_text_deltas(&joiner_events),
+        12,
+        "the late joiner sees its own complete stream: {joiner_events:?}"
+    );
+
+    while let Some(event) = leader_tail.next().await {
+        leader_events.push(event);
+    }
+    assert_eq!(
+        count_text_deltas(&leader_events),
+        12,
+        "the leader is unaffected"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the over-cap late joiner made its own upstream call"
+    );
+}
+
+#[tokio::test]
+async fn a_joiner_of_an_under_cap_stream_still_replays_the_share() {
+    let (endpoint, calls) = spawn_gated_stream_upstream(12, Duration::from_millis(600)).await;
+    let engine = build_stream_cap_engine(endpoint, None, Arc::new(RecordingBus::new()));
+
+    let leader = engine
+        .execute_stream(engine_request(true, "roomy prompt", "caller-a", None))
+        .await
+        .expect("leader commits");
+    let mut leader_events = leader.head;
+    let mut leader_tail = leader.tail;
+    while count_text_deltas(&leader_events) < 3 {
+        let event = leader_tail.next().await.expect("leader delta arrives");
+        leader_events.push(event);
+    }
+
+    let joiner = engine
+        .execute_stream(engine_request(true, "roomy prompt", "caller-a", None))
+        .await
+        .expect("joiner joins the share");
+    let joiner_events = collect_stream(joiner).await;
+    while let Some(event) = leader_tail.next().await {
+        leader_events.push(event);
+    }
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "an under-cap joiner replays instead of calling upstream"
+    );
+    assert_eq!(joiner_events, leader_events);
+}
+
+fn mixed_pool_engine(endpoint: String, pt_first: bool, bus: Arc<RecordingBus>) -> Engine {
+    let mut static_member = provider_named("static-m", endpoint.clone());
+    static_member.passthrough_auth = false;
+    let mut pt_member = provider_named("pt-m", endpoint);
+    pt_member.passthrough_auth = true;
+    let members = if pt_first {
+        vec!["pt-m".to_owned(), "static-m".to_owned()]
+    } else {
+        vec!["static-m".to_owned(), "pt-m".to_owned()]
+    };
+    let registry = ProviderRegistry::from_parts(
+        vec![static_member, pt_member],
+        vec![PoolConfig {
+            name: "mixedpool".to_owned(),
+            members,
+            strategy: Default::default(),
+            weights: Default::default(),
+            retry: RetryConfig {
+                max_attempts: 1,
+                backoff: Duration::from_millis(10),
+                cooldown: Duration::from_millis(50),
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            affinity: Default::default(),
+            health: Default::default(),
+        }],
+    )
+    .expect("provider registry with mixed pool");
+    let mut config = test_config();
+    config.server.idempotency = IdempotencyConfig {
+        enabled: true,
+        ttl: Duration::from_secs(3600),
+        max_entries: 1024,
+    };
+    EngineBuilder::new(config)
+        .providers(Arc::new(registry))
+        .cache(Arc::new(MemoryCache::new(Duration::from_secs(60), 16)))
+        .event_bus(bus as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds")
+}
+
+#[tokio::test]
+async fn a_mixed_pool_scopes_sharing_by_credential_whichever_member_serves() {
+    for pt_first in [false, true] {
+        let upstream = CountingUpstream::new(Duration::ZERO);
+        let endpoint = spawn_upstream(upstream.router()).await;
+        let engine = mixed_pool_engine(endpoint, pt_first, Arc::new(RecordingBus::new()));
+        let request = |credential: Option<&str>| {
+            with_credential(
+                engine_request_for(
+                    "mixedpool",
+                    false,
+                    "mixed prompt",
+                    "anonymous",
+                    Some("idem-mixed"),
+                ),
+                credential,
+            )
+        };
+        let calls = |upstream: &CountingUpstream| upstream.calls.load(Ordering::SeqCst);
+
+        engine
+            .execute(request(Some("tenant-a-token")))
+            .await
+            .expect("tenant a runs");
+        assert_eq!(calls(&upstream), 1, "pt_first={pt_first}");
+
+        engine
+            .execute(request(Some("tenant-b-token")))
+            .await
+            .expect("tenant b runs its own call");
+        assert_eq!(
+            calls(&upstream),
+            2,
+            "pt_first={pt_first}: a different credential never hits, joins or replays, whichever member served tenant a"
+        );
+
+        engine
+            .execute(request(Some("tenant-a-token")))
+            .await
+            .expect("tenant a replays its own outcome");
+        assert_eq!(
+            calls(&upstream),
+            2,
+            "pt_first={pt_first}: same credential still shares"
+        );
+
+        let no_credential = engine.execute(request(None)).await;
+        if pt_first {
+            // Fail-closed, by design: a credential-less request on a
+            // passthrough-first route is terminal - it is never failed
+            // over onto the static-key member at the operator's expense -
+            // and the client still gets the unchanged 401 contract
+            // (Unauthorized, "unauthorized"); the remedy is logged.
+            match no_credential {
+                Err(error @ EngineError::Unauthorized) => {
+                    assert_eq!(error.status_code(), 401, "pt_first={pt_first}");
+                    assert_eq!(
+                        error.client_message(),
+                        "unauthorized",
+                        "pt_first={pt_first}: the fixed 401 client text is unchanged"
+                    );
+                }
+                other => {
+                    panic!("pt_first={pt_first}: expected Unauthorized (401), got {other:?}")
+                }
+            }
+            assert_eq!(
+                calls(&upstream),
+                2,
+                "pt_first={pt_first}: the credential-less request reached no upstream call or shared entry"
+            );
+            // Terminal, not a fallback that secretly served: a second
+            // credential-less request fails the same way, still with no
+            // upstream call and nothing shared.
+            match engine.execute(request(None)).await {
+                Err(EngineError::Unauthorized) => {}
+                other => panic!("pt_first={pt_first}: second credential-less request: {other:?}"),
+            }
+            assert_eq!(calls(&upstream), 2, "pt_first={pt_first}");
+        } else {
+            no_credential.expect("the static member serves a credential-less request");
+            assert_eq!(
+                calls(&upstream),
+                3,
+                "pt_first={pt_first}: credential-less runs upstream, nothing shared"
+            );
+            engine
+                .execute(request(None))
+                .await
+                .expect("credential-less again still runs upstream");
+            assert_eq!(
+                calls(&upstream),
+                4,
+                "pt_first={pt_first}: credential-less outcomes are never stored for sharing"
+            );
+        }
+    }
+}
+
+/// A counting SSE upstream like [`spawn_gated_stream_upstream`] but with a
+/// delay before every text delta, so a joiner can provably arrive after
+/// the leader's first deltas yet before a small share cap exhausts.
+async fn spawn_text_delayed_stream_upstream(
+    text_count: usize,
+    text_delay: Duration,
+    stop_delay: Duration,
+) -> (String, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/{*path}",
+        axum::routing::post(move || {
+            let calls = Arc::clone(&counted);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut chunks: Vec<(bytes::Bytes, Duration)> = vec![(
+                    bytes::Bytes::from_static(
+                        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+                    ),
+                    Duration::ZERO,
+                )];
+                for _ in 0..text_count {
+                    chunks.push((
+                        bytes::Bytes::from_static(
+                            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"0123456789\"}}\n\n",
+                        ),
+                        text_delay,
+                    ));
+                }
+                chunks.push((
+                    bytes::Bytes::from_static(
+                        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                    stop_delay,
+                ));
+                let body_stream = futures::stream::iter(chunks)
+                    .then(|(chunk, delay)| async move {
+                        tokio::time::sleep(delay).await;
+                        Ok::<_, std::convert::Infallible>(chunk)
+                    });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(body_stream),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    (spawn_upstream(app).await, calls)
+}
+
+/// Supplementary to the deterministic unit test
+/// a_zero_cap_share_is_never_joined (cache.rs): launching both streams
+/// with join can, on a cap-tracking-but-joinable implementation,
+/// acquire after the leader's first event exhausted the share and still
+/// make two calls - the unit test pins the pre-first-event window.
+#[tokio::test]
+async fn a_zero_shared_stream_cap_disables_stream_sharing() {
+    let (endpoint, calls) = spawn_gated_stream_upstream(12, Duration::from_millis(600)).await;
+    let engine = build_stream_cap_engine(endpoint, Some(0), Arc::new(RecordingBus::new()));
+
+    let leader = engine.execute_stream(engine_request(true, "no-share prompt", "caller-a", None));
+    let joiner = engine.execute_stream(engine_request(true, "no-share prompt", "caller-a", None));
+    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let leader_events = collect_stream(leader.expect("leader streams")).await;
+    let joiner_events = collect_stream(joiner.expect("joiner streams separately")).await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "with a zero cap every request runs its own upstream call"
+    );
+    assert_eq!(count_text_deltas(&leader_events), 12);
+    assert_eq!(count_text_deltas(&joiner_events), 12);
+}
+
+#[tokio::test]
+async fn a_joiner_of_an_exhausted_share_gets_a_truncation_error_and_a_failed_row() {
+    let (endpoint, calls) = spawn_text_delayed_stream_upstream(
+        12,
+        Duration::from_millis(60),
+        Duration::from_millis(300),
+    )
+    .await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_stream_cap_engine(endpoint, Some(512), Arc::clone(&bus));
+
+    let leader = engine
+        .execute_stream(engine_request(true, "exhaust prompt", "caller-a", None))
+        .await
+        .expect("leader commits");
+    let mut leader_events = leader.head;
+    let mut leader_tail = leader.tail;
+    while count_text_deltas(&leader_events) < 2 {
+        let event = leader_tail.next().await.expect("leader delta arrives");
+        leader_events.push(event);
+    }
+
+    let joiner = engine
+        .execute_stream(
+            engine_request(true, "exhaust prompt", "caller-a", None)
+                .with_request_id("req-exhausted-joiner"),
+        )
+        .await
+        .expect("joiner joins before the cap exhausts");
+
+    while let Some(event) = leader_tail.next().await {
+        leader_events.push(event);
+    }
+    let joiner_events = collect_stream(joiner).await;
+
+    assert_eq!(
+        count_text_deltas(&leader_events),
+        12,
+        "the leader is unaffected"
+    );
+    let joiner_texts = count_text_deltas(&joiner_events);
+    assert!(
+        joiner_texts < 12,
+        "the joiner replay stops at the cap, got {joiner_texts} deltas: {joiner_events:?}"
+    );
+    assert!(
+        joiner_events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::Error { .. })),
+        "the truncated replay closes with an in-band error: {joiner_events:?}"
+    );
+    assert!(
+        matches!(joiner_events.last(), Some(CoreEvent::MessageStop { .. })),
+        "the truncated replay ends with a synthetic terminal: {joiner_events:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the joiner shared the leader's call"
+    );
+    assert_eq!(
+        failed_rows(&bus)
+            .iter()
+            .filter(|request_id| *request_id == "req-exhausted-joiner")
+            .count(),
+        1,
+        "the exhausted replay records a failed row for the joiner, not a completed copy"
+    );
+}
+
+#[tokio::test]
+async fn an_identical_raw_body_replays_even_when_the_guard_rewrite_changed() {
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let replacement = Arc::new(std::sync::Mutex::new("rewrite-a".to_owned()));
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
+    let mut config = test_config();
+    config.server.idempotency = IdempotencyConfig {
+        enabled: true,
+        ttl: Duration::from_secs(3600),
+        max_entries: 1024,
+    };
+    let engine = EngineBuilder::new(config)
+        .providers(Arc::new(registry))
+        .guard(Arc::new(RewriteGuard {
+            replacement: Arc::clone(&replacement),
+        }))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+    let request = || engine_request(false, "idem raw prompt", "caller-a", Some("idem-rw"));
+
+    engine
+        .execute(request())
+        .await
+        .expect("first outcome stored");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    // The identical raw body and key under a changed rewrite: the claim
+    // key is scoped by the effective digest, but the stored mismatch
+    // comparison is on the raw digest, so the re-sent body replays the
+    // stored outcome instead of mismatching or re-executing.
+    *replacement.lock().expect("replacement lock") = "rewrite-b".to_owned();
+    engine
+        .execute(request())
+        .await
+        .expect("changed rewrite replays on the raw match, not a mismatch");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "the identical raw body replays even though the effective digest changed"
+    );
+
+    engine
+        .execute(request())
+        .await
+        .expect("same rewrite replays the stored outcome");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "an identical body under the same rewrite replays"
+    );
+}
+
+#[tokio::test]
+async fn streaming_idempotent_replay_survives_a_zero_or_exhausted_share_cap() {
+    for cap in [0usize, 512] {
+        let (endpoint, calls) = if cap == 0 {
+            spawn_gated_stream_upstream(12, Duration::from_millis(50)).await
+        } else {
+            spawn_text_delayed_stream_upstream(
+                12,
+                Duration::from_millis(10),
+                Duration::from_millis(50),
+            )
+            .await
+        };
+        let registry =
+            ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
+        let mut config = test_config();
+        config.server.idempotency = IdempotencyConfig {
+            enabled: true,
+            ttl: Duration::from_secs(3600),
+            max_entries: 1024,
+        };
+        let engine = EngineBuilder::new(config)
+            .providers(Arc::new(registry))
+            .max_shared_stream_bytes(cap)
+            .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+            .build()
+            .expect("engine builds");
+        let request =
+            || engine_request(true, "idem stream prompt", "caller-a", Some("idem-stream"));
+
+        let leader = engine
+            .execute_stream(request())
+            .await
+            .expect("leader streams");
+        // For the 512 cap, prove the share is exhausted before the retry:
+        // poll the leader to ten deltas (start 69 + 10 x 74 estimated
+        // bytes = 809 > 512), then a same-prompt probe must lead its own
+        // upstream call instead of joining the exhausted share.
+        let expected_calls = if cap == 0 { 1 } else { 2 };
+        let leader_events = if cap == 0 {
+            collect_stream(leader).await
+        } else {
+            let mut events = leader.head;
+            let mut tail = leader.tail;
+            while count_text_deltas(&events) < 10 {
+                let event = tail.next().await.expect("leader delta arrives");
+                events.push(event);
+            }
+            let probe = engine
+                .execute_stream(engine_request(true, "idem stream prompt", "caller-a", None))
+                .await
+                .expect("probe leads its own stream past the exhausted share");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "cap={cap}: the probe ran its own upstream call, proving the share was exhausted"
+            );
+            let _ = collect_stream(probe).await;
+            while let Some(event) = tail.next().await {
+                events.push(event);
+            }
+            events
+        };
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            expected_calls,
+            "cap={cap}: leader (and, at the 512 cap, the exhaustion probe) ran"
+        );
+
+        let retry = engine
+            .execute_stream(request())
+            .await
+            .expect("retry replays the stored stream");
+        let retry_events = collect_stream(retry).await;
+        assert_eq!(
+            retry_events, leader_events,
+            "cap={cap}: the retry replays the leader's complete events"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            expected_calls,
+            "cap={cap}: the retry did not re-execute upstream"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_credential_less_streaming_passthrough_request_fails_closed_with_401() {
+    // Passthrough-only route, streaming ladder.
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let engine = build_passthrough_engine(endpoint, Arc::new(RecordingBus::new()), None, false);
+    let request = with_credential(
+        engine_request(true, "stream no cred", "anonymous", None),
+        None,
+    );
+    match engine.execute_stream(request).await {
+        Err(error @ EngineError::Unauthorized) => {
+            assert_eq!(error.status_code(), 401);
+            assert_eq!(error.client_message(), "unauthorized");
+        }
+        other => panic!("passthrough-only streaming: expected Unauthorized, got {other:?}"),
+    }
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        0,
+        "the streaming passthrough pick is terminal before any upstream call"
+    );
+
+    // Mixed pool, passthrough member first: the streaming ladder stops at
+    // the pick instead of failing over to the static member.
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let engine = mixed_pool_engine(endpoint, true, Arc::new(RecordingBus::new()));
+    let request = with_credential(
+        engine_request_for("mixedpool", true, "mixed stream no cred", "anonymous", None),
+        None,
+    );
+    match engine.execute_stream(request).await {
+        Err(error @ EngineError::Unauthorized) => {
+            assert_eq!(error.status_code(), 401);
+            assert_eq!(error.client_message(), "unauthorized");
+        }
+        other => panic!("mixed-pool streaming: expected Unauthorized, got {other:?}"),
+    }
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        0,
+        "no failover onto the static member, and nothing reached upstream"
     );
 }

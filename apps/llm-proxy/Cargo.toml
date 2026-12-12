@@ -108,6 +108,10 @@ tower = { workspace = true, features = ["util"] }
 # (tests/redis_replica_managed_keys.rs); test-only, never enabled in
 # production builds.
 llm-proxy-store-redis = { workspace = true, features = ["test-server"] }
+# Raw SQL to corrupt one stored cost in the seeding tests (src/state.rs):
+# a ledger that opens but fails the seeding read cannot be produced
+# through the typed event API.
+rusqlite = { workspace = true }
 tempfile = "3"
 # Self-signed certificates for the listener TLS tests (src/tls.rs and
 # tests/cli_serve.rs); test-only.

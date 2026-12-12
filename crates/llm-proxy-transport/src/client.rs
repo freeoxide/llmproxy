@@ -1,6 +1,7 @@
 //! Protocol-neutral HTTP transport: sends prepared bytes to a prepared URL
 //! with prepared auth headers, knowing nothing about providers or protocols.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -23,6 +24,11 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default TCP/TLS connect deadline for upstream requests.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default cap on a non-streaming upstream response body (`send` and
+/// `send_raw` success paths), in bytes: 64 MiB. A body that crosses the cap
+/// fails without being buffered whole.
+pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = llm_proxy_core::DEFAULT_MAX_RESPONSE_BODY_BYTES;
+
 /// Protocol-neutral HTTP client for upstream LLM providers, owning a
 /// connection-pooled [`reqwest::Client`].
 #[derive(Clone)]
@@ -32,6 +38,7 @@ pub struct ProxyClient {
     stream_idle_timeout: Duration,
     upstream_headers_timeout: Duration,
     connect_timeout: Duration,
+    max_response_body_bytes: usize,
 }
 
 impl fmt::Debug for ProxyClient {
@@ -41,6 +48,7 @@ impl fmt::Debug for ProxyClient {
             .field("stream_idle_timeout", &self.stream_idle_timeout)
             .field("upstream_headers_timeout", &self.upstream_headers_timeout)
             .field("connect_timeout", &self.connect_timeout)
+            .field("max_response_body_bytes", &self.max_response_body_bytes)
             .finish()
     }
 }
@@ -81,11 +89,17 @@ impl ProxyClient {
             stream_idle_timeout: timeouts.idle,
             upstream_headers_timeout: timeouts.first_byte,
             connect_timeout: timeouts.connect,
+            max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
         })
     }
 
-    /// Override the per-chunk idle read timeout for streaming responses;
-    /// the default is [`DEFAULT_STREAM_IDLE_TIMEOUT`].
+    /// Override the per-chunk idle read timeout; the default is
+    /// [`DEFAULT_STREAM_IDLE_TIMEOUT`]. It bounds the gap between chunks
+    /// of a streaming response, the gap between chunks of a non-streaming
+    /// success body (`send` / `send_raw`), and, as the shorter of the
+    /// idle/headers pair, each chunk wait of an error-body read. It does
+    /// not bound a whole body: the response-body cap bounds its size and
+    /// the headers deadline bounds the whole error-body read.
     pub fn with_stream_idle_timeout(mut self, idle: Duration) -> Self {
         self.stream_idle_timeout = idle;
         self
@@ -93,8 +107,12 @@ impl ProxyClient {
 
     /// Override the time-to-first-byte deadline for upstream requests; the
     /// default is the `first_byte` phase of
-    /// [`llm_proxy_core::UpstreamTimeoutsConfig::default()`]. Does not cap
-    /// the body.
+    /// [`llm_proxy_core::UpstreamTimeoutsConfig::default()`]. It bounds
+    /// waiting for response headers, the whole read of an error body
+    /// however many chunks it arrives in, and, as the shorter of the
+    /// idle/headers pair, each error-body chunk wait. It does not cap a
+    /// success body by size (see `with_max_response_body_bytes`) or bound
+    /// a streaming body in total.
     pub fn with_upstream_headers_timeout(mut self, deadline: Duration) -> Self {
         self.upstream_headers_timeout = deadline;
         self
@@ -105,6 +123,34 @@ impl ProxyClient {
     pub fn with_connect_timeout(mut self, connect: Duration) -> Self {
         self.connect_timeout = connect;
         self
+    }
+
+    /// Override the cap on a non-streaming upstream response body
+    /// ([`Self::send`] and [`Self::send_raw`] success paths); the default is
+    /// [`DEFAULT_MAX_RESPONSE_BODY_BYTES`] (64 MiB). The body is read
+    /// incrementally and the read stops the moment the cap is crossed.
+    /// `0` means unlimited. Streaming responses ([`Self::send_stream`]) are
+    /// not capped by this option.
+    pub fn with_max_response_body_bytes(mut self, max: usize) -> Self {
+        self.max_response_body_bytes = max;
+        self
+    }
+
+    /// How long one chunk of an error body may take to arrive: the shorter
+    /// of the idle and headers deadlines. The whole read is bounded
+    /// separately by error_body_total_timeout, so an upstream trickling
+    /// chunks just inside this per-chunk budget still cannot stall
+    /// failover past the headers deadline however many chunks it sends
+    /// (up to the byte cap).
+    fn error_body_chunk_timeout(&self) -> Duration {
+        self.stream_idle_timeout.min(self.upstream_headers_timeout)
+    }
+
+    /// Total deadline for reading a whole error body, however many chunks
+    /// it arrives in: the upstream headers (first-byte) deadline. Hitting
+    /// it returns the partial prefix read so far.
+    fn error_body_total_timeout(&self) -> Duration {
+        self.upstream_headers_timeout
     }
 
     /// Build a client with phase-shaped timeouts (backlog 8, BUG-14): the
@@ -125,6 +171,7 @@ impl ProxyClient {
             stream_idle_timeout: timeouts.idle,
             upstream_headers_timeout: timeouts.first_byte,
             connect_timeout: timeouts.connect,
+            max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
         })
     }
 
@@ -138,10 +185,11 @@ impl ProxyClient {
         // The JSON default applies only when the caller did not pick a
         // content type: family handlers (plan 09 step 7) forward audio
         // and file bodies with the client's own multipart or binary type.
-        let caller_content_type = req
-            .extra_headers
-            .get("content-type")
-            .or_else(|| req.forwarded_headers.get("content-type"));
+        // Header maps here are plain `HashMap`s keyed by whatever case the
+        // config or client used, and HTTP field names are case-insensitive,
+        // so the lookup must not be an exact-case `get`.
+        let caller_content_type = header_value_case_insensitive(&req.extra_headers, "content-type")
+            .or_else(|| header_value_case_insensitive(&req.forwarded_headers, "content-type"));
         let builder = self.http.request(method, &req.url);
         // Self-loop marker (backlog 32): any llm-proxy that receives a
         // request already carrying it is forwarding to itself and
@@ -169,6 +217,10 @@ impl ProxyClient {
 
     /// Sends a non-streaming request and returns the response body bytes.
     /// Sets `Content-Type: application/json` but not `Accept: text/event-stream`.
+    /// The body is read incrementally under the
+    /// [`Self::with_max_response_body_bytes`] cap and the stream idle
+    /// timeout, so an oversized or stalled body fails instead of being
+    /// buffered without bound.
     pub async fn send(&self, req: ProxyRequest) -> Result<Vec<u8>, ProviderError> {
         let builder = self.build_request(reqwest::Method::POST, &req, false, true);
 
@@ -187,7 +239,14 @@ impl ProxyClient {
                 })
                 .and_then(|result| result.map_err(provider_error_from_reqwest))?;
 
-        check_status(resp).await
+        check_status(
+            resp,
+            self.max_response_body_bytes,
+            self.stream_idle_timeout,
+            self.error_body_chunk_timeout(),
+            self.error_body_total_timeout(),
+        )
+        .await
     }
 
     /// Sends a streaming request; returns [`ProviderError::Api`] for status >= 400
@@ -219,7 +278,13 @@ impl ProxyClient {
         if resp.status().as_u16() >= 400 {
             let status = resp.status().as_u16();
             let headers = error_headers(&resp);
-            let body_text = read_error_body_bounded(resp, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
+            let body_text = read_error_body_bounded_with_timeouts(
+                resp,
+                MAX_UPSTREAM_ERROR_BODY_BYTES,
+                self.error_body_chunk_timeout(),
+                self.error_body_total_timeout(),
+            )
+            .await;
             return Err(ProviderError::api_with_headers(status, body_text, headers));
         }
 
@@ -242,16 +307,37 @@ impl ProxyClient {
     ///
     /// A bodiless request sends no body and no `Content-Type`; any other
     /// request without a caller content type is sent as JSON. Status >= 400
-    /// is a [`ProviderError::Api`], exactly as for [`Self::send`].
+    /// is a [`ProviderError::Api`], exactly as for [`Self::send`]. The
+    /// success body is read incrementally under the
+    /// [`Self::with_max_response_body_bytes`] cap and the stream idle
+    /// timeout.
     ///
     /// # Errors
     ///
-    /// [`ProviderError`] for transport failures, the headers deadline, and
-    /// upstream error statuses.
+    /// [`ProviderError`] for transport failures, the headers deadline, a
+    /// body that crosses the response-body cap or stalls past the idle
+    /// timeout, and upstream error statuses.
     pub async fn send_raw(
         &self,
         method: reqwest::Method,
         req: ProxyRequest,
+    ) -> Result<UpstreamResponse, ProviderError> {
+        self.send_raw_with_cap(method, req, self.max_response_body_bytes)
+            .await
+    }
+
+    /// Like [`Self::send_raw`], but the success body is capped at
+    /// `max_response_body_bytes` for this call instead of the client's
+    /// configured cap: `0` means unlimited for this call. Endpoint
+    /// families pass their per-family limit here
+    /// (`family_max_response_body_bytes` in the config), so a
+    /// file/audio/image answer can exceed the client default without
+    /// raising it for every other caller.
+    pub async fn send_raw_with_cap(
+        &self,
+        method: reqwest::Method,
+        req: ProxyRequest,
+        max_response_body_bytes: usize,
     ) -> Result<UpstreamResponse, ProviderError> {
         let bodiless = req.body.is_empty()
             && matches!(
@@ -282,7 +368,13 @@ impl ProxyClient {
         if resp.status().as_u16() >= 400 {
             let status = resp.status().as_u16();
             let headers = error_headers(&resp);
-            let body_text = read_error_body_bounded(resp, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
+            let body_text = read_error_body_bounded_with_timeouts(
+                resp,
+                MAX_UPSTREAM_ERROR_BODY_BYTES,
+                self.error_body_chunk_timeout(),
+                self.error_body_total_timeout(),
+            )
+            .await;
             return Err(ProviderError::api_with_headers(status, body_text, headers));
         }
         let header = |name: reqwest::header::HeaderName| {
@@ -294,12 +386,14 @@ impl ProxyClient {
         let status = resp.status().as_u16();
         let content_type = header(reqwest::header::CONTENT_TYPE);
         let content_disposition = header(reqwest::header::CONTENT_DISPOSITION);
-        let body = resp.bytes().await.map_err(provider_error_from_reqwest)?;
+        let body =
+            read_success_body_bounded(resp, max_response_body_bytes, self.stream_idle_timeout)
+                .await?;
         Ok(UpstreamResponse {
             status,
             content_type,
             content_disposition,
-            body: body.to_vec(),
+            body,
         })
     }
 }
@@ -318,10 +412,14 @@ pub struct UpstreamResponse {
     pub body: Vec<u8>,
 }
 
+/// Fused idle-timeout wrapper: once it yields `None` or an error (idle
+/// timeout or an inner error), every later poll returns `None`, so a
+/// consumer that polls again cannot observe a second outcome.
 struct IdleTimeoutStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>>,
     sleep: Pin<Box<Sleep>>,
     idle: Duration,
+    terminated: bool,
 }
 
 impl IdleTimeoutStream {
@@ -333,6 +431,7 @@ impl IdleTimeoutStream {
             inner,
             sleep: Box::pin(tokio::time::sleep(idle)),
             idle,
+            terminated: false,
         }
     }
 }
@@ -342,29 +441,48 @@ impl Stream for IdleTimeoutStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if this.terminated {
+            return Poll::Ready(None);
+        }
 
         match this.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(item)) => {
+            Poll::Ready(Some(Ok(bytes))) => {
                 this.sleep
                     .as_mut()
                     .reset(tokio::time::Instant::now() + this.idle);
-                Poll::Ready(Some(item))
+                Poll::Ready(Some(Ok(bytes)))
             }
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Err(error))) => {
+                this.terminated = true;
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.terminated = true;
+                Poll::Ready(None)
+            }
             Poll::Pending => match this.sleep.as_mut().poll(cx) {
-                Poll::Ready(()) => Poll::Ready(Some(Err(ProviderError::Http {
-                    message: format!(
-                        "upstream stream stalled: no data within {}s \
+                Poll::Ready(()) => {
+                    this.terminated = true;
+                    Poll::Ready(Some(Err(ProviderError::Http {
+                        message: format!(
+                            "upstream stream stalled: no data within {}s \
                              (stream idle timeout); aborting to avoid an \
                              open-ended stall (audit GAP-MED-2)",
-                        this.idle.as_secs()
-                    ),
-                    timeout: true,
-                    redirect: false,
-                }))),
+                            this.idle.as_secs()
+                        ),
+                        timeout: true,
+                        redirect: false,
+                    })))
+                }
                 Poll::Pending => Poll::Pending,
             },
         }
+    }
+}
+
+impl futures::stream::FusedStream for IdleTimeoutStream {
+    fn is_terminated(&self) -> bool {
+        self.terminated
     }
 }
 
@@ -429,6 +547,17 @@ pub(crate) fn validate_egress_proxy_url(proxy_url: &str) -> Result<(), ProviderE
     Ok(())
 }
 
+/// Finds a header value by case-insensitive name; an exact-case map lookup
+/// would miss a `Content-Type` configured in a provider's `[provider.headers]`.
+fn header_value_case_insensitive<'a>(
+    headers: &'a HashMap<String, String>,
+    name: &str,
+) -> Option<&'a str> {
+    headers
+        .iter()
+        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value.as_str()))
+}
+
 fn apply_auth(mut builder: reqwest::RequestBuilder, auth: &AuthHeaders) -> reqwest::RequestBuilder {
     let api_key: &str = auth.api_key.expose_secret();
     match auth.style {
@@ -449,29 +578,98 @@ fn apply_auth(mut builder: reqwest::RequestBuilder, auth: &AuthHeaders) -> reqwe
     builder
 }
 
-/// Collects an error response's headers (lowercased names, first value each),
-/// capped in count so a hostile upstream cannot balloon memory.
-fn error_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
-    const MAX_ERROR_HEADERS: usize = 32;
-    resp.headers()
-        .iter()
-        .filter_map(|(name, value)| {
-            let text = value.to_str().ok()?;
-            Some((name.to_string().to_ascii_lowercase(), text.to_owned()))
-        })
-        .take(MAX_ERROR_HEADERS)
-        .collect()
+/// Whether the failover classification reads this (lowercased) header name:
+/// `retry-after`, or a rate-limit reset header (the name contains both
+/// `ratelimit` and `reset`, matching the engine's reset parsing).
+fn is_retry_advice_header(name: &str) -> bool {
+    name == "retry-after" || (name.contains("ratelimit") && name.contains("reset"))
 }
 
-async fn check_status(resp: reqwest::Response) -> Result<Vec<u8>, ProviderError> {
+/// Collects an error response's headers (lowercased names), capped at 32
+/// entries so a hostile upstream cannot balloon memory. Retry/rate-limit
+/// reset headers ([`is_retry_advice_header`]) are always kept first, then
+/// the remaining slots fill with other headers in wire order, so a
+/// header-heavy CDN response cannot crowd the reset advice out of the cap.
+fn error_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
+    const MAX_ERROR_HEADERS: usize = 32;
+    let mut prioritized: Vec<(String, String)> = Vec::new();
+    let mut others: Vec<(String, String)> = Vec::new();
+    for (name, value) in resp.headers().iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        let entry = (name.to_string().to_ascii_lowercase(), text.to_owned());
+        if is_retry_advice_header(&entry.0) {
+            if prioritized.len() < MAX_ERROR_HEADERS {
+                prioritized.push(entry);
+            }
+        } else if others.len() < MAX_ERROR_HEADERS {
+            others.push(entry);
+        }
+    }
+    let remaining_slots = MAX_ERROR_HEADERS.saturating_sub(prioritized.len());
+    prioritized.extend(others.into_iter().take(remaining_slots));
+    prioritized
+}
+
+async fn check_status(
+    resp: reqwest::Response,
+    max_response_body_bytes: usize,
+    idle: Duration,
+    error_body_chunk_timeout: Duration,
+    error_body_total_timeout: Duration,
+) -> Result<Vec<u8>, ProviderError> {
     if resp.status().as_u16() >= 400 {
         let status = resp.status().as_u16();
         let headers = error_headers(&resp);
-        let body_text = read_error_body_bounded(resp, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
+        let body_text = read_error_body_bounded_with_timeouts(
+            resp,
+            MAX_UPSTREAM_ERROR_BODY_BYTES,
+            error_body_chunk_timeout,
+            error_body_total_timeout,
+        )
+        .await;
         return Err(ProviderError::api_with_headers(status, body_text, headers));
     }
-    let body = resp.bytes().await.map_err(provider_error_from_reqwest)?;
-    Ok(body.to_vec())
+    read_success_body_bounded(resp, max_response_body_bytes, idle).await
+}
+
+/// Reads a success body incrementally under a byte cap and an idle timeout.
+///
+/// `cap == 0` means unlimited. The moment a chunk would cross a non-zero
+/// cap this returns an error naming the cap and drops the stream, so the
+/// rest of the body is never read and the connection is not returned to
+/// the pool. A chunk arriving after `idle` of silence fails through
+/// [`IdleTimeoutStream`], exactly as a stalled stream does.
+async fn read_success_body_bounded(
+    resp: reqwest::Response,
+    cap: usize,
+    idle: Duration,
+) -> Result<Vec<u8>, ProviderError> {
+    let mapped = resp.bytes_stream().map_err(provider_error_from_reqwest);
+    let inner: Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>> = Box::pin(mapped);
+    let mut stream = IdleTimeoutStream::new(inner, idle);
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.try_next().await? {
+        if cap != 0 {
+            let exceeds = body
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|total| total > cap);
+            if exceeds {
+                return Err(ProviderError::Http {
+                    message: format!(
+                        "upstream response body exceeded max_response_body_bytes \
+                         ({cap} bytes); aborting without reading the rest of the body"
+                    ),
+                    timeout: false,
+                    redirect: false,
+                });
+            }
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Converts a reqwest failure into a [`ProviderError::Http`], dropping the
@@ -486,18 +684,55 @@ pub(crate) fn provider_error_from_reqwest(error: reqwest::Error) -> ProviderErro
     }
 }
 
-/// Reads an upstream error body, capped at `cap` bytes.
+/// Reads an upstream error body, capped at `cap` bytes and bounded in time
+/// by [`DEFAULT_STREAM_IDLE_TIMEOUT`] per chunk and in total. Callers with
+/// their own deadlines use [`read_error_body_bounded_with_timeouts`]
+/// instead.
 pub(crate) async fn read_error_body_bounded(resp: reqwest::Response, cap: usize) -> String {
+    read_error_body_bounded_with_timeouts(
+        resp,
+        cap,
+        DEFAULT_STREAM_IDLE_TIMEOUT,
+        DEFAULT_STREAM_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+/// Reads an upstream error body, capped at `cap` bytes, where each chunk
+/// must arrive within `chunk_timeout` of the previous one and the whole
+/// read must finish within `total_timeout`. A per-chunk stall or a read
+/// failure stops the read and yields a placeholder string instead of the
+/// (partial) body, so the caller can still report the upstream status and
+/// headers to the failover classification. Hitting the total deadline
+/// while chunks are arriving returns the partial prefix read so far (a
+/// placeholder when nothing arrived), so a trickling upstream cannot
+/// stretch the read to cap x chunk_timeout.
+pub(crate) async fn read_error_body_bounded_with_timeouts(
+    resp: reqwest::Response,
+    cap: usize,
+    chunk_timeout: Duration,
+    total_timeout: Duration,
+) -> String {
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(cap.min(2048));
+    let deadline = tokio::time::Instant::now() + total_timeout;
     loop {
-        match stream.try_next().await {
-            Ok(Some(bytes)) => {
-                let remaining = cap.saturating_sub(buf.len());
-                if remaining == 0 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return error_body_at_total_deadline(&buf, total_timeout);
+        }
+        // The total deadline binds this wait when it is sooner than the
+        // per-chunk budget; a timeout then is the total deadline firing,
+        // not a stalled chunk.
+        let total_is_binding = remaining <= chunk_timeout;
+        let wait = chunk_timeout.min(remaining);
+        match tokio::time::timeout(wait, stream.try_next()).await {
+            Ok(Ok(Some(bytes))) => {
+                let remaining_cap = cap.saturating_sub(buf.len());
+                if remaining_cap == 0 {
                     break;
                 }
-                let take = bytes.len().min(remaining);
+                let take = bytes.len().min(remaining_cap);
                 // `take` never exceeds the chunk's length; the checked form
                 // just keeps the cap honest without a panicking slice.
                 if let Some(chunk) = bytes.get(..take) {
@@ -507,11 +742,34 @@ pub(crate) async fn read_error_body_bounded(resp: reqwest::Response, cap: usize)
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(error) => return format!("<failed to read error body: {error}>"),
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => return format_error_body_read_failure(error),
+            Err(_elapsed) if total_is_binding => {
+                return error_body_at_total_deadline(&buf, total_timeout);
+            }
+            Err(_elapsed) => {
+                return format!("<failed to read error body: timed out after {chunk_timeout:?}>");
+            }
         }
     }
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// The body returned when the total error-body deadline hits: the prefix
+/// already read, or a timed-out placeholder when nothing arrived yet.
+fn error_body_at_total_deadline(buf: &[u8], total_timeout: Duration) -> String {
+    if buf.is_empty() {
+        format!("<failed to read error body: timed out after {total_timeout:?}>")
+    } else {
+        String::from_utf8_lossy(buf).into_owned()
+    }
+}
+
+/// Renders a failed error-body read without the request URL, so a query
+/// credential (e.g. a `?key=...` parameter) can never leak into the
+/// placeholder body that surfaces in logs and client responses.
+fn format_error_body_read_failure(error: reqwest::Error) -> String {
+    format!("<failed to read error body: {}>", error.without_url())
 }
 
 #[cfg(test)]
@@ -737,6 +995,67 @@ mod tests {
         assert_eq!(
             String::from_utf8(seen).unwrap(),
             "multipart/form-data; boundary=abc"
+        );
+    }
+
+    /// T3 regression: HTTP field names are case-insensitive, so a provider
+    /// header configured as `Content-Type` (in extra or forwarded headers)
+    /// must be honoured exactly once instead of falling back to the JSON
+    /// default or being dropped.
+    #[tokio::test]
+    async fn mixed_case_content_type_is_honoured_exactly_once() {
+        async fn content_types(headers: HeaderMap) -> String {
+            headers
+                .get_all("content-type")
+                .iter()
+                .map(|value| value.to_str().unwrap_or("?").to_owned())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        }
+        let base = start_test_server(Router::new().route("/test", post(content_types))).await;
+        let client = ProxyClient::try_new().expect("client");
+
+        let mut extra_headers = std::collections::HashMap::new();
+        extra_headers.insert(
+            "Content-Type".to_owned(),
+            "multipart/form-data; boundary=abc".to_owned(),
+        );
+        let req = ProxyRequest {
+            url: format!("{base}/test"),
+            auth: AuthHeaders {
+                style: AuthStyle::Bearer,
+                api_key: SecretString::from("key"),
+            },
+            body: b"--abc--\r\n".to_vec(),
+            stream: false,
+            extra_headers,
+            forwarded_headers: std::collections::HashMap::new(),
+        };
+        let seen = client
+            .send(req)
+            .await
+            .expect("mixed-case Content-Type in extra headers is sent");
+        assert_eq!(
+            String::from_utf8(seen).unwrap(),
+            "multipart/form-data; boundary=abc",
+            "a mixed-case Content-Type must replace the JSON default exactly once"
+        );
+
+        let mut forwarded_headers = std::collections::HashMap::new();
+        forwarded_headers.insert(
+            "CONTENT-TYPE".to_owned(),
+            "text/plain; charset=utf-8".to_owned(),
+        );
+        let mut req = raw_request(format!("{base}/test"), b"hello");
+        req.forwarded_headers = forwarded_headers;
+        let seen = client
+            .send(req)
+            .await
+            .expect("mixed-case Content-Type in forwarded headers is sent");
+        assert_eq!(
+            String::from_utf8(seen).unwrap(),
+            "text/plain; charset=utf-8",
+            "an upper-case CONTENT-TYPE must replace the JSON default exactly once"
         );
     }
 
@@ -1554,6 +1873,737 @@ mod tests {
             Ok(None) => panic!("expected idle-timeout error, stream ended cleanly instead"),
             Err(_) => panic!("idle timeout did not fire within 5s"),
         }
+    }
+
+    /// An unbounded upstream whose chunk production is counted, so a test
+    /// can observe the client dropping the connection instead of draining it.
+    async fn infinite_chunks_handler(
+        axum::extract::State(counter): axum::extract::State<
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        >,
+    ) -> axum::response::Response {
+        use std::sync::atomic::Ordering;
+        let stream = futures::stream::unfold(counter, |counter| async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let chunk = bytes::Bytes::from(vec![b'x'; 1024 * 1024]);
+            Some((Ok::<_, std::convert::Infallible>(chunk), counter))
+        });
+        (
+            StatusCode::OK,
+            [("Content-Type", "application/octet-stream")],
+            Body::from_stream(stream),
+        )
+            .into_response()
+    }
+
+    async fn fixed_body_handler() -> String {
+        "x".repeat(4096)
+    }
+
+    async fn wait_for_counter_to_stabilize(
+        counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> usize {
+        use std::sync::atomic::Ordering;
+        let mut count = counter.load(Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let next = counter.load(Ordering::SeqCst);
+            if next == count {
+                return count;
+            }
+            count = next;
+            if tokio::time::Instant::now() >= deadline {
+                return count;
+            }
+        }
+    }
+
+    /// T1 regression: a non-streaming (and a raw) body larger than the
+    /// configured cap fails naming the cap, and the connection is dropped
+    /// after only a few upstream chunks rather than draining an unbounded
+    /// body.
+    #[tokio::test]
+    async fn body_over_cap_fails_and_drops_the_connection() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        let counter = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/test",
+                axum::routing::get(infinite_chunks_handler).post(infinite_chunks_handler),
+            )
+            .with_state(Arc::clone(&counter));
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_max_response_body_bytes(1024);
+
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("the cap must fire instead of reading an unbounded body forever");
+        let error = sent.expect_err("a body over the cap must fail");
+        assert!(
+            matches!(
+                &error,
+                ProviderError::Http {
+                    timeout: false,
+                    redirect: false,
+                    ..
+                }
+            ),
+            "the cap failure is a non-timeout transport error, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("max_response_body_bytes") && message.contains("1024"),
+            "the cap error must name the cap, got: {message}"
+        );
+        let produced = wait_for_counter_to_stabilize(&counter).await;
+        assert!(
+            produced <= 16,
+            "the upstream must be dropped after a few 1 MiB chunks, produced {produced}"
+        );
+
+        let raw = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_raw(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+            ),
+        )
+        .await
+        .expect("the raw cap must fire instead of draining the body");
+        let raw_error = raw.expect_err("a raw body over the cap must fail");
+        assert!(
+            raw_error.to_string().contains("max_response_body_bytes"),
+            "the raw cap error must name the cap, got {raw_error}"
+        );
+    }
+
+    /// T1: a body under the cap (and any body under the unlimited `0` cap)
+    /// is returned byte-for-byte, on both the `send` and `send_raw` paths.
+    #[tokio::test]
+    async fn body_under_cap_is_returned_intact() {
+        let app = Router::new().route(
+            "/test",
+            axum::routing::get(fixed_body_handler).post(fixed_body_handler),
+        );
+        let base = start_test_server(app).await;
+        let expected = vec![b'x'; 4096];
+
+        let capped = ProxyClient::try_new()
+            .expect("client")
+            .with_max_response_body_bytes(8192);
+        let body = capped
+            .send(raw_request(format!("{base}/test"), b"{}"))
+            .await
+            .expect("a body under the cap succeeds");
+        assert_eq!(body, expected);
+
+        let raw = capped
+            .send_raw(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+            )
+            .await
+            .expect("a raw body under the cap succeeds");
+        assert_eq!(raw.body, expected);
+
+        let unlimited = ProxyClient::try_new()
+            .expect("client")
+            .with_max_response_body_bytes(0);
+        let body = unlimited
+            .send(raw_request(format!("{base}/test"), b"{}"))
+            .await
+            .expect("a zero cap means unlimited");
+        assert_eq!(body, expected);
+    }
+
+    /// Follow-up T2: a per-call cap on `send_raw_with_cap` overrides the
+    /// client default for that call only, so an endpoint family whose
+    /// file/audio/image answers legitimately exceed the default can
+    /// raise (or lower) it, while other callers keep the client cap.
+    #[tokio::test]
+    async fn send_raw_with_cap_overrides_the_client_default_for_one_call() {
+        let app = Router::new().route(
+            "/test",
+            axum::routing::get(fixed_body_handler).post(fixed_body_handler),
+        );
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_max_response_body_bytes(1024);
+        let expected = vec![b'x'; 4096];
+
+        let capped = client
+            .send_raw(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+            )
+            .await
+            .expect_err("the unchanged send_raw still applies the client default cap");
+        assert!(
+            capped.to_string().contains("max_response_body_bytes"),
+            "the default-cap error names the cap, got {capped}"
+        );
+
+        let raised = client
+            .send_raw_with_cap(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+                8192,
+            )
+            .await
+            .expect("a per-call cap above the body returns it intact");
+        assert_eq!(raised.body, expected);
+
+        let unlimited = client
+            .send_raw_with_cap(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+                0,
+            )
+            .await
+            .expect("a per-call cap of 0 means unlimited for that call");
+        assert_eq!(unlimited.body, expected);
+
+        let lowered = client
+            .send_raw_with_cap(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+                1024,
+            )
+            .await
+            .expect_err("a per-call cap below the body still fails naming that cap");
+        assert!(
+            lowered.to_string().contains("1024"),
+            "the per-call cap error names the per-call cap, got {lowered}"
+        );
+
+        assert_eq!(
+            llm_proxy_core::DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            "the core family default and the transport default cannot drift apart"
+        );
+    }
+
+    /// T1 regression: headers arrive, one chunk arrives, then the upstream
+    /// stalls forever. Both non-streaming reads must fail after the idle
+    /// timeout even though no total deadline is configured.
+    #[tokio::test]
+    async fn stalled_non_streaming_body_fails_after_idle_timeout() {
+        let app = Router::new().route(
+            "/test",
+            axum::routing::get(stalling_handler).post(stalling_handler),
+        );
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_stream_idle_timeout(Duration::from_millis(100));
+
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("a stalled non-streaming body must fail at the idle timeout, not hang");
+        let error = sent.expect_err("a stalled body must fail");
+        assert!(
+            error.is_timeout(),
+            "a stalled body is a timeout, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("stalled"),
+            "the error must name the stall, got {error}"
+        );
+
+        let raw = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_raw(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+            ),
+        )
+        .await
+        .expect("a stalled raw body must fail at the idle timeout, not hang");
+        let raw_error = raw.expect_err("a stalled raw body must fail");
+        assert!(
+            raw_error.is_timeout() && raw_error.to_string().contains("stalled"),
+            "a stalled raw body is an idle timeout, got {raw_error:?}"
+        );
+    }
+
+    /// A 500 whose error body trickles one byte every 10 ms, forever:
+    /// every chunk arrives well inside the per-chunk budget, so only a
+    /// deadline on the whole read can stop it before the byte cap.
+    async fn trickling_error_handler() -> axum::response::Response {
+        let stream = futures::stream::unfold(0_u32, |count| async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Some((
+                Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"x")),
+                count + 1,
+            ))
+        });
+        (StatusCode::INTERNAL_SERVER_ERROR, Body::from_stream(stream)).into_response()
+    }
+
+    /// T-followup 1 regression: an error body that trickles a byte every
+    /// few milliseconds must not keep the read alive for cap x timeout.
+    /// The whole read is bounded by the headers (first-byte) deadline, and
+    /// hitting that total deadline returns the partial prefix read so far.
+    #[tokio::test]
+    async fn trickling_error_body_fails_at_the_total_deadline() {
+        let app = Router::new().route("/test", post(trickling_error_handler));
+        let base = start_test_server(app).await;
+        // Per-chunk budget is the idle timeout (100 ms): a 10 ms trickle
+        // never breaches it. The total budget is the headers deadline
+        // (300 ms), which must stop the read regardless.
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_stream_idle_timeout(Duration::from_millis(100))
+            .with_upstream_headers_timeout(Duration::from_millis(300));
+
+        let started = std::time::Instant::now();
+        let streamed = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_stream(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("a trickling error body must fail at the total deadline, not hang");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the total deadline (300 ms) must bound the whole read, took {:?}",
+            started.elapsed()
+        );
+        let error = match streamed {
+            Err(error) => error,
+            Ok(_) => panic!("a 500 with a trickling body is an API error"),
+        };
+        match error {
+            ProviderError::Api { status, body, .. } => {
+                assert_eq!(status, 500);
+                assert!(
+                    !body.is_empty() && body.bytes().all(|byte| byte == b'x'),
+                    "the total-deadline stop returns the partial prefix, got: {body:?}"
+                );
+                assert!(
+                    body.len() < MAX_UPSTREAM_ERROR_BODY_BYTES,
+                    "the read stopped at the deadline, long before the byte cap, got {} bytes",
+                    body.len()
+                );
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
+
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("a trickling error body must fail at the total deadline on send too");
+        let error = sent.expect_err("a 500 with a trickling body is an API error");
+        assert!(
+            matches!(error, ProviderError::Api { status: 500, .. }),
+            "send keeps the 500 status, got {error:?}"
+        );
+    }
+
+    /// A 500 whose error body starts, then stalls forever.
+    async fn stalling_error_handler() -> axum::response::Response {
+        let stream = futures::stream::unfold(false, |sent| async move {
+            if !sent {
+                Some((
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from("upstream error-so-far")),
+                    true,
+                ))
+            } else {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                None
+            }
+        });
+        (StatusCode::INTERNAL_SERVER_ERROR, Body::from_stream(stream)).into_response()
+    }
+
+    /// T2 regression: a wedged error body must not stall failover. The read
+    /// is bounded by the configured timeout, and the resulting API error
+    /// keeps its status with a placeholder body.
+    #[tokio::test]
+    async fn stalled_error_body_fails_within_the_timeout() {
+        let app = Router::new().route(
+            "/test",
+            axum::routing::get(stalling_error_handler).post(stalling_error_handler),
+        );
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_stream_idle_timeout(Duration::from_millis(100));
+
+        let streamed = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_stream(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("a stalled error body must fail within the timeout, not hang");
+        let error = match streamed {
+            Err(error) => error,
+            Ok(_) => panic!("a 500 with a stalled body is an API error"),
+        };
+        match error {
+            ProviderError::Api { status, body, .. } => {
+                assert_eq!(status, 500);
+                assert!(
+                    body.contains("failed to read error body") && body.contains("timed out"),
+                    "the stalled error body is reported as a timed-out read, got: {body}"
+                );
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
+
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("a stalled error body must fail within the timeout on send too");
+        let error = sent.expect_err("a 500 with a stalled body is an API error");
+        assert!(
+            matches!(error, ProviderError::Api { status: 500, .. }),
+            "send keeps the 500 status, got {error:?}"
+        );
+    }
+
+    /// T2 regression: when reading an error body fails mid-body, the
+    /// placeholder rendered into the API error must not carry the request
+    /// URL (Gemini-style `?key=...` query credentials).
+    #[tokio::test]
+    async fn failed_error_body_read_does_not_leak_the_query_secret() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("client connects");
+            // A bodiless GET arrives as one head; draining it once is enough
+            // before the truncated response goes back.
+            let mut buf = [0u8; 4096];
+            let _read = sock.read(&mut buf).await.expect("read request");
+            // Announce 100 bytes, send five, then close: the body read fails.
+            sock.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 100\r\nretry-after: 7\r\nconnection: close\r\n\r\nshort",
+            )
+            .await
+            .expect("write truncated response");
+            sock.shutdown().await.expect("close truncated response");
+        });
+        let client = ProxyClient::try_new().expect("client");
+        let req = raw_request(format!("http://{addr}/test?key=query-secret-value"), b"");
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_raw(reqwest::Method::GET, req),
+        )
+        .await
+        .expect("a truncated error body must complete promptly");
+        let error = sent.expect_err("a 500 is an API error");
+        match error {
+            ProviderError::Api {
+                status,
+                body,
+                headers,
+            } => {
+                assert_eq!(status, 500);
+                assert!(
+                    body.contains("failed to read error body"),
+                    "the failed read is reported in the body, got: {body}"
+                );
+                assert!(
+                    !body.contains("query-secret-value"),
+                    "the request URL must never leak into the error body, got: {body}"
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(name, value)| name == "retry-after" && value == "7"),
+                    "the error headers survive, got: {headers:?}"
+                );
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
+    }
+
+    /// T2: a reqwest error that carries a URL with a query secret renders
+    /// without the URL through the error-body failure formatting.
+    #[tokio::test]
+    async fn a_url_carrying_reqwest_error_renders_without_the_url() {
+        let error = reqwest::Client::new()
+            .get("http://127.0.0.1:1/test?key=query-secret-value")
+            .send()
+            .await
+            .expect_err("an unreachable port must fail");
+        assert!(
+            error.to_string().contains("query-secret-value"),
+            "sanity: the raw reqwest error carries the URL, got: {error}"
+        );
+        let rendered = format_error_body_read_failure(error);
+        assert!(
+            rendered.contains("failed to read error body"),
+            "the placeholder names the failure, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains("query-secret-value") && !rendered.contains("127.0.0.1:1"),
+            "the rendered error must not carry the URL, got: {rendered}"
+        );
+    }
+
+    /// A 429 carrying forty headers: thirty-nine fillers, then the
+    /// retry/rate-limit headers classification actually reads.
+    async fn many_headers_error_handler() -> impl IntoResponse {
+        let mut headers = HeaderMap::new();
+        for index in 0..39 {
+            let name =
+                axum::http::header::HeaderName::from_bytes(format!("x-filler-{index}").as_bytes())
+                    .expect("x-filler-<n> is a valid header name");
+            headers.insert(name, axum::http::HeaderValue::from_static("v"));
+        }
+        headers.insert("retry-after", axum::http::HeaderValue::from_static("7"));
+        headers.insert(
+            "anthropic-ratelimit-requests-reset",
+            axum::http::HeaderValue::from_static("2026-01-01T00:01:30Z"),
+        );
+        (StatusCode::TOO_MANY_REQUESTS, headers, "upstream error")
+    }
+
+    /// T4 regression: on a header-heavy error response, the retry-after and
+    /// rate-limit reset headers must survive the 32-header cap instead of
+    /// being dropped because they arrive after thirty-nine filler headers.
+    #[tokio::test]
+    async fn retry_headers_survive_a_header_heavy_error_response() {
+        let app = Router::new().route("/test", post(many_headers_error_handler));
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new().expect("client");
+        let error = client
+            .send(raw_request(format!("{base}/test"), b"{}"))
+            .await
+            .expect_err("a 429 is an API error");
+        match error {
+            ProviderError::Api {
+                status, headers, ..
+            } => {
+                assert_eq!(status, 429);
+                assert!(
+                    headers.len() <= 32,
+                    "the header cap still holds, got {} headers",
+                    headers.len()
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(name, value)| name == "retry-after" && value == "7"),
+                    "retry-after (the 40th header) must be kept, got: {headers:?}"
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(name, _)| name == "anthropic-ratelimit-requests-reset"),
+                    "rate-limit reset headers must be kept, got: {headers:?}"
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(name, _)| name.starts_with("x-filler-")),
+                    "remaining slots are filled with other headers, got: {headers:?}"
+                );
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
+    }
+
+    /// Every header name `rate_limit_reset_at` in
+    /// `crates/llm-proxy-engine/src/classification.rs` reads: `retry-after`
+    /// exactly, or any name containing both `ratelimit` and `reset` (the
+    /// Anthropic `anthropic-ratelimit-*-reset` and OpenAI/OpenRouter
+    /// `x-ratelimit-reset*` / `x-ratelimit-*-reset` forms).
+    const CLASSIFICATION_HEADERS: [&str; 7] = [
+        "retry-after",
+        "anthropic-ratelimit-requests-reset",
+        "anthropic-ratelimit-tokens-reset",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-requests-reset",
+        "x-ratelimit-reset",
+        "x-ratelimit-reset-tokens",
+    ];
+
+    /// A 429 carrying forty filler headers, then every header name the
+    /// engine classification reads (see the test below).
+    async fn classification_headers_error_handler() -> impl IntoResponse {
+        let mut headers = HeaderMap::new();
+        for index in 0..40 {
+            let name =
+                axum::http::header::HeaderName::from_bytes(format!("x-filler-{index}").as_bytes())
+                    .expect("x-filler-<n> is a valid header name");
+            headers.insert(name, axum::http::HeaderValue::from_static("v"));
+        }
+        for name in CLASSIFICATION_HEADERS {
+            let parsed = axum::http::header::HeaderName::from_bytes(name.as_bytes())
+                .expect("classification header names are valid");
+            headers.insert(parsed, axum::http::HeaderValue::from_static("7"));
+        }
+        (StatusCode::TOO_MANY_REQUESTS, headers, "upstream error")
+    }
+
+    /// Follow-up 5: ties `error_headers` prioritisation to the engine.
+    /// The hard-coded names are every header `rate_limit_reset_at` in
+    /// `crates/llm-proxy-engine/src/classification.rs` reads: `retry-after`
+    /// exactly, or any name containing both `ratelimit` and `reset` (the
+    /// Anthropic `anthropic-ratelimit-*-reset` and OpenAI/OpenRouter
+    /// `x-ratelimit-reset*` / `x-ratelimit-*-reset` forms). When that
+    /// file's matching rule gains a name, add it here: this test then
+    /// fails if the transport stops prioritising it.
+    #[tokio::test]
+    async fn every_classification_header_survives_a_header_heavy_error_response() {
+        let app = Router::new().route("/test", post(classification_headers_error_handler));
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new().expect("client");
+        let error = client
+            .send(raw_request(format!("{base}/test"), b"{}"))
+            .await
+            .expect_err("a 429 is an API error");
+        match error {
+            ProviderError::Api {
+                status, headers, ..
+            } => {
+                assert_eq!(status, 429);
+                assert!(
+                    headers.len() <= 32,
+                    "the header cap still holds, got {} headers",
+                    headers.len()
+                );
+                for expected in CLASSIFICATION_HEADERS {
+                    assert!(
+                        headers.iter().any(|(name, _)| name == expected),
+                        "{expected} is read by the engine classification and must \
+                         survive error_headers behind 40 filler headers, got: {headers:?}"
+                    );
+                    assert!(
+                        is_retry_advice_header(expected),
+                        "{expected} must be classified as retry advice by the transport"
+                    );
+                }
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
+    }
+
+    /// T5 regression: after the idle timeout yields its error, the stream
+    /// is terminal — polling again must return `None`, never a second
+    /// error or a late data chunk.
+    #[tokio::test]
+    async fn idle_timeout_error_is_terminal_for_the_stream() {
+        let app = Router::new().route("/test", post(stalling_handler));
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_stream_idle_timeout(Duration::from_millis(100));
+        let req = ProxyRequest {
+            url: format!("{base}/test"),
+            auth: AuthHeaders {
+                style: AuthStyle::Bearer,
+                api_key: SecretString::from("key"),
+            },
+            body: vec![],
+            stream: true,
+            extra_headers: std::collections::HashMap::new(),
+            forwarded_headers: std::collections::HashMap::new(),
+        };
+        let mut stream = client.send_stream(req).await.expect("stream opens");
+        let first = stream.next().await.expect("first chunk arrives");
+        assert!(first.is_ok(), "first chunk should be Ok: {first:?}");
+
+        let second = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the idle timeout must fire");
+        match second {
+            Some(Err(error)) => assert!(
+                error.to_string().contains("stalled"),
+                "the idle error names the stall, got: {error}"
+            ),
+            other => panic!("expected the idle-timeout error, got {other:?}"),
+        }
+
+        let third = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("a fused stream answers `None` immediately after the error");
+        assert!(
+            third.is_none(),
+            "after the timeout error the stream must be terminal, got {third:?}"
+        );
+        let fourth = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("a fused stream stays terminated");
+        assert!(
+            fourth.is_none(),
+            "the stream stays terminal, got {fourth:?}"
+        );
+    }
+
+    /// T5: `IdleTimeoutStream` reports itself terminated after the idle
+    /// error, and an inner error is terminal too — a late chunk queued
+    /// behind it is never observed.
+    #[tokio::test]
+    async fn idle_timeout_stream_is_fused_after_any_error() {
+        use futures::stream::FusedStream;
+        let pending: Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>> =
+            Box::pin(futures::stream::pending());
+        let mut stream = IdleTimeoutStream::new(pending, Duration::from_millis(10));
+        assert!(!stream.is_terminated(), "a fresh stream is not terminated");
+        let first = stream.next().await.expect("the idle error is yielded once");
+        assert!(
+            first
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("stalled")),
+            "the first outcome is the idle error, got {first:?}"
+        );
+        assert!(
+            stream.is_terminated(),
+            "the idle error terminates the stream"
+        );
+        assert!(
+            stream.next().await.is_none(),
+            "no second outcome is observable"
+        );
+        assert!(stream.next().await.is_none(), "the stream stays terminated");
+
+        let inner_error = ProviderError::Http {
+            message: "inner failure".to_owned(),
+            timeout: false,
+            redirect: false,
+        };
+        let after_error: Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>> =
+            Box::pin(futures::stream::iter(vec![
+                Err(inner_error),
+                Ok(Bytes::from_static(b"late")),
+            ]));
+        let mut stream = IdleTimeoutStream::new(after_error, Duration::from_secs(60));
+        let first = stream
+            .next()
+            .await
+            .expect("the inner error is yielded once");
+        assert!(
+            first
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("inner failure")),
+            "the first outcome is the inner error, got {first:?}"
+        );
+        assert!(
+            stream.is_terminated(),
+            "an inner error terminates the stream"
+        );
+        assert!(
+            stream.next().await.is_none(),
+            "the chunk queued behind the error must never be observed"
+        );
     }
 
     /// An upstream that accepts the request, then delays its response headers:

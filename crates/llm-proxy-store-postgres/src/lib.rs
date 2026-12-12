@@ -43,7 +43,7 @@ use async_trait::async_trait;
 use llm_proxy_core::WindowMetric;
 use llm_proxy_engine::{
     AdmissionBackend, EngineError, KeyPolicy, LeaseId, LimitWindow, MicroUsd, PolicyAdmission,
-    ReservationDemand, Settlement, WindowLoad,
+    ReservationDemand, Settlement, WindowBucket, WindowDemand, WindowLoad,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -775,6 +775,120 @@ impl PostgresAdmissionBackend {
         Ok(())
     }
 
+    /// Releases one in-flight member slot inside `tx`.
+    async fn release_member_slot(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        member: &str,
+    ) -> Result<(), EngineError> {
+        tx.execute(
+            "UPDATE admission_inflight_members \
+             SET count = GREATEST(count - 1, 0) WHERE member = $1",
+            &[&member],
+        )
+        .await
+        .map_err(|error| store_error(&error))?;
+        Ok(())
+    }
+
+    /// Releases one in-flight member-model slot inside `tx`.
+    async fn release_model_slot(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        member: &str,
+        model: &str,
+    ) -> Result<(), EngineError> {
+        tx.execute(
+            "UPDATE admission_inflight_models \
+             SET count = GREATEST(count - 1, 0) WHERE member = $1 AND model = $2",
+            &[&member, &model],
+        )
+        .await
+        .map_err(|error| store_error(&error))?;
+        Ok(())
+    }
+
+    /// Moves a lease's in-flight member slot from the old member to the
+    /// new one inside `tx`, touching the two rows in deterministic
+    /// lexicographic order: bytewise name order, which is the
+    /// COLLATE "C" order `release_expired_slot_holds` walks. Two
+    /// concurrent rekeys in opposite directions (A to B and B to A, by
+    /// different callers, so no caller lock serialises them) therefore
+    /// queue on the same first row instead of each holding the row the
+    /// other needs next. A refusal rolls the whole transaction back, so
+    /// releasing the old slot before acquiring the new one can never
+    /// strand the lease slotless. A move to the member the lease
+    /// already holds a capped slot on is a no-op: the count does not
+    /// change, so at exactly the cap it must not read as a second
+    /// slot briefly taken.
+    async fn move_member_slot(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        old: &str,
+        held: bool,
+        new: &str,
+        cap: Option<u32>,
+    ) -> Result<(), EngineError> {
+        match (cap, held) {
+            (None, false) => Ok(()),
+            (Some(cap), false) => self.acquire_member_slot(tx, new, Some(cap)).await,
+            (None, true) => self.release_member_slot(tx, old).await,
+            (Some(cap), true) => {
+                if new == old {
+                    Ok(())
+                } else if new <= old {
+                    self.acquire_member_slot(tx, new, Some(cap)).await?;
+                    self.release_member_slot(tx, old).await
+                } else {
+                    self.release_member_slot(tx, old).await?;
+                    self.acquire_member_slot(tx, new, Some(cap)).await
+                }
+            }
+        }
+    }
+
+    /// Moves a lease's in-flight model slot from the old
+    /// `(member, model)` pair to the new one inside `tx`, in the same
+    /// deterministic lexicographic order as `move_member_slot`, by
+    /// `(member, model)`. A move to the pair the lease already holds
+    /// a capped slot on is likewise a no-op.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the old and new (member, model) pairs plus the cap are one slot move"
+    )]
+    async fn move_model_slot(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        old_member: &str,
+        old_model: &str,
+        held: bool,
+        new_member: &str,
+        new_model: &str,
+        cap: Option<u32>,
+    ) -> Result<(), EngineError> {
+        match (cap, held) {
+            (None, false) => Ok(()),
+            (Some(cap), false) => {
+                self.acquire_model_slot(tx, new_member, new_model, Some(cap))
+                    .await
+            }
+            (None, true) => self.release_model_slot(tx, old_member, old_model).await,
+            (Some(cap), true) => {
+                if (new_member, new_model) == (old_member, old_model) {
+                    Ok(())
+                } else if (new_member, new_model) <= (old_member, old_model) {
+                    self.acquire_model_slot(tx, new_member, new_model, Some(cap))
+                        .await?;
+                    self.release_model_slot(tx, old_member, old_model).await
+                } else {
+                    self.release_model_slot(tx, old_member, old_model).await?;
+                    self.acquire_model_slot(tx, new_member, new_model, Some(cap))
+                        .await
+                }
+            }
+        }
+    }
+
     /// Settlement of a lease's budget-window holds: each is released into
     /// the bucket it was made in, and what the request used is charged to
     /// the bucket current at settlement, so nothing is dropped at a
@@ -896,6 +1010,156 @@ impl PostgresAdmissionBackend {
         Ok(())
     }
 
+    /// Matches the lease's window holds against `repriced` and locks
+    /// each matched bucket's counter row, in (window_name, scope,
+    /// bucket_start) order, before anything is checked or moved, so
+    /// a refusal is judged (and a move lands) against the counters
+    /// as they stand, never a concurrent purge's or settlement's.
+    async fn lock_reprice_plans(
+        tx: &tokio_postgres::Transaction<'_>,
+        caller: &str,
+        lease_id: &Uuid,
+        repriced: &[WindowDemand],
+    ) -> Result<Vec<WindowHoldReprice>, EngineError> {
+        let caller = caller.to_owned();
+        // The lease's window holds in the order every other path takes
+        // window rows: (window_name, scope, bucket_start).
+        let hold_rows = tx
+            .query(
+                "SELECT window_name, scope, bucket_start, metric, reserved \
+                 FROM admission_lease_windows WHERE lease_id = $1 \
+                 ORDER BY window_name COLLATE \"C\", scope COLLATE \"C\", \
+                          bucket_start, metric COLLATE \"C\"",
+                &[lease_id],
+            )
+            .await
+            .map_err(|error| store_error(&error))?;
+
+        // Match every hold, then lock each matched bucket's counter row
+        // in that same order before anything is checked or moved, so a
+        // refusal is judged (and a move lands) against the counters as
+        // they stand, never a concurrent purge's or settlement's.
+        let mut plans: Vec<WindowHoldReprice> = Vec::new();
+        for hold in hold_rows {
+            let window_name: String = hold.get(0);
+            let scope: String = hold.get(1);
+            let bucket_start: i64 = hold.get(2);
+            let metric: String = hold.get(3);
+            let old_reserved: i64 = hold.get(4);
+            let Some(entry) = repriced
+                .iter()
+                .find(|entry| {
+                    entry.window.to_string() == window_name
+                        && entry.scope.as_ref() == scope
+                        && entry.metric.to_string() == metric
+                })
+                .cloned()
+            else {
+                continue;
+            };
+            if entry.reserved == u64::try_from(old_reserved.max(0)).unwrap_or(0) {
+                continue;
+            }
+            let counters = tx
+                .query_opt(
+                    "SELECT tokens, spent_usd, reserved_usd, requests, bucket_end \
+                     FROM admission_windows \
+                     WHERE caller = $1 AND window_name = $2 AND scope = $3 \
+                       AND bucket_start = $4 FOR UPDATE",
+                    &[&caller, &window_name, &scope, &bucket_start],
+                )
+                .await
+                .map_err(|error| store_error(&error))?
+                .map(|row| WindowRow {
+                    tokens: row.get(0),
+                    spent_usd: row.get(1),
+                    reserved_usd: row.get(2),
+                    requests: row.get(3),
+                    bucket_end: row.get(4),
+                });
+            plans.push(WindowHoldReprice {
+                window_name,
+                scope,
+                bucket_start,
+                metric,
+                old_reserved,
+                entry,
+                counters,
+            });
+        }
+
+        Ok(plans)
+    }
+
+    /// Moves one matched hold to its new amount inside `tx`: the bucket
+    /// counter by the same release-and-retake clamping settlement uses,
+    /// and the lease's stored row, so settlement and the purge release
+    /// exactly the new amount. A requests hold has no counter to move
+    /// (its count was final at admission), matching the in-memory
+    /// backend.
+    async fn move_repriced_hold(
+        tx: &tokio_postgres::Transaction<'_>,
+        caller: &str,
+        lease_id: &Uuid,
+        plan: &WindowHoldReprice,
+    ) -> Result<(), EngineError> {
+        let new_reserved = i64::try_from(plan.entry.reserved).unwrap_or(i64::MAX);
+        match plan.metric.as_str() {
+            METRIC_TOKENS => {
+                tx.execute(
+                    "UPDATE admission_windows \
+                     SET tokens = GREATEST(tokens - $1, 0) + $2 \
+                     WHERE caller = $3 AND window_name = $4 AND scope = $5 \
+                       AND bucket_start = $6",
+                    &[
+                        &plan.old_reserved,
+                        &new_reserved,
+                        &caller,
+                        &plan.window_name,
+                        &plan.scope,
+                        &plan.bucket_start,
+                    ],
+                )
+                .await
+                .map_err(|error| store_error(&error))?;
+            }
+            METRIC_COST => {
+                tx.execute(
+                    "UPDATE admission_windows \
+                     SET reserved_usd = GREATEST(reserved_usd - $1, 0) + $2 \
+                     WHERE caller = $3 AND window_name = $4 AND scope = $5 \
+                       AND bucket_start = $6",
+                    &[
+                        &plan.old_reserved,
+                        &new_reserved,
+                        &caller,
+                        &plan.window_name,
+                        &plan.scope,
+                        &plan.bucket_start,
+                    ],
+                )
+                .await
+                .map_err(|error| store_error(&error))?;
+            }
+            _ => {}
+        }
+        tx.execute(
+            "UPDATE admission_lease_windows SET reserved = $1 \
+             WHERE lease_id = $2 AND window_name = $3 AND scope = $4 \
+               AND bucket_start = $5 AND metric = $6",
+            &[
+                &new_reserved,
+                lease_id,
+                &plan.window_name,
+                &plan.scope,
+                &plan.bucket_start,
+                &plan.metric,
+            ],
+        )
+        .await
+        .map_err(|error| store_error(&error))?;
+        Ok(())
+    }
     /// Inserts the lease row for an admission that passed every check;
     /// the purge drops it after the TTL even if the owning replica
     /// crashes mid-request.
@@ -907,6 +1171,17 @@ impl PostgresAdmissionBackend {
         day: &PgDate,
     ) -> Result<LeaseId, EngineError> {
         let id = Uuid::new_v4();
+        // Only a key with a tpm limit at reserve time had its estimate
+        // added to the minute's token counter (check_windows), and only
+        // that estimate may be released from it at settle or purge:
+        // storing the untracked estimate would let this lease's settle
+        // subtract tokens it never added, eating another same-minute
+        // lease's reservation. Mirrors the Redis store, which zeroes
+        // reserved_tokens unless the demand carried a tpm limit.
+        let lease_reserved_tokens: i64 = match demand.tpm {
+            Some(_) => i64::try_from(demand.reserved_tokens).unwrap_or(0),
+            None => 0,
+        };
         // Only the daily budget reserves against the day's row; a cost
         // window's estimate is held in its own bucket.
         let day_reserved_usd: i64 = match demand.budget_usd_per_day {
@@ -925,7 +1200,7 @@ impl PostgresAdmissionBackend {
                 &demand.model,
                 &minute,
                 day,
-                &(i64::try_from(demand.reserved_tokens).unwrap_or(0)),
+                &lease_reserved_tokens,
                 &day_reserved_usd,
                 &demand.member_cap.is_some(),
                 &demand.model_cap.is_some(),
@@ -966,6 +1241,111 @@ impl PostgresAdmissionBackend {
     }
 }
 
+/// One `admission_windows` counter row, as locked for a re-price.
+#[derive(Clone, Copy)]
+struct WindowRow {
+    tokens: i64,
+    spent_usd: i64,
+    reserved_usd: i64,
+    requests: i64,
+    bucket_end: i64,
+}
+
+/// One lease window hold matched by a re-pricing entry, with the
+/// counter row it was locked under (`None` when the bucket's row is
+/// already gone, as the in-memory backend treats a rolled-over bucket).
+struct WindowHoldReprice {
+    window_name: String,
+    scope: String,
+    bucket_start: i64,
+    metric: String,
+    old_reserved: i64,
+    entry: WindowDemand,
+    counters: Option<WindowRow>,
+}
+
+impl WindowHoldReprice {
+    /// The bucket the hold was taken in: its row's end when the row is
+    /// there, otherwise the end its window computes from its start.
+    fn bucket(&self) -> WindowBucket {
+        match self.counters {
+            Some(row) => WindowBucket {
+                start: self.bucket_start,
+                end: row.bucket_end,
+            },
+            None => self
+                .entry
+                .window
+                .bucket_containing(self.bucket_start)
+                .unwrap_or(WindowBucket {
+                    start: self.bucket_start,
+                    end: self.bucket_start,
+                }),
+        }
+    }
+
+    /// The refusal of a growth that would take this window past the
+    /// repricing entry's cap, in the shape `admit` returns for the
+    /// window: spent plus held, less the hold being replaced, plus the
+    /// new amount, clamped at zero, against the cap. A shrink (or a
+    /// hold no counter backs) never refuses.
+    fn growth_refusal(&self, now: i64) -> Option<EngineError> {
+        fn clamped(value: i64) -> u64 {
+            u64::try_from(value.max(0)).unwrap_or(0)
+        }
+        let counters = self.counters?;
+        let old = clamped(self.old_reserved);
+        if self.entry.reserved <= old {
+            return None;
+        }
+        let (projected, adjusted) = match self.metric.as_str() {
+            METRIC_TOKENS => {
+                // The tokens column carries used and held in one
+                // counter, so the adjusted load reports what remains
+                // once this hold is taken out of it.
+                let total = clamped(counters.tokens);
+                (
+                    total
+                        .saturating_sub(old)
+                        .saturating_add(self.entry.reserved),
+                    WindowLoad {
+                        used: total.saturating_sub(old),
+                        reserved: 0,
+                    },
+                )
+            }
+            METRIC_COST => {
+                let spent = clamped(counters.spent_usd);
+                let held = clamped(counters.reserved_usd);
+                (
+                    spent
+                        .saturating_add(held)
+                        .saturating_sub(old)
+                        .saturating_add(self.entry.reserved),
+                    WindowLoad {
+                        used: spent,
+                        reserved: held.saturating_sub(old),
+                    },
+                )
+            }
+            "requests" => {
+                let total = clamped(counters.requests);
+                (
+                    total
+                        .saturating_sub(old)
+                        .saturating_add(self.entry.reserved),
+                    WindowLoad {
+                        used: total.saturating_sub(old),
+                        reserved: 0,
+                    },
+                )
+            }
+            _ => return None,
+        };
+        (projected > self.entry.max).then(|| self.entry.exhausted(self.bucket(), now, adjusted))
+    }
+}
+
 #[derive(Default)]
 struct WindowDelta {
     release_tokens: i64,
@@ -978,6 +1358,9 @@ struct WindowDelta {
 /// Folds a lease's window holds and the settlement's charges into one delta
 /// per `(window_name, scope, bucket_start)` row: a hold's release lands in
 /// the bucket it was made in, a charge in the bucket current at settlement.
+/// When that bucket cannot be placed, the charge is dropped but the hold
+/// is still released into its own bucket: the caller has already deleted
+/// the lease rows, so leaving the release to the purge would never happen.
 /// The map's key order is the order its rows are written in.
 fn collect_window_deltas(
     lease: &LeaseId,
@@ -995,22 +1378,22 @@ fn collect_window_deltas(
             hold.get(4),
         );
         let placed = LimitWindow::from_name(&name).and_then(|window| window.bucket_containing(now));
-        let Some(bucket) = placed else {
+        if placed.is_none() {
             tracing::warn!(
                 window = %name,
                 lease = lease.as_str(),
                 "admission settle: the hold's window or the bucket current now cannot be \
-                 placed on the calendar; the hold stays until the purge releases it"
+                 placed on the calendar; the hold is released into the bucket it was taken \
+                 in and the usage is not charged to its window"
             );
-            continue;
-        };
+        }
         match metric.as_str() {
             METRIC_TOKENS => {
                 let release = deltas
                     .entry((name.clone(), scope.clone(), made))
                     .or_default();
                 release.release_tokens = release.release_tokens.saturating_add(reserved);
-                if let Some(tokens) = settlement.usage_tokens {
+                if let (Some(tokens), Some(bucket)) = (settlement.usage_tokens, placed) {
                     let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
                     let charge = deltas.entry((name, scope, bucket.start)).or_default();
                     charge.add_tokens = charge.add_tokens.saturating_add(tokens);
@@ -1022,7 +1405,7 @@ fn collect_window_deltas(
                     .entry((name.clone(), scope.clone(), made))
                     .or_default();
                 release.release_usd = release.release_usd.saturating_add(reserved);
-                if let Some(charged) = settlement.charged_usd {
+                if let (Some(charged), Some(bucket)) = (settlement.charged_usd, placed) {
                     let charge = deltas.entry((name, scope, bucket.start)).or_default();
                     charge.add_usd = charge.add_usd.saturating_add(charged);
                     charge.bucket_end = Some(bucket.end);
@@ -1420,27 +1803,23 @@ impl AdmissionBackend for PostgresAdmissionBackend {
             .await?;
         }
 
-        self.acquire_member_slot(&tx, member, member_cap).await?;
-        self.acquire_model_slot(&tx, member, model, model_cap)
+        // Move the in-flight slots member-table first, then model-table -
+        // the order admit and settle take - and inside each table in
+        // deterministic lexicographic order (move_member_slot /
+        // move_model_slot), so concurrent cross-caller rekeys in opposite
+        // directions queue instead of deadlocking AB-BA.
+        self.move_member_slot(&tx, &old_member, held_member_slot, member, member_cap)
             .await?;
-        if held_member_slot {
-            tx.execute(
-                "UPDATE admission_inflight_members \
-                 SET count = GREATEST(count - 1, 0) WHERE member = $1",
-                &[&old_member],
-            )
-            .await
-            .map_err(|error| store_error(&error))?;
-        }
-        if held_model_slot {
-            tx.execute(
-                "UPDATE admission_inflight_models \
-                 SET count = GREATEST(count - 1, 0) WHERE member = $1 AND model = $2",
-                &[&old_member, &old_model],
-            )
-            .await
-            .map_err(|error| store_error(&error))?;
-        }
+        self.move_model_slot(
+            &tx,
+            &old_member,
+            &old_model,
+            held_model_slot,
+            member,
+            model,
+            model_cap,
+        )
+        .await?;
         tx.execute(
             "UPDATE admission_leases SET member = $1, model = $2, \
              holds_member_slot = $3, holds_model_slot = $4, reserved_usd = $5 WHERE id = $6",
@@ -1455,6 +1834,66 @@ impl AdmissionBackend for PostgresAdmissionBackend {
         )
         .await
         .map_err(|error| store_error(&error))?;
+        tx.commit().await.map_err(|error| store_error(&error))?;
+        Ok(())
+    }
+
+    async fn rekey_windows(
+        &self,
+        lease: &LeaseId,
+        repriced: &[WindowDemand],
+    ) -> Result<(), EngineError> {
+        let id = parse_lease_id(lease).map_err(|error| EngineError::Internal(error.to_string()))?;
+        let mut conn = self
+            .store
+            .connection()
+            .await
+            .map_err(|error| postgres_store_error(&error))?;
+        let tx = conn
+            .transaction()
+            .await
+            .map_err(|error| store_error(&error))?;
+        let row = tx
+            .query_opt(
+                "SELECT caller FROM admission_leases WHERE id = $1 FOR UPDATE",
+                &[&id],
+            )
+            .await
+            .map_err(|error| store_error(&error))?;
+        let Some(row) = row else {
+            tracing::warn!(
+                lease = lease.as_str(),
+                "admission rekey_windows for an unknown or purged lease; ignoring"
+            );
+            tx.rollback().await.map_err(|error| store_error(&error))?;
+            return Ok(());
+        };
+        let caller: String = row.get(0);
+        // Take the caller lock before any window row, as rekey and the
+        // settlement write do, so same-caller transactions queue here
+        // instead of interleaving counter checks and moves.
+        caller_xact_lock(&tx, &caller)
+            .await
+            .map_err(|error| store_error(&error))?;
+
+        let plans = Self::lock_reprice_plans(&tx, &caller, &id, repriced).await?;
+
+        // Check every growth before any counter moves, so a refusal
+        // leaves every hold (and therefore every later settlement and
+        // purge release) unchanged. Returning the refusal rolls the
+        // transaction back, dropping the counter locks taken above.
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        for plan in &plans {
+            if let Some(error) = plan.growth_refusal(now) {
+                return Err(error);
+            }
+        }
+
+        // Move every matched hold to its new amount (the counter
+        // and the lease's stored row; see move_repriced_hold).
+        for plan in &plans {
+            Self::move_repriced_hold(&tx, &caller, &id, plan).await?;
+        }
         tx.commit().await.map_err(|error| store_error(&error))?;
         Ok(())
     }

@@ -1309,7 +1309,11 @@ impl Guard for RefuseEverything {
         ))
     }
 
-    async fn inspect_event(&self, _event: &CoreEvent) -> Result<GuardDecision, EngineError> {
+    async fn inspect_event(
+        &self,
+        _stream: llm_proxy_engine::StreamId,
+        _event: &CoreEvent,
+    ) -> Result<GuardDecision, EngineError> {
         Ok(GuardDecision::Reject(
             "refused by the test guard".to_owned(),
         ))

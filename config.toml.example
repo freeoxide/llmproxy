@@ -164,6 +164,15 @@ margin_tokens = 512
 # native = "native"
 # The route's body limit and timeout are [server.endpoint_families.native],
 # as for any endpoint family.
+#
+# Per-family settings live in [server.endpoint_families.<family>]:
+# [server.endpoint_families.files]
+# max_body_bytes = 33554432
+# request_timeout = "300s"
+# Cap on the upstream response body this family buffers (file, audio and
+# image answers may legitimately exceed the 64 MiB default). Omit the key
+# for the default; 0 means unlimited.
+# max_response_body_bytes = 268435456
 
 # Client authentication for proxy routes.
 #

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use llm_proxy_protocol::core::{StopReason, UsageProvenance};
 use rusqlite::Connection;
+use std::sync::mpsc;
 use time::OffsetDateTime;
-use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::watch;
 
 use crate::{EventBus, ProxyEvent};
@@ -591,56 +591,134 @@ fn run_op(conn: &mut Connection, op: WriterOp) -> Result<u64, StorageError> {
     }
 }
 
-async fn exec_on_conn(
+/// Test seam for the writer-panic tests: when armed for a ledger
+/// path, writer operations on that path panic inside the caught
+/// region exactly like a real `run_op` panic, and (when so armed) the
+/// reopen after the panic fails so the writer stops. Armed per path
+/// (several tests may arm at once, in parallel) so tests on other
+/// ledgers never see it and one test disarming cannot clear another
+/// test's arm.
+#[cfg(test)]
+static TEST_WRITER_FAILURES: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn arm_test_writer_failure(path: &Path, fail_reopen: bool) {
+    let mut armed = TEST_WRITER_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    armed.retain(|(armed_path, _)| armed_path.as_path() != path);
+    armed.push((path.to_path_buf(), fail_reopen));
+}
+
+#[cfg(test)]
+fn disarm_test_writer_failure(path: &Path) {
+    TEST_WRITER_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(armed_path, _)| armed_path.as_path() != path);
+}
+
+#[cfg(test)]
+fn test_writer_must_panic(path: &Path) -> bool {
+    TEST_WRITER_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|(armed_path, _)| armed_path.as_path() == path)
+}
+
+#[cfg(not(test))]
+fn maybe_inject_writer_panic(_path: &Path) {}
+
+#[cfg(test)]
+fn maybe_inject_writer_panic(path: &Path) {
+    if test_writer_must_panic(path) {
+        panic!("injected writer panic (test seam)");
+    }
+}
+
+#[cfg(not(test))]
+fn test_reopen_must_fail(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(test)]
+fn test_reopen_must_fail(path: &Path) -> bool {
+    TEST_WRITER_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|(armed_path, fail_reopen)| armed_path.as_path() == path && *fail_reopen)
+}
+/// Runs one writer operation on the writer thread's connection. A panic
+/// in the operation abandons that connection and reopens the ledger, the
+/// same recovery the previous spawn_blocking writer had when its task
+/// panicked. The reopened connection comes back with an `Err` (never a
+/// fake success) so the caller counts the batch the panic held as
+/// dropped; a reopen that fails returns `None` and the caller likewise
+/// counts what it held before the writer stops.
+fn exec_on_conn(
     path: &Path,
-    conn: Connection,
+    mut conn: Connection,
     op: WriterOp,
 ) -> Option<(Connection, Result<u64, StorageError>)> {
-    let path = path.to_path_buf();
-    let joined = tokio::task::spawn_blocking(move || {
-        let mut conn = conn;
-        let result = run_op(&mut conn, op);
-        (conn, result)
-    })
-    .await;
-    match joined {
-        Ok((conn, result)) => Some((conn, result)),
-        Err(join_error) => {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        maybe_inject_writer_panic(path);
+        run_op(&mut conn, op)
+    })) {
+        Ok(result) => Some((conn, result)),
+        Err(_panic) => {
             tracing::error!(
-                error = %join_error,
+                path = %path.display(),
                 "usage-ledger writer panicked; reopening the database"
             );
-            let reopen_path = path.clone();
-            let reopened = tokio::task::spawn_blocking(move || open_connection(&reopen_path)).await;
-            match reopened {
-                Ok(Ok(conn)) => Some((conn, Ok(0))),
-                Ok(Err(error)) => {
-                    tracing::error!(
-                        error = %error,
-                        path = %path.display(),
-                        "failed to reopen usage ledger; writer stopping"
-                    );
-                    None
-                }
-                Err(join_error) => {
-                    tracing::error!(
-                        error = %join_error,
-                        "reopening the usage ledger panicked; writer stopping"
-                    );
-                    None
+            if test_reopen_must_fail(path) {
+                tracing::error!(
+                    path = %path.display(),
+                    "reopening the usage ledger failed (test seam); writer stopping"
+                );
+                None
+            } else {
+                match open_connection(path) {
+                    Ok(conn) => Some((
+                        conn,
+                        Err(StorageError::Task(
+                            "usage-ledger writer panicked; the batch it held was lost".to_owned(),
+                        )),
+                    )),
+                    Err(error) => {
+                        tracing::error!(
+                            error = %error,
+                            path = %path.display(),
+                            "failed to reopen usage ledger; writer stopping"
+                        );
+                        None
+                    }
                 }
             }
         }
     }
 }
+type DoneFlag = Arc<(Mutex<bool>, Condvar, Arc<tokio::sync::Notify>)>;
 
-type DoneFlag = Arc<(Mutex<bool>, Condvar)>;
+fn new_done_flag() -> DoneFlag {
+    Arc::new((
+        Mutex::new(false),
+        Condvar::new(),
+        Arc::new(tokio::sync::Notify::new()),
+    ))
+}
 
 fn signal_done(done: &DoneFlag) {
     let mut guard = done.0.lock().unwrap_or_else(|e| e.into_inner());
     *guard = true;
     drop(guard);
     done.1.notify_all();
+    done.2.notify_waiters();
+}
+
+fn done_is_set(done: &DoneFlag) -> bool {
+    *done.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Shared writer-side state handed to [`writer_task`].
@@ -649,122 +727,195 @@ struct WriterState {
     done: DoneFlag,
 }
 
-async fn writer_task(
-    path: PathBuf,
+/// Adds `events` to the dropped counter and returns the new total.
+fn count_dropped(dropped: &AtomicU64, events: usize) -> u64 {
+    let count = u64::try_from(events).unwrap_or(u64::MAX);
+    dropped.fetch_add(count, Ordering::Relaxed) + count
+}
+
+/// Writes one batch on the writer thread's connection, counting a failed
+/// batch as dropped. Returns the connection for the next operation, or
+/// nothing when the ledger could not be reopened (the writer stops).
+fn write_batch(
+    path: &Path,
     conn: Connection,
-    mut rx: mpsc::Receiver<ProxyEvent>,
+    batch: Vec<ProxyEvent>,
+    dropped: &AtomicU64,
+    failure: &str,
+) -> Option<Connection> {
+    let batch_len = batch.len();
+    match exec_on_conn(path, conn, WriterOp::Write { events: batch }) {
+        Some((conn, Ok(_))) => Some(conn),
+        Some((conn, Err(error))) => {
+            let lost = count_dropped(dropped, batch_len);
+            tracing::error!(
+                error = %error,
+                events = batch_len,
+                dropped_total = lost,
+                "{failure}"
+            );
+            Some(conn)
+        }
+        None => {
+            let lost = count_dropped(dropped, batch_len);
+            tracing::error!(
+                events = batch_len,
+                dropped_total = lost,
+                "{failure}; the writer stopped"
+            );
+            None
+        }
+    }
+}
+
+/// One retention pass on the writer thread's connection.
+fn prune_once(path: &Path, conn: Connection, retention: &RetentionPolicy) -> Option<Connection> {
+    match exec_on_conn(path, conn, WriterOp::Prune { policy: *retention }) {
+        Some((conn, Ok(rows))) => {
+            if rows > 0 {
+                tracing::info!(rows, "pruned usage-ledger rows past retention bounds");
+            }
+            Some(conn)
+        }
+        Some((conn, Err(error))) => {
+            tracing::error!(error = %error, "usage-ledger retention pass failed");
+            Some(conn)
+        }
+        None => None,
+    }
+}
+
+/// Tops a batch up to the write-batch cap from whatever is already queued.
+fn fill_batch(rx: &mpsc::Receiver<ProxyEvent>, batch: &mut Vec<ProxyEvent>) {
+    while batch.len() < WRITE_BATCH_MAX {
+        match rx.try_recv() {
+            Ok(event) => batch.push(event),
+            Err(_) => break,
+        }
+    }
+}
+
+/// The ledger writer, on its own OS thread: batches events off the
+/// channel and writes them with blocking SQLite calls. A dedicated thread
+/// (rather than a Tokio task) is what makes the synchronous close safe on
+/// any calling thread — including a current-thread runtime thread, which
+/// could never run a task writer to completion. The loop wakes at least
+/// every 100ms to notice the shutdown signal and the prune deadline.
+fn writer_task(
+    path: &Path,
+    conn: Connection,
+    rx: &mpsc::Receiver<ProxyEvent>,
     mut shutdown: watch::Receiver<bool>,
     retention: RetentionPolicy,
     state: WriterState,
 ) {
     let WriterState { dropped, done } = state;
     let pruning = retention.is_bounded();
-    let mut prune = tokio::time::interval(retention.prune_every.max(Duration::from_secs(1)));
-    prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let prune_interval = retention.prune_every.max(Duration::from_secs(1));
+    // The first pass runs on the first iteration: a restart prunes whatever
+    // accumulated past retention instead of waiting out `prune_every`.
+    let mut next_prune = Instant::now();
     let mut conn_slot = Some(conn);
-    let mut buf: Vec<ProxyEvent> = Vec::with_capacity(WRITE_BATCH_MAX);
 
-    loop {
+    'main: loop {
         if *shutdown.borrow_and_update() {
             break;
         }
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
-            received = rx.recv_many(&mut buf, WRITE_BATCH_MAX) => {
-                if received == 0 {
-                    break;
-                }
-                let Some(conn) = conn_slot.take() else { break };
-                let events = std::mem::take(&mut buf);
-                let batch_len = events.len();
-                match exec_on_conn(&path, conn, WriterOp::Write { events }).await {
-                    Some((c, result)) => {
-                        conn_slot = Some(c);
-                        if let Err(error) = result {
-                            let lost = dropped.fetch_add(
-                                u64::try_from(batch_len).unwrap_or(u64::MAX),
-                                Ordering::Relaxed,
-                            ) + u64::try_from(batch_len).unwrap_or(u64::MAX);
-                            tracing::error!(
-                                error = %error,
-                                events = batch_len,
-                                dropped_total = lost,
-                                "usage-ledger batch write failed; batch events lost"
-                            );
-                        }
-                    }
-                    None => break,
-                }
-            }
-            _ = prune.tick(), if pruning => {
-                if let Some(conn) = conn_slot.take() {
-                    match exec_on_conn(
-                        &path,
-                        conn,
-                        WriterOp::Prune { policy: retention },
-                    )
-                    .await
-                    {
-                        Some((c, result)) => {
-                            conn_slot = Some(c);
-                            match result {
-                                Ok(rows) if rows > 0 => tracing::info!(
-                                    rows,
-                                    "pruned usage-ledger rows past retention bounds"
-                                ),
-                                Ok(_) => {}
-                                Err(error) => tracing::error!(
-                                    error = %error,
-                                    "usage-ledger retention pass failed"
-                                ),
-                            }
-                        }
-                        None => break,
-                    }
+        // Check the prune deadline on EVERY iteration, not only when the
+        // channel goes idle: steady traffic (an event landing well inside
+        // every recv timeout) must not starve retention.
+        if pruning && Instant::now() >= next_prune {
+            next_prune = Instant::now() + prune_interval;
+            if let Some(conn) = conn_slot.take() {
+                match prune_once(path, conn, &retention) {
+                    Some(c) => conn_slot = Some(c),
+                    None => break 'main,
                 }
             }
         }
-    }
-
-    while let Ok(event) = rx.try_recv() {
-        buf.push(event);
-    }
-    if !buf.is_empty() {
-        if let Some(conn) = conn_slot.take() {
-            let batch_len = buf.len();
-            match exec_on_conn(&path, conn, WriterOp::Write { events: buf }).await {
-                Some((_conn, Ok(_))) => {}
-                Some((_conn, Err(error))) => {
-                    let lost = dropped.fetch_add(
-                        u64::try_from(batch_len).unwrap_or(u64::MAX),
-                        Ordering::Relaxed,
-                    ) + u64::try_from(batch_len).unwrap_or(u64::MAX);
+        let wait = if pruning {
+            next_prune
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100))
+        } else {
+            Duration::from_millis(100)
+        };
+        match rx.recv_timeout(wait) {
+            Ok(first) => {
+                let mut batch = Vec::with_capacity(WRITE_BATCH_MAX);
+                batch.push(first);
+                fill_batch(rx, &mut batch);
+                let Some(conn) = conn_slot.take() else {
+                    let lost = count_dropped(&dropped, batch.len());
                     tracing::error!(
-                        error = %error,
-                        events = batch_len,
+                        events = batch.len(),
                         dropped_total = lost,
-                        "usage-ledger final drain failed; batch events lost"
+                        "usage-ledger writer lost its connection; batch events lost"
                     );
+                    break 'main;
+                };
+                match write_batch(
+                    path,
+                    conn,
+                    batch,
+                    &dropped,
+                    "usage-ledger batch write failed; batch events lost",
+                ) {
+                    Some(c) => conn_slot = Some(c),
+                    None => break 'main,
                 }
-                None => {}
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
+    while let Some(conn) = conn_slot.take() {
+        let mut batch = Vec::with_capacity(WRITE_BATCH_MAX);
+        fill_batch(rx, &mut batch);
+        if batch.is_empty() {
+            break;
+        }
+        match write_batch(
+            path,
+            conn,
+            batch,
+            &dropped,
+            "usage-ledger final drain failed; batch events lost",
+        ) {
+            Some(c) => conn_slot = Some(c),
+            None => break,
+        }
+    }
+
+    // Anything still queued when the writer stops without a usable
+    // connection (a reopen failure above) never reached the ledger:
+    // count it as dropped instead of letting the receiver drop it
+    // silently when this thread returns.
+    let mut stranded = 0_usize;
+    while rx.try_recv().is_ok() {
+        stranded += 1;
+    }
+    if stranded > 0 {
+        let lost = count_dropped(&dropped, stranded);
+        tracing::error!(
+            events = stranded,
+            dropped_total = lost,
+            "usage-ledger writer stopped with events still queued; queued events lost"
+        );
+    }
     signal_done(&done);
 }
 
 /// SQLite-backed [`EventBus`]: persists every event to one `requests` ledger.
 /// `emit` never blocks — a full channel drops the event and increments
-/// [`SqliteEventBus::dropped_events`]. Open inside a tokio runtime.
+/// [`SqliteEventBus::dropped_events`]. The writer runs on a dedicated
+/// thread, so no Tokio runtime is needed to open the bus, and the
+/// synchronous `close` is safe to call from any thread; async callers
+/// should prefer [`SqliteEventBus::close_async`].
 #[derive(Debug)]
 pub struct SqliteEventBus {
-    tx: Sender<ProxyEvent>,
+    tx: mpsc::SyncSender<ProxyEvent>,
     shutdown_tx: Mutex<watch::Sender<bool>>,
     done: DoneFlag,
     /// Events lost before reaching the ledger: dropped by a full channel in
@@ -775,9 +926,9 @@ pub struct SqliteEventBus {
 }
 
 impl SqliteEventBus {
-    /// Open (or create) the ledger at `path` and start its writer task (parent
-    /// directories, WAL mode, and schema created as needed). Blocking
-    /// filesystem work: call at startup, not on the hot path.
+    /// Open (or create) the ledger at `path` and start its writer thread
+    /// (parent directories, WAL mode, and schema created as needed).
+    /// Blocking filesystem work: call at startup, not on the hot path.
     pub fn open(path: impl AsRef<Path>, retention: RetentionPolicy) -> Result<Self, StorageError> {
         Self::open_with_capacity(path, retention, DEFAULT_CHANNEL_CAPACITY)
     }
@@ -790,21 +941,33 @@ impl SqliteEventBus {
         let path = path.as_ref();
         ensure_parent_dir(path)?;
         let conn = open_connection(path)?;
-        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let done: DoneFlag = Arc::new((Mutex::new(false), Condvar::new()));
+        let done = new_done_flag();
         let dropped = Arc::new(AtomicU64::new(0));
-        tokio::spawn(writer_task(
-            path.to_path_buf(),
-            conn,
-            rx,
-            shutdown_rx,
-            retention,
-            WriterState {
-                dropped: Arc::clone(&dropped),
-                done: Arc::clone(&done),
-            },
-        ));
+        // Detached on purpose: completion is signalled through `done`,
+        // which `close`/`close_async` wait on; nobody joins this thread.
+        let writer_path = path.to_path_buf();
+        let writer_dropped = Arc::clone(&dropped);
+        let writer_done = Arc::clone(&done);
+        std::thread::Builder::new()
+            .name("llm-proxy-ledger-writer".to_owned())
+            .spawn(move || {
+                writer_task(
+                    &writer_path,
+                    conn,
+                    &rx,
+                    shutdown_rx,
+                    retention,
+                    WriterState {
+                        dropped: writer_dropped,
+                        done: writer_done,
+                    },
+                )
+            })
+            .map_err(|source| {
+                StorageError::Task(format!("spawning the usage-ledger writer thread: {source}"))
+            })?;
         Ok(Self {
             tx,
             shutdown_tx: Mutex::new(shutdown_tx),
@@ -816,13 +979,13 @@ impl SqliteEventBus {
 
     #[cfg(test)]
     fn unconnected(capacity: usize) -> Self {
-        let (tx, rx) = mpsc::channel(capacity.max(1));
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         Box::leak(Box::new(rx));
         Self {
             tx,
             shutdown_tx: Mutex::new(shutdown_tx),
-            done: Arc::new((Mutex::new(false), Condvar::new())),
+            done: new_done_flag(),
             dropped: Arc::new(AtomicU64::new(0)),
             path: PathBuf::new(),
         }
@@ -839,20 +1002,66 @@ impl SqliteEventBus {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Signals the writer to drain and exit. A poisoned lock still guards
+    /// a usable sender, and this is the only path that signals the writer:
+    /// skipping it on poison would leave the writer running until the
+    /// drain wait times out.
+    fn signal_shutdown(&self) {
+        let shutdown_tx = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner());
+        if shutdown_tx.send(true).is_err() {
+            tracing::debug!("usage-ledger writer had already exited");
+        }
+    }
+
+    /// Signals the writer and awaits its exit without blocking the
+    /// calling thread, bounded by the same drain timeout as the
+    /// synchronous `close` (10s) and with the same semantics: everything
+    /// queued is flushed before this returns, a bus whose writer already
+    /// exited returns at once, and a timeout warns that queued events
+    /// may not be flushed. The async counterpart of `close` — prefer it
+    /// from async code.
+    pub async fn close_async(&self) {
+        self.signal_shutdown();
+        let done = Arc::clone(&self.done);
+        let waited = tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, async move {
+            loop {
+                if done_is_set(&done) {
+                    return;
+                }
+                let notified = done.2.notified();
+                tokio::pin!(notified);
+                // Registered now: a signal landing before the re-check
+                // below is either seen there or wakes the notified future.
+                notified.as_mut().enable();
+                if done_is_set(&done) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+        if waited.is_err() {
+            tracing::warn!(
+                timeout_secs = CLOSE_DRAIN_TIMEOUT.as_secs(),
+                "usage-ledger close timed out; queued events may not be flushed"
+            );
+        }
+    }
 }
 
 impl EventBus for SqliteEventBus {
     fn emit(&self, event: &ProxyEvent) {
         match self.tx.try_send(event.clone()) {
             Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            Err(mpsc::TrySendError::Full(_)) => {
                 let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 tracing::warn!(
                     dropped,
                     "usage-ledger channel full; event dropped (never backpressure a response)"
                 );
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            Err(mpsc::TrySendError::Disconnected(_)) => {
                 let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 tracing::warn!(dropped, "usage-ledger writer is gone; event dropped");
             }
@@ -860,14 +1069,12 @@ impl EventBus for SqliteEventBus {
     }
 
     fn close(&self) {
-        // A poisoned lock still guards a usable sender, and this is the only
-        // path that signals the writer: skipping it on poison would leave the
-        // writer running until the drain wait below times out.
-        let shutdown_tx = self.shutdown_tx.lock().unwrap_or_else(|e| e.into_inner());
-        if shutdown_tx.send(true).is_err() {
-            tracing::debug!("usage-ledger writer had already exited");
-        }
-        drop(shutdown_tx);
+        // The writer runs on its own thread, so blocking here is safe on
+        // any calling thread — a Tokio worker or a current-thread runtime
+        // thread alike: the writer never waits on this thread to progress.
+        // Async callers should still prefer `close_async`, which parks no
+        // thread at all.
+        self.signal_shutdown();
         let deadline = Instant::now() + CLOSE_DRAIN_TIMEOUT;
         let mut guard = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
         while !*guard {
@@ -890,6 +1097,12 @@ impl EventBus for SqliteEventBus {
             }
         }
     }
+
+    fn close_async<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(self.close_async())
+    }
 }
 
 #[cfg(test)]
@@ -901,6 +1114,13 @@ mod tests {
 
     const RECEIVED_MS: i64 = 1_700_000_000_000;
     const COMPLETED_MS: i64 = 1_700_000_004_000;
+
+    async fn tick_forever(ticks: Arc<AtomicU64>) {
+        loop {
+            ticks.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
 
     fn unbounded() -> RetentionPolicy {
         RetentionPolicy {
@@ -2069,6 +2289,90 @@ CREATE TABLE IF NOT EXISTS requests (
         assert_eq!(bus.dropped_events(), 0);
     }
 
+    /// `close()` called directly on a current-thread runtime thread must
+    /// flush promptly: the writer must not depend on the caller's thread
+    /// (the old task writer starved here for the full drain timeout and
+    /// lost the queued events).
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_called_directly_on_a_current_thread_runtime_flushes_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(&db, unbounded()).expect("open ledger");
+        for i in 0..25 {
+            bus.emit(&received_event(&format!("ct{i}"), "laptop"));
+        }
+        let started = Instant::now();
+        bus.close();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "close on a current-thread runtime must not burn the drain timeout, took {elapsed:?}"
+        );
+        let conn = reader(&db);
+        assert_eq!(
+            scalar(&conn, "SELECT COUNT(*) FROM requests"),
+            25,
+            "close flushed everything queued even on a current-thread runtime"
+        );
+        assert_eq!(bus.dropped_events(), 0);
+    }
+
+    /// `close_async().await` flushes everything queued and returns well
+    /// before the drain timeout on a current-thread runtime.
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_async_flushes_everything_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(&db, unbounded()).expect("open ledger");
+        for i in 0..25 {
+            bus.emit(&received_event(&format!("ca{i}"), "laptop"));
+        }
+        let started = Instant::now();
+        bus.close_async().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "close_async must not burn the drain timeout"
+        );
+        let conn = reader(&db);
+        assert_eq!(
+            scalar(&conn, "SELECT COUNT(*) FROM requests"),
+            25,
+            "close_async flushed everything queued"
+        );
+        assert_eq!(bus.dropped_events(), 0);
+        // A second close (either form) returns at once: the writer is gone.
+        bus.close();
+        bus.close_async().await;
+    }
+
+    /// On a multi-thread runtime, a synchronous `close()` parks at most
+    /// the calling worker: a concurrent trivial task keeps making
+    /// progress while the drain runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_on_a_multi_thread_runtime_lets_other_tasks_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open_with_capacity(&db, unbounded(), 8192).expect("open ledger");
+        for i in 0..4000 {
+            bus.emit(&received_event(&format!("mt{i}"), "laptop"));
+        }
+        let ticks = Arc::new(AtomicU64::new(0));
+        let ticker = tokio::spawn(tick_forever(Arc::clone(&ticks)));
+        bus.close();
+        ticker.abort();
+        assert!(
+            ticks.load(Ordering::Relaxed) > 0,
+            "a concurrent task progressed while close() drained"
+        );
+        let conn = reader(&db);
+        assert_eq!(
+            scalar(&conn, "SELECT COUNT(*) FROM requests"),
+            4000,
+            "close flushed the whole queue"
+        );
+        assert_eq!(bus.dropped_events(), 0);
+    }
+
     /// `close` is the only path that signals the writer, so a poisoned
     /// shutdown lock must not skip the signal: the sender behind the
     /// poisoned lock is still usable, and close flushes as usual.
@@ -2248,8 +2552,10 @@ CREATE TABLE IF NOT EXISTS requests (
                 .iter()
                 .map(|usage| (usage.caller.as_str(), usage.requests, usage.tokens))
                 .collect::<Vec<_>>(),
-            // Five of the fixture's rows: 100 + 50 + 7 + 30 + 200 tokens each.
-            [("laptop", 5, 1_935)],
+            // Five of the fixture's rows: 100 input + 50 output (its 7
+            // reasoning tokens are already inside that 50) + 30 cache
+            // creation + 200 cache reads each.
+            [("laptop", 5, 1_900)],
             "every row a window is rebuilt from is still there"
         );
     }
@@ -2369,5 +2675,154 @@ CREATE TABLE IF NOT EXISTS requests (
             ) == 0
         })
         .await;
+    }
+
+    /// Retention runs under steady traffic: an event every 25ms keeps the
+    /// writer waking on the recv arm, never on its 100ms timeout, so a
+    /// prune check confined to the timeout arm would never fire. The
+    /// backdated row must still be pruned (at the one-second deadline)
+    /// while the trickle is flowing, and the fresh trickle rows survive.
+    #[tokio::test]
+    async fn retention_prunes_under_a_steady_trickle_of_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(
+            &db,
+            RetentionPolicy {
+                max_age: Some(Duration::from_secs(3600)),
+                max_rows: None,
+                prune_every: Duration::from_secs(1),
+            },
+        )
+        .expect("open ledger");
+        let ProxyEvent::RequestReceived(mut stale) = received_event("stale", "laptop") else {
+            panic!("builder returns RequestReceived");
+        };
+        stale.timestamp = OffsetDateTime::now_utc();
+        bus.emit(&ProxyEvent::RequestReceived(stale));
+        let conn = reader(&db);
+        wait_until("stale row appears", || {
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id = 'stale'",
+            ) == 1
+        })
+        .await;
+        conn.execute(
+            "UPDATE requests SET received_at = 1000 WHERE request_id = 'stale'",
+            [],
+        )
+        .expect("backdate the stale row");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut trickle = 0_u64;
+        loop {
+            trickle += 1;
+            let mut event = received_event(&format!("trickle-{trickle}"), "laptop");
+            if let ProxyEvent::RequestReceived(received) = &mut event {
+                received.timestamp = OffsetDateTime::now_utc();
+            }
+            bus.emit(&event);
+            if scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id = 'stale'",
+            ) == 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the stale row was not pruned while events kept trickling in"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        bus.close_async().await;
+        assert!(trickle > 0, "the trickle actually flowed");
+        assert!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id LIKE 'trickle-%'",
+            ) > 0,
+            "fresh trickle rows survive the retention pass"
+        );
+        assert_eq!(bus.dropped_events(), 0);
+    }
+
+    /// A writer panic counts the batch it held as dropped (never as a
+    /// fake successful zero-row write), and the writer recovers on the
+    /// reopened connection: later events persist and the drop total
+    /// stays exact.
+    #[tokio::test]
+    async fn a_panicked_batch_counts_as_dropped_and_the_writer_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(&db, unbounded()).expect("open ledger");
+        arm_test_writer_failure(&db, false);
+        for i in 0..3 {
+            bus.emit(&received_event(&format!("panic-{i}"), "laptop"));
+        }
+        wait_until("the panicked batch is counted dropped", || {
+            bus.dropped_events() == 3
+        })
+        .await;
+        disarm_test_writer_failure(&db);
+        for i in 0..2 {
+            bus.emit(&received_event(&format!("after-panic-{i}"), "laptop"));
+        }
+        bus.close_async().await;
+        let conn = reader(&db);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id LIKE 'panic-%'",
+            ),
+            0,
+            "the panicked batch never landed"
+        );
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id LIKE 'after-panic-%'",
+            ),
+            2,
+            "the recovered writer persisted later events"
+        );
+        assert_eq!(bus.dropped_events(), 3);
+    }
+
+    /// When the writer dies (a panic whose reopen must fail), the batch
+    /// it held counts as dropped and so does everything emitted to the
+    /// dead writer afterwards: nothing vanishes from the accounting
+    /// silently, and `close()` returns on the already-signalled done
+    /// flag instead of waiting out the drain timeout.
+    #[tokio::test]
+    async fn queued_events_count_as_dropped_when_the_writer_dies() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(&db, unbounded()).expect("open ledger");
+        arm_test_writer_failure(&db, true);
+        bus.emit(&received_event("dead-0", "laptop"));
+        wait_until("the panicked batch is counted dropped", || {
+            bus.dropped_events() == 1
+        })
+        .await;
+        for i in 1..=4 {
+            bus.emit(&received_event(&format!("dead-{i}"), "laptop"));
+        }
+        wait_until("events queued on the dead writer are counted", || {
+            bus.dropped_events() == 5
+        })
+        .await;
+        disarm_test_writer_failure(&db);
+        bus.close();
+        assert_eq!(bus.dropped_events(), 5);
+        let conn = reader(&db);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id LIKE 'dead-%'",
+            ),
+            0,
+            "nothing reached the ledger through the dead writer"
+        );
     }
 }

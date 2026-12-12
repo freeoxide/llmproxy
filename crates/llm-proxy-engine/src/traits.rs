@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use llm_proxy_core::{AffinityConfig, AppConfig, ProviderRegistry, ProviderRouteKind, RetryConfig};
@@ -246,8 +247,9 @@ pub trait Admission: Debug + Send + Sync {
     /// claim carries no input estimate yet (`estimated_input_tokens` is 0).
     ///
     /// The verdict covers the member the ladder starts on. A failover to a
-    /// later member with a different upstream model is not authorized
-    /// again.
+    /// later member is authorized again at [`Admission::rekey`]: its
+    /// model-allowlist check runs against that member's upstream model,
+    /// so a member outside the key's allowlist is refused there.
     async fn authorize(&self, claim: &AdmissionClaim<'_>) -> Result<(), EngineError> {
         let _ = claim;
         Ok(())
@@ -271,11 +273,15 @@ pub trait Admission: Debug + Send + Sync {
     /// serving member's concurrency cap is checked and its slot held, and
     /// the previously reserved member's slot is released. The reservation's
     /// budget estimate is re-priced at the serving member's rates, so a
-    /// failover to a pricier member grows the day reservation (and a
-    /// pricier estimate that no longer fits refuses like a saturated cap).
-    /// Fails when the new member's cap is saturated or the re-priced
-    /// reservation would exceed the budget, in which case the ladder skips
-    /// that member. The default keeps whatever `reserve` keyed on.
+    /// failover to a pricier member grows the day reservation and every
+    /// cost-window hold (and a pricier estimate that no longer fits
+    /// refuses like a saturated cap); an unpriced member under the key's
+    /// rejecting unestimatable policy refuses here too. The key's model
+    /// allowlist is re-checked against the failover target's upstream
+    /// model. Fails when the target is outside the allowlist, its cap is
+    /// saturated, or the re-priced reservation would exceed a budget, in
+    /// which case the ladder skips that member and tries the next. The
+    /// default keeps whatever `reserve` keyed on.
     async fn rekey(
         &self,
         ticket: &AdmissionTicket,
@@ -328,6 +334,35 @@ pub struct AdmissionTicket {
     /// The caller the reservation was made for, so settlement diagnostics
     /// can name it without the backend knowing the policy tables.
     pub caller: Option<String>,
+    /// The requested (client-facing) model the reservation was made for,
+    /// so [`Admission::rekey`] can re-check the model's allowlist against
+    /// a failover target's upstream model (`None` on tickets other
+    /// implementations build by hand).
+    pub requested_model: Option<String>,
+    /// The route or provider name the claim was made for (what per-key
+    /// provider allowlists matched at reserve time). Informational
+    /// only: the route does not change on failover, so `rekey` never
+    /// reads it — it records where the reservation started.
+    pub provider: Option<String>,
+    /// The USD estimate made at reserve, in micro-USD, when the key
+    /// carries a daily budget or a cost window counted the request.
+    /// Immutable: it records the first member's price, so a failover
+    /// chain must not compare a later member's estimate against it —
+    /// that is what `held_estimate_usd` is for.
+    pub estimated_usd: Option<crate::admission_backend::MicroUsd>,
+    /// The USD estimate the lease's cost-window holds currently carry,
+    /// in micro-USD: the reserve estimate at first, then each successful
+    /// failover re-price's estimate (and the previous hold again after a
+    /// compensation restore). Interior mutability because a ticket is
+    /// `Clone` and `rekey` takes `&` — clones share the one tracked
+    /// hold. `PolicyAdmission` never holds the lock across an `.await`;
+    /// hand-built tickets leave it `None`, and re-pricing then falls
+    /// back to `estimated_usd`.
+    pub held_estimate_usd: Arc<std::sync::Mutex<Option<crate::admission_backend::MicroUsd>>>,
+    /// The budget-window demands the reservation was held in, so
+    /// [`Admission::rekey`] can replace a cost window's hold with the
+    /// failover member's estimate.
+    pub window_demands: Arc<Vec<crate::admission_backend::WindowDemand>>,
     /// The input estimate the reservation was priced from, so
     /// [`Admission::rekey`] can re-price it at the serving member's rates
     /// on failover.
@@ -463,6 +498,34 @@ pub struct NoCache;
 #[async_trait]
 impl Cache for NoCache {}
 
+/// The identity of one committed upstream stream attempt, assigned by
+/// the engine from its per-engine counter (0 is never assigned: it is the
+/// unassigned placeholder a stream context carries before commit).
+/// Passed to [`Guard::inspect_event`] and [`Guard::end_stream`] so a
+/// guard can keep strictly per-stream state on a shared `&self`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StreamId(u64);
+
+impl StreamId {
+    /// Build an id from its raw counter value (test guards and embedders
+    /// presenting synthetic streams use this; the engine assigns its own).
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// The raw counter value this id was assigned from.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Assign the next id from an engine's counter.
+    pub(crate) fn assign(counter: &AtomicU64) -> Self {
+        Self(counter.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
 /// A guardrail hook (audit conflict 9). A guard inspects the normalized
 /// request before egress, the completed non-streaming response, and each
 /// streamed event — and may rewrite request texts and response content in
@@ -518,10 +581,40 @@ pub trait Guard: Debug + Send + Sync {
         Ok(())
     }
 
-    /// Inspect each streamed core event as it is decoded.
-    async fn inspect_event(&self, event: &CoreEvent) -> Result<GuardDecision, EngineError> {
+    /// Inspect each streamed core event as it is decoded: the buffered
+    /// pre-commit prefix, every post-commit event, and the trailing-frame
+    /// and decoder-finish events, each before it is forwarded. A
+    /// rejection after commit stops the stream with one in-band error
+    /// (the usage reported so far is still billed, and exactly one
+    /// failure row is written); a guard error is handled the same way.
+    /// The engine's own synthetic events (in-band errors, the truncation
+    /// marker) are not presented for inspection.
+    ///
+    /// `stream` is the engine-assigned identity of the one upstream
+    /// stream `event` belongs to: one id per committed stream attempt,
+    /// shared by its head and post-commit events, distinct from every
+    /// other stream this engine serves. A guard keeping per-stream state
+    /// (accumulated text, say) keys it by this id, so concurrent streams
+    /// on one guard instance never bleed into each other.
+    async fn inspect_event(
+        &self,
+        stream: StreamId,
+        event: &CoreEvent,
+    ) -> Result<GuardDecision, EngineError> {
+        let _ = stream;
         let _ = event;
         Ok(GuardDecision::Allow)
+    }
+
+    /// Drop any per-stream state kept for `stream`. The engine calls
+    /// this exactly once for every stream id it assigned and presented
+    /// events for, when that stream ends for any reason: a head (commit)
+    /// rejection, a post-commit failure or guard rejection, a client
+    /// disconnect, or a clean end. Implementations remove their entry
+    /// for the id (and tolerate an id they never accumulated); the
+    /// default does nothing, for guards that keep no state.
+    async fn end_stream(&self, stream: StreamId) {
+        let _ = stream;
     }
 }
 

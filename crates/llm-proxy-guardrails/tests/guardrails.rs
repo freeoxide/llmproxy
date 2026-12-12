@@ -21,7 +21,7 @@ use llm_proxy_core::{
 };
 use llm_proxy_engine::{
     ClientDialect, Engine, EngineBuilder, EngineError, EngineRequest, Guard, GuardDecision,
-    InboundRequest,
+    InboundRequest, StreamId,
 };
 use llm_proxy_guardrails::{
     DigestKey, FailPolicy, GuardMode, GuardRule, GuardVerdict, Guardrail, PatternRule, Placeholder,
@@ -1410,5 +1410,207 @@ async fn the_engine_refuses_a_streaming_request_under_a_masking_guard() {
     assert!(
         captured.lock().await.is_empty(),
         "the refused stream never reached the upstream"
+    );
+}
+
+#[tokio::test]
+async fn a_response_deny_rule_rejects_text_accumulated_across_stream_deltas() {
+    use llm_proxy_protocol::core::CoreEvent;
+    let rule = PatternRule::new(
+        "secret-pattern",
+        RuleAction::Deny,
+        RuleScope::Responses,
+        "response denied",
+    )
+    .expect("rule");
+    let guard = Guardrail::post_hoc(Arc::new(rule), FailPolicy::Closed);
+
+    let first = guard
+        .inspect_event(
+            StreamId::new(1),
+            &CoreEvent::TextDelta {
+                index: 0,
+                text: "the secret-".to_owned(),
+            },
+        )
+        .await
+        .expect("first delta inspected");
+    assert!(
+        matches!(first, GuardDecision::Allow),
+        "the pattern is split across deltas, got {first:?}"
+    );
+
+    let second = guard
+        .inspect_event(
+            StreamId::new(1),
+            &CoreEvent::TextDelta {
+                index: 0,
+                text: "pattern arrived".to_owned(),
+            },
+        )
+        .await
+        .expect("second delta inspected");
+    assert!(
+        matches!(&second, GuardDecision::Reject(message) if message.contains("response denied")),
+        "the accumulated text matches on the completing delta, got {second:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_response_rule_allows_benign_deltas_and_resets_at_stream_end() {
+    use llm_proxy_protocol::core::{CoreEvent, StopReason};
+    let rule = PatternRule::new(
+        "secret-pattern",
+        RuleAction::Deny,
+        RuleScope::Responses,
+        "response denied",
+    )
+    .expect("rule");
+    let guard = Guardrail::post_hoc(Arc::new(rule), FailPolicy::Closed);
+
+    // Stream one ends with an incomplete pattern: allowed, and its text
+    // must not carry into the next stream on the same guard.
+    for event in [
+        CoreEvent::TextDelta {
+            index: 0,
+            text: "secret-".to_owned(),
+        },
+        CoreEvent::MessageStop {
+            stop_reason: StopReason::EndTurn,
+            stop_sequence: None,
+        },
+    ] {
+        let decision = guard
+            .inspect_event(StreamId::new(1), &event)
+            .await
+            .expect("inspected");
+        assert!(
+            matches!(decision, GuardDecision::Allow),
+            "event {event:?} got {decision:?}"
+        );
+    }
+    let next_stream = guard
+        .inspect_event(
+            StreamId::new(1),
+            &CoreEvent::TextDelta {
+                index: 0,
+                text: "pattern alone".to_owned(),
+            },
+        )
+        .await
+        .expect("next stream inspected");
+    assert!(
+        matches!(next_stream, GuardDecision::Allow),
+        "accumulation resets per stream, so the halves never combine, got {next_stream:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_response_warn_rule_warns_but_allows_streamed_text() {
+    use llm_proxy_protocol::core::CoreEvent;
+    let rule = PatternRule::new(
+        "warn-word",
+        RuleAction::Warn,
+        RuleScope::Responses,
+        "warn label",
+    )
+    .expect("rule");
+    let guard = Guardrail::post_hoc(Arc::new(rule), FailPolicy::Closed);
+    let decision = guard
+        .inspect_event(
+            StreamId::new(1),
+            &CoreEvent::TextDelta {
+                index: 0,
+                text: "a warn-word here".to_owned(),
+            },
+        )
+        .await
+        .expect("inspected");
+    assert!(
+        matches!(decision, GuardDecision::Allow),
+        "warn never rejects, got {decision:?}"
+    );
+}
+
+#[tokio::test]
+async fn interleaved_streams_keep_separate_guard_accumulations() {
+    use llm_proxy_engine::StreamId;
+    use llm_proxy_protocol::core::CoreEvent;
+    let rule = PatternRule::new(
+        "secret-pattern",
+        RuleAction::Deny,
+        RuleScope::Responses,
+        "response denied",
+    )
+    .expect("rule");
+    let guard = Guardrail::post_hoc(Arc::new(rule), FailPolicy::Closed);
+    let stream_a = StreamId::new(1);
+    let stream_b = StreamId::new(2);
+    let text = |text: &str| CoreEvent::TextDelta {
+        index: 0,
+        text: text.to_owned(),
+    };
+
+    // Stream A starts a split pattern.
+    let decision = guard
+        .inspect_event(stream_a, &text("secret-"))
+        .await
+        .expect("stream a first delta");
+    assert!(matches!(decision, GuardDecision::Allow), "{decision:?}");
+
+    // Stream B starts and runs benign traffic in between: it must neither
+    // clear A's accumulation nor combine its own text with A's.
+    let decision = guard
+        .inspect_event(
+            stream_b,
+            &CoreEvent::MessageStart {
+                id: None,
+                model: llm_proxy_protocol::core::ModelRef {
+                    requested: "m".to_owned(),
+                    upstream: None,
+                },
+            },
+        )
+        .await
+        .expect("stream b start");
+    assert!(matches!(decision, GuardDecision::Allow), "{decision:?}");
+    let decision = guard
+        .inspect_event(stream_b, &text("benign pattern words"))
+        .await
+        .expect("stream b delta");
+    assert!(matches!(decision, GuardDecision::Allow), "{decision:?}");
+
+    // Stream A completes its pattern: still rejected on its own stream.
+    let decision = guard
+        .inspect_event(stream_a, &text("pattern"))
+        .await
+        .expect("stream a completing delta");
+    assert!(
+        matches!(&decision, GuardDecision::Reject(message) if message.contains("response denied")),
+        "A's split pattern survives B's activity, got {decision:?}"
+    );
+
+    // Stream B is unaffected by A's rejection.
+    let decision = guard
+        .inspect_event(stream_b, &text("more benign"))
+        .await
+        .expect("stream b after a rejected");
+    assert!(matches!(decision, GuardDecision::Allow), "{decision:?}");
+
+    // end_stream drops a stream's state: a half pattern left behind by a
+    // stream the engine has ended cannot complete in a later stream.
+    let decision = guard
+        .inspect_event(stream_a, &text("secret-"))
+        .await
+        .expect("stream a new half pattern");
+    assert!(matches!(decision, GuardDecision::Allow), "{decision:?}");
+    guard.end_stream(stream_a).await;
+    let decision = guard
+        .inspect_event(stream_a, &text("pattern"))
+        .await
+        .expect("delta after end_stream");
+    assert!(
+        matches!(decision, GuardDecision::Allow),
+        "end_stream dropped the half pattern, got {decision:?}"
     );
 }

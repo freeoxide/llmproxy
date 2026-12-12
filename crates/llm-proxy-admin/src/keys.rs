@@ -34,7 +34,7 @@ pub enum ManagedKeyError {
     #[error("key {0} is already revoked")]
     AlreadyRevoked(String),
     /// The policy pinned on the key is invalid (a `usd_per_day` that is
-    /// not a fixed-point decimal); creation refuses it, and startup
+    /// not a fixed-point decimal, or is negative); creation refuses it, and startup
     /// refuses a stored one, rather than issuing a silent 0 USD/day
     /// budget.
     #[error("invalid key policy: {0}")]
@@ -109,6 +109,45 @@ pub struct ManagedKeys {
     conn: std::sync::Mutex<Connection>,
 }
 
+/// Puts the store in WAL mode, as the ledger does. A connection that
+/// finds the file already in WAL changes nothing; the switch itself
+/// takes a RESERVED lock without the busy timeout, so two connections
+/// opening one new file together retry until one of them has switched it.
+fn enter_wal_mode(conn: &Connection) -> Result<(), ManagedKeyError> {
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < give_up =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => return Err(ManagedKeyError::Open(error)),
+        }
+    }
+}
+
+/// Parses a `usd_per_day` budget: a fixed-point decimal, never negative
+/// (a negative budget is a typo, not a policy).
+fn parse_usd_per_day(raw: &str) -> Result<rust_decimal::Decimal, ManagedKeyError> {
+    let parsed: rust_decimal::Decimal = raw.parse().map_err(|error| {
+        ManagedKeyError::InvalidPolicy(format!(
+            "usd_per_day must be a fixed-point decimal like \"5.00\", got {raw:?} ({error})"
+        ))
+    })?;
+    if parsed < rust_decimal::Decimal::ZERO {
+        return Err(ManagedKeyError::InvalidPolicy(format!(
+            "usd_per_day must not be negative, got {raw:?}"
+        )));
+    }
+    Ok(parsed)
+}
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS managed_keys (
     id TEXT PRIMARY KEY,
     phc TEXT NOT NULL,
@@ -125,6 +164,14 @@ impl ManagedKeys {
     /// [`ManagedKeyError::Open`] when the database cannot be opened.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ManagedKeyError> {
         let conn = Connection::open(path)?;
+        // The daemon holds other connections to this file (polling it for
+        // managed keys alongside its own ledger work), so writers must
+        // wait out a held write lock instead of failing SQLITE_BUSY: a
+        // 5 s busy timeout, in WAL mode with synchronous=NORMAL: the
+        // ledger's own values.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        enter_wal_mode(&conn)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
@@ -146,15 +193,11 @@ impl ManagedKeys {
     ///
     /// [`ManagedKeyError::Hash`] when the verifier cannot be produced,
     /// [`ManagedKeyError::InvalidPolicy`] when `usd_per_day` is not a
-    /// fixed-point decimal — the value is parsed once, here, so a typo
-    /// cannot become a key with a silent 0 USD/day budget.
+    /// fixed-point decimal or is negative — the value is parsed once,
+    /// here, so a typo cannot become a key with a silent 0 USD/day budget.
     pub fn create(&self, policy: &KeyPolicyInput) -> Result<IssuedKey, ManagedKeyError> {
-        if let Some(usd) = policy.usd_per_day.as_deref()
-            && usd.parse::<rust_decimal::Decimal>().is_err()
-        {
-            return Err(ManagedKeyError::InvalidPolicy(format!(
-                "usd_per_day must be a fixed-point decimal like \"5.00\", got {usd:?}"
-            )));
+        if let Some(usd) = policy.usd_per_day.as_deref() {
+            parse_usd_per_day(usd)?;
         }
         let key_id = format!("k{}", hex(&random_bytes(6)?));
         let secret = hex(&random_bytes(32)?);
@@ -309,12 +352,7 @@ impl KeyPolicyInput {
     pub fn into_spec(self, verifier: SecretString) -> Result<ClientKeySpec, ManagedKeyError> {
         let budget = match self.usd_per_day.as_deref() {
             Some(usd) => Some(KeyBudgetConfig {
-                usd_per_day: usd.parse().map_err(|error| {
-                    ManagedKeyError::InvalidPolicy(format!(
-                        "usd_per_day must be a fixed-point decimal like \"5.00\", \
-                         got {usd:?} ({error})"
-                    ))
-                })?,
+                usd_per_day: parse_usd_per_day(usd)?,
                 unestimatable: UnestimatableCostPolicy::Reject,
                 assumed_max_output_tokens: 4096,
             }),
@@ -495,6 +533,73 @@ mod tests {
         assert!(
             store.list().expect("listed").is_empty(),
             "nothing was stored for the refused policy"
+        );
+    }
+
+    #[test]
+    fn a_negative_usd_per_day_is_refused_at_creation_and_never_stored() {
+        let store = ManagedKeys::in_memory().expect("store");
+        let result = store.create(&KeyPolicyInput {
+            usd_per_day: Some("-5.00".to_owned()),
+            ..KeyPolicyInput::default()
+        });
+        match result {
+            Err(ManagedKeyError::InvalidPolicy(message)) => {
+                assert!(message.contains("usd_per_day"), "got {message}");
+            }
+            other => panic!("a negative budget must be refused, got {other:?}"),
+        }
+        assert!(
+            store.list().expect("listed").is_empty(),
+            "nothing was stored for the refused policy"
+        );
+    }
+
+    #[test]
+    fn open_enables_wal_and_waits_out_a_contending_writer() {
+        // The daemon holds other connections to this file polling every
+        // second, so a key write that meets a held write lock must wait
+        // (busy timeout) in WAL instead of failing SQLITE_BUSY at once.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("keys.db");
+        let store = ManagedKeys::open(&path).expect("store opens");
+        {
+            let conn = store
+                .conn
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .expect("journal mode");
+            assert_eq!(
+                mode.to_ascii_lowercase(),
+                "wal",
+                "the store runs in WAL mode"
+            );
+            let synchronous: i64 = conn
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .expect("synchronous mode");
+            assert_eq!(
+                synchronous, 1,
+                "the store runs in WAL with synchronous=NORMAL, as the ledger does"
+            );
+        }
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let conn = Connection::open(&path).expect("writer opens");
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .expect("writer takes the write lock");
+            ready_tx.send(()).expect("signal the lock is held");
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            conn.execute_batch("ROLLBACK")
+                .expect("writer releases the write lock");
+        });
+        ready_rx.recv().expect("writer holds the lock");
+        let issued = store.create(&KeyPolicyInput::default());
+        writer.join().expect("writer finishes");
+        assert!(
+            issued.is_ok(),
+            "an insert meeting a held write lock must wait it out, got {issued:?}"
         );
     }
 

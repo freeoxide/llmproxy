@@ -330,10 +330,38 @@ pub(crate) enum StreamAcquire {
     Join(Arc<StreamShare>),
 }
 
+/// Default ceiling on the conservatively estimated size of one share's
+/// recorded events (see StreamShare::record).
+pub const DEFAULT_MAX_SHARED_STREAM_BYTES: usize = 8 * 1024 * 1024;
+
+/// The share's recorded events plus their charged size and exhaustion.
+#[derive(Debug, Default)]
+struct ShareState {
+    events: Vec<CoreEvent>,
+    bytes: usize,
+    exhausted: bool,
+}
+
+/// A conservative per-event size estimate for share accounting: a fixed
+/// per-event overhead plus the event's text payload bytes.
+fn estimated_event_bytes(event: &CoreEvent) -> usize {
+    const OVERHEAD: usize = 64;
+    let payload = match event {
+        CoreEvent::MessageStart { id, .. } => id.as_ref().map_or(0, String::len),
+        CoreEvent::TextDelta { text, .. } | CoreEvent::ThinkingDelta { text, .. } => text.len(),
+        CoreEvent::ToolCallStart { id, name, .. } => id.len() + name.len(),
+        CoreEvent::ToolCallDelta { args_delta, .. } => args_delta.len(),
+        CoreEvent::Error { error } => error.message().len(),
+        _ => 0,
+    };
+    OVERHEAD.saturating_add(payload)
+}
+
 /// One shared streaming request: the events the leader has forwarded so far,
 /// whether its stream committed to a client, and the terminal outcome.
 pub(crate) struct StreamShare {
-    events: Mutex<Vec<CoreEvent>>,
+    events: Mutex<ShareState>,
+    max_bytes: usize,
     /// The first-byte boundary: `Ok` once the leader committed its stream
     /// (joiners may answer 200 and replay), or the leader's error when it
     /// failed before any byte was committed (joiners fail the same way).
@@ -342,16 +370,35 @@ pub(crate) struct StreamShare {
 }
 
 impl StreamShare {
-    /// Append one event the leader forwarded (its tap point). Every event is
-    /// recorded — not just those before the commit boundary — because a
+    /// Append one event the leader forwarded (its tap point). Every event
+    /// is recorded — not just those before the commit boundary — because a
     /// joiner arriving mid-stream replays `collected()` from the beginning
     /// and must see the complete event list, so the recording cannot stop
-    /// or be pruned once the leader has forwarded a byte to its own client.
+    /// or be pruned once the leader has forwarded a byte to its own
+    /// client — up to the share's byte cap. Past the cap the share stops
+    /// recording and is marked exhausted: holders before that point keep
+    /// the events recorded so far, while a late acquirer leads its own
+    /// request instead of joining (see StreamShares::acquire).
     pub(crate) fn record(&self, event: &CoreEvent) {
+        let mut state = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        if state.exhausted {
+            return;
+        }
+        let charge = estimated_event_bytes(event);
+        if state.bytes.saturating_add(charge) > self.max_bytes {
+            state.exhausted = true;
+            return;
+        }
+        state.bytes = state.bytes.saturating_add(charge);
+        state.events.push(event.clone());
+    }
+
+    /// Whether recording stopped at the byte cap: too large to replay.
+    pub(crate) fn exhausted(&self) -> bool {
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(event.clone());
+            .exhausted
     }
 
     /// The events collected so far, in order.
@@ -359,6 +406,7 @@ impl StreamShare {
         self.events
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .events
             .clone()
     }
 
@@ -469,9 +517,9 @@ impl Drop for StreamLead {
 /// first identical concurrent request runs the upstream call and its events
 /// are tapped into a share; the rest replay the collected events once the
 /// leader's stream ends.
-#[derive(Default)]
 pub struct StreamShares {
     shares: Mutex<HashMap<CacheIdentity, Arc<StreamShare>>>,
+    max_bytes: usize,
 }
 
 impl std::fmt::Debug for StreamShares {
@@ -484,28 +532,64 @@ impl std::fmt::Debug for StreamShares {
     }
 }
 
+impl Default for StreamShares {
+    fn default() -> Self {
+        Self::with_max_shared_stream_bytes(DEFAULT_MAX_SHARED_STREAM_BYTES)
+    }
+}
+
 impl StreamShares {
-    /// A fresh registry.
+    /// A fresh registry with the default shared-stream byte cap
+    /// (DEFAULT_MAX_SHARED_STREAM_BYTES).
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_shared_stream_bytes(DEFAULT_MAX_SHARED_STREAM_BYTES)
+    }
+
+    /// A fresh registry recording at most `max_bytes` of conservatively
+    /// estimated event size per share before the share exhausts. A zero
+    /// cap disables stream sharing entirely: no share is registered or
+    /// joined, nothing is recorded, and every acquirer leads its own
+    /// request.
+    #[must_use]
+    pub fn with_max_shared_stream_bytes(max_bytes: usize) -> Self {
+        Self {
+            shares: Mutex::new(HashMap::new()),
+            max_bytes,
+        }
     }
 
     /// Register or join the share for `key`.
     pub(crate) fn acquire(self: &Arc<Self>, key: &CacheKey<'_>) -> StreamAcquire {
         let identity = CacheIdentity::from_key(key);
         let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(share) = shares.get(&identity) {
+        if self.max_bytes != 0
+            && let Some(share) = shares.get(&identity)
+            && !share.exhausted()
+        {
             return StreamAcquire::Join(Arc::clone(share));
         }
+        // No share, or the registered one exhausted its byte cap: lead a
+        // fresh share under this identity. The exhausted leader's own
+        // release cannot evict this entry (it releases by pointer
+        // identity), and its pre-cap joiners keep their partial replay
+        // from the exhausted share they already hold.
         let (tx, _rx) = watch::channel(None);
         let (commit, _commit_rx) = watch::channel(None);
         let share = Arc::new(StreamShare {
-            events: Mutex::new(Vec::new()),
+            events: Mutex::new(ShareState {
+                exhausted: self.max_bytes == 0,
+                ..ShareState::default()
+            }),
+            max_bytes: self.max_bytes,
             commit,
             tx,
         });
-        shares.insert(identity.clone(), Arc::clone(&share));
+        // A zero cap registers nothing: the lead above is unjoinable, so
+        // concurrent identical requests each run their own upstream call.
+        if self.max_bytes != 0 {
+            shares.insert(identity.clone(), Arc::clone(&share));
+        }
         StreamAcquire::Lead(StreamLead {
             registry: Arc::clone(self),
             identity,
@@ -603,6 +687,10 @@ impl Drop for IdempotencyClaim {
 struct IdemKey {
     caller: String,
     idempotency_key: String,
+    /// The effective (post-guard) body digest: the key scope. A changed
+    /// guard rewrite of the same raw body claims separately under its
+    /// own effective digest instead of colliding with the old outcome.
+    effective_body_hash: String,
 }
 
 enum IdemEntry {
@@ -630,7 +718,9 @@ struct IdemTable {
 /// The in-process `Idempotency-Key` store (plan 06 step 3, backlog 24):
 /// claims a key before budget checks, replays the stored response for a
 /// matching retry within the TTL, and reports in-flight conflicts (409) only
-/// while the first request runs. Keys are caller-scoped. Failures are not
+/// while the first request runs. Keys are scoped by caller and by the
+/// effective (post-guard) body digest, while the stored match compares
+/// the raw body digest. Failures are not
 /// stored: a retry after a failed first attempt executes again. Completed
 /// outcomes are swept once past the TTL and bounded FIFO at `max_entries`,
 /// mirroring [`MemoryCache`].
@@ -667,22 +757,47 @@ impl IdempotencyStore {
         self: &Arc<Self>,
         caller: &str,
         idempotency_key: &str,
+        effective_body_hash: &str,
         matched: &IdemMatch,
     ) -> IdempotencyAcquire {
         let key = IdemKey {
             caller: caller.to_owned(),
             idempotency_key: idempotency_key.to_owned(),
+            effective_body_hash: effective_body_hash.to_owned(),
         };
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         self.sweep_expired(&mut table);
-        match table.entries.get_mut(&key) {
-            Some(IdemEntry::InFlight) => IdempotencyAcquire::InFlight,
+        // The exact (effective-scoped) key first.
+        enum Exact {
+            InFlight,
+            Completed {
+                stored: IdemMatch,
+                outcome: Box<StoredOutcome>,
+                completed_at: Instant,
+            },
+            Missing,
+        }
+        let exact = match table.entries.get(&key) {
+            Some(IdemEntry::InFlight) => Exact::InFlight,
             Some(IdemEntry::Completed {
                 matched: stored,
                 outcome,
                 completed_at,
                 ..
-            }) => {
+            }) => Exact::Completed {
+                stored: stored.clone(),
+                outcome: outcome.clone(),
+                completed_at: *completed_at,
+            },
+            None => Exact::Missing,
+        };
+        match exact {
+            Exact::InFlight => IdempotencyAcquire::InFlight,
+            Exact::Completed {
+                stored,
+                outcome,
+                completed_at,
+            } => {
                 if completed_at.elapsed() >= self.ttl {
                     // The replay window passed: the key is claimable again.
                     table.entries.insert(key.clone(), IdemEntry::InFlight);
@@ -697,12 +812,26 @@ impl IdempotencyStore {
                     && stored.provider == matched.provider
                     && stored.route_kind == matched.route_kind
                 {
-                    IdempotencyAcquire::Replay(outcome.clone())
+                    IdempotencyAcquire::Replay(outcome)
                 } else {
                     IdempotencyAcquire::BodyMismatch
                 }
             }
-            None => {
+            Exact::Missing => {
+                // No entry under this effective digest. Fall back to the
+                // raw-body match under the same caller + key: an identical
+                // re-sent raw body replays even if a guard rewrite changed
+                // the effective digest since, while a completed entry for
+                // this caller + key whose raw body (or route) differs is
+                // still a body mismatch, never a fresh claim.
+                let (fallback_replay, fallback_exists) =
+                    Self::raw_fallback(&table, self.ttl, caller, idempotency_key, matched);
+                if let Some(outcome) = fallback_replay {
+                    return IdempotencyAcquire::Replay(outcome);
+                }
+                if fallback_exists {
+                    return IdempotencyAcquire::BodyMismatch;
+                }
                 table.entries.insert(key.clone(), IdemEntry::InFlight);
                 IdempotencyAcquire::Claim(IdempotencyClaim {
                     store: Arc::clone(self),
@@ -713,7 +842,49 @@ impl IdempotencyStore {
             }
         }
     }
-
+    /// The raw-body fallback for a claim miss under its effective digest:
+    /// the newest live completed outcome under the same caller + key
+    /// whose provider/route/raw body match, plus whether any live
+    /// completed entry exists for that caller + key at all. Deterministic
+    /// when several rewrites raced: newest completion wins.
+    fn raw_fallback(
+        table: &IdemTable,
+        ttl: Duration,
+        caller: &str,
+        idempotency_key: &str,
+        matched: &IdemMatch,
+    ) -> (Option<Box<StoredOutcome>>, bool) {
+        let mut newest: Option<(Instant, Box<StoredOutcome>)> = None;
+        let mut exists = false;
+        for (stored_key, entry) in &table.entries {
+            if stored_key.caller != caller || stored_key.idempotency_key != idempotency_key {
+                continue;
+            }
+            let IdemEntry::Completed {
+                matched: stored,
+                outcome,
+                completed_at,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            if completed_at.elapsed() >= ttl {
+                continue;
+            }
+            exists = true;
+            if stored.body_hash == matched.body_hash
+                && stored.provider == matched.provider
+                && stored.route_kind == matched.route_kind
+                && newest
+                    .as_ref()
+                    .is_none_or(|(completed, _)| *completed_at > *completed)
+            {
+                newest = Some((*completed_at, outcome.clone()));
+            }
+        }
+        (newest.map(|(_, outcome)| outcome), exists)
+    }
     fn complete(&self, key: &IdemKey, matched: &IdemMatch, outcome: StoredOutcome) {
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let generation = table.next_generation;
@@ -874,7 +1045,7 @@ mod tests {
         key: &str,
         matched: &IdemMatch,
     ) -> IdempotencyAcquire {
-        store.claim("caller-a", key, matched)
+        store.claim("caller-a", key, &matched.body_hash, matched)
     }
 
     fn complete_key(store: &Arc<IdempotencyStore>, key: &str, matched: &IdemMatch) {
@@ -1047,5 +1218,174 @@ mod tests {
             ),
             "the same body bytes under another route kind must not replay"
         );
+    }
+    #[test]
+    fn a_share_stops_recording_at_its_cap_and_a_late_acquirer_leads() {
+        let shares = Arc::new(StreamShares::with_max_shared_stream_bytes(128));
+        let request = plain_request();
+        let key = cache_key("hash", &request);
+        let StreamAcquire::Lead(lead) = shares.acquire(&key) else {
+            panic!("first acquirer leads");
+        };
+        let share = lead.share();
+        let already_joined = Arc::clone(&share);
+
+        let delta = CoreEvent::TextDelta {
+            index: 0,
+            text: "0123456789".to_owned(),
+        };
+        share.record(&delta);
+        assert!(!share.exhausted(), "one delta fits the cap");
+        share.record(&delta);
+        assert!(share.exhausted(), "the second delta crosses the cap");
+        assert_eq!(
+            already_joined.collected().len(),
+            1,
+            "a holder from before exhaustion keeps what was recorded up to the cap"
+        );
+
+        assert!(
+            matches!(shares.acquire(&key), StreamAcquire::Lead(_)),
+            "a late acquirer of an exhausted share leads its own request"
+        );
+    }
+
+    #[test]
+    fn a_share_under_its_cap_still_joins() {
+        let shares = Arc::new(StreamShares::with_max_shared_stream_bytes(4096));
+        let request = plain_request();
+        let key = cache_key("hash", &request);
+        let StreamAcquire::Lead(lead) = shares.acquire(&key) else {
+            panic!("first acquirer leads");
+        };
+        lead.share().record(&CoreEvent::TextDelta {
+            index: 0,
+            text: "0123456789".to_owned(),
+        });
+        assert!(
+            matches!(shares.acquire(&key), StreamAcquire::Join(_)),
+            "an under-cap share is still joined"
+        );
+    }
+    #[test]
+    fn a_zero_cap_share_is_never_joined() {
+        let shares = Arc::new(StreamShares::with_max_shared_stream_bytes(0));
+        let request = plain_request();
+        let key = cache_key("hash", &request);
+        let StreamAcquire::Lead(lead) = shares.acquire(&key) else {
+            panic!("first acquirer leads");
+        };
+        let share = lead.share();
+        assert!(
+            matches!(shares.acquire(&key), StreamAcquire::Lead(_)),
+            "a zero cap disables sharing even before the leader's first event"
+        );
+        share.record(&CoreEvent::TextDelta {
+            index: 0,
+            text: "0123456789".to_owned(),
+        });
+        assert!(share.collected().is_empty(), "a zero cap records nothing");
+    }
+    #[test]
+    fn the_idempotency_key_scopes_by_effective_digest_but_mismatch_compares_raw() {
+        let store = Arc::new(IdempotencyStore::new(Duration::from_secs(60), 16));
+        let messages = ProviderRouteKind::Messages;
+        let raw_a = matched("prov-a", messages, "raw-a");
+        let claim = store.claim("caller-a", "key-1", "effective-a", &raw_a);
+        let IdempotencyAcquire::Claim(claim) = claim else {
+            panic!("first claim succeeds");
+        };
+        claim.complete(StoredOutcome {
+            response: None,
+            events: Vec::new(),
+        });
+
+        // Same effective key scope, different raw body: mismatch (the raw
+        // comparison decides), not a replay.
+        assert!(
+            matches!(
+                store.claim(
+                    "caller-a",
+                    "key-1",
+                    "effective-a",
+                    &matched("prov-a", messages, "raw-b")
+                ),
+                IdempotencyAcquire::BodyMismatch
+            ),
+            "under one effective key the raw digest decides the mismatch"
+        );
+
+        // Same raw body under a different effective digest (a changed
+        // guard rewrite): the raw-body fallback replays the stored
+        // outcome - neither a mismatch nor a fresh execution.
+        assert!(
+            matches!(
+                store.claim("caller-a", "key-1", "effective-b", &raw_a),
+                IdempotencyAcquire::Replay(_)
+            ),
+            "an identical raw body replays across a changed guard rewrite"
+        );
+
+        // Different raw body under a different effective digest: still a
+        // body mismatch, via the raw fallback under the same caller + key.
+        assert!(
+            matches!(
+                store.claim(
+                    "caller-a",
+                    "key-1",
+                    "effective-c",
+                    &matched("prov-a", messages, "raw-b")
+                ),
+                IdempotencyAcquire::BodyMismatch
+            ),
+            "a different raw body under the same key mismatches whatever the effective digest"
+        );
+
+        // Same effective scope and same raw body: replay.
+        assert!(
+            matches!(
+                store.claim("caller-a", "key-1", "effective-a", &raw_a),
+                IdempotencyAcquire::Replay(_)
+            ),
+            "identical raw and effective digests replay"
+        );
+    }
+    #[test]
+    fn the_raw_fallback_replays_the_newest_completion() {
+        let store = Arc::new(IdempotencyStore::new(Duration::from_secs(60), 16));
+        let messages = ProviderRouteKind::Messages;
+        let raw = matched("prov-a", messages, "raw-a");
+        // Two rewrites race: both claim while neither has completed, then
+        // complete in order - two live entries for one caller + key + raw.
+        let mut claims = Vec::new();
+        for effective in ["effective-a", "effective-b"] {
+            let IdempotencyAcquire::Claim(claim) =
+                store.claim("caller-a", "key-1", effective, &raw)
+            else {
+                panic!("claim under {effective} succeeds");
+            };
+            claims.push(claim);
+        }
+        for (claim, marker) in claims.into_iter().zip(["old", "new"]) {
+            claim.complete(StoredOutcome {
+                response: None,
+                events: vec![CoreEvent::TextDelta {
+                    index: 0,
+                    text: marker.to_owned(),
+                }],
+            });
+        }
+
+        let IdempotencyAcquire::Replay(outcome) =
+            store.claim("caller-a", "key-1", "effective-c", &raw)
+        else {
+            panic!("the raw fallback replays under a third effective digest");
+        };
+        match outcome.events.first() {
+            Some(CoreEvent::TextDelta { text, .. }) => {
+                assert_eq!(text, "new", "the newest completion wins deterministically")
+            }
+            other => panic!("expected the newest stored text delta, got {other:?}"),
+        }
     }
 }

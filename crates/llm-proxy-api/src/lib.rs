@@ -13,4 +13,6 @@
 mod auth;
 mod routes;
 
-pub use routes::{UsageApi, ingest_usage_request};
+pub use routes::{
+    RequestsWindow, UsageApi, ingest_usage_request, parse_requests_window, parse_source_filter,
+};

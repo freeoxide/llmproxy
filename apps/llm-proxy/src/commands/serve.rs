@@ -204,9 +204,9 @@ pub async fn cmd_serve(
     // goes away.
     drop(otlp_guard);
 
-    if let Err(close_err) = tokio::task::spawn_blocking(move || event_bus.close()).await {
-        tracing::warn!(error = %close_err, "usage-ledger close task failed to join");
-    }
+    // The async close flushes without blocking this task: each
+    // built-in bus drains on its own writer while this waits.
+    event_bus.close_async().await;
 
     match result {
         Ok(()) => {

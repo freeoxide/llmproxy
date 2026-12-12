@@ -138,6 +138,41 @@ async fn surface_with_usage() -> (Router, tempfile::TempDir) {
     (app, dir)
 }
 
+/// The usage surface over a seeded ledger, with the ledger path and the
+/// seeding instant handed back: `req-a1` at `base - 20s`, `req-a2` at
+/// `base - 10s`, `req-b1` at `base` (received timestamps), so cursor and
+/// `since`/`until` bounds have known answers.
+async fn seeded_surface() -> (
+    Router,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    OffsetDateTime,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ledger = dir.path().join("usage.db");
+    let bus = SqliteEventBus::open(&ledger, unbounded_retention()).expect("ledger opens");
+    let base = OffsetDateTime::now_utc();
+    emit_pair(
+        &bus,
+        "req-a1",
+        "key-a",
+        "p1",
+        base - Duration::from_secs(20),
+    );
+    emit_pair(
+        &bus,
+        "req-a2",
+        "key-a",
+        "p1",
+        base - Duration::from_secs(10),
+    );
+    emit_pair(&bus, "req-b1", "key-b", "p2", base);
+    drain_ledger(bus).await;
+    let app = AdminSurface::new(ADMIN_TOKEN)
+        .usage(UsageReader::new(&ledger))
+        .router();
+    (app, dir, ledger, base)
+}
 fn get(path: &str) -> Request<Body> {
     request(axum::http::Method::GET, path, None)
 }
@@ -717,6 +752,35 @@ async fn a_malformed_usd_per_day_answers_400_and_stores_nothing() {
     );
 }
 
+/// A negative daily budget is a client mistake like a malformed one:
+/// 400, and nothing is stored.
+#[tokio::test]
+async fn a_negative_usd_per_day_answers_400_and_stores_nothing() {
+    let (app, _ledger) = surface().await;
+    let refused = app
+        .clone()
+        .oneshot(post(
+            "/keys",
+            Some(r#"{"usd_per_day": "-5.00"}"#.to_owned()),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(refused).await;
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("usd_per_day"),
+        "the refusal names the field: {message}"
+    );
+    let listed = json_body(app.oneshot(get("/keys")).await.expect("response")).await;
+    assert!(
+        listed["keys"]
+            .as_array()
+            .is_some_and(std::vec::Vec::is_empty),
+        "no key was stored for the refused policy"
+    );
+}
+
 #[tokio::test]
 async fn the_web_ui_serves_and_names_the_surface() {
     let (app, _ledger) = surface().await;
@@ -903,6 +967,7 @@ async fn mcp_protocol_rules_are_enforced() {
 async fn mcp_create_key_tool_issues_a_working_token() {
     let (app, _ledger) = surface().await;
     let called = app
+        .clone()
         .oneshot(mcp_post(
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"create_key","arguments":{"rpm":10}}}"#.to_owned(),
             Some("tools/call"),
@@ -916,6 +981,33 @@ async fn mcp_create_key_tool_issues_a_working_token() {
     let payload: serde_json::Value = serde_json::from_str(text).expect("tool payload is JSON");
     let token = payload["token"].as_str().expect("one-time token");
     assert!(token.contains('.'), "the tool returns the prefixed token");
+
+    // The revoke tool answers through the same blocking-pool path.
+    let key_id = payload["key_id"].as_str().expect("issued key id");
+    let revoke_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {"name": "revoke_key", "arguments": {"key_id": key_id}},
+    })
+    .to_string();
+    let revoked = app
+        .oneshot(mcp_post(
+            revoke_body,
+            Some("tools/call"),
+            Some("revoke_key"),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let body = json_body(revoked).await;
+    assert_eq!(body["result"]["isError"], false, "got {body}");
+    let text = body["result"]["content"][0]["text"].as_str().expect("text");
+    let payload: serde_json::Value = serde_json::from_str(text).expect("tool payload is JSON");
+    assert_eq!(
+        payload["revoked"], key_id,
+        "the tool confirms the revoked key"
+    );
 }
 
 /// Tool failures carry the JSON-RPC code of their blame, never "method
@@ -1201,6 +1293,129 @@ async fn usage_requests_rejects_a_non_integer_limit() {
     );
 }
 
+/// Following `next_cursor` must walk the whole ledger exactly once, in
+/// the same newest-first order the `/usage` API yields for the same rows.
+#[tokio::test]
+async fn usage_requests_follows_the_cursor_through_every_page() {
+    let (app, _dir, ledger, _base) = seeded_surface().await;
+
+    async fn walk_ids(app: Router) -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut cursor: Option<String> = None;
+        // Bounded: a cursor that never advances must fail the test, not hang it.
+        for _ in 0..16 {
+            let uri = match &cursor {
+                Some(cursor) => format!("/usage/requests?limit=1&cursor={cursor}"),
+                None => "/usage/requests?limit=1".to_owned(),
+            };
+            let (status, page) = body_of(app.clone(), get(&uri)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {page}");
+            for row in page["rows"].as_array().expect("rows array") {
+                ids.push(row["request_id"].as_str().expect("request id").to_owned());
+            }
+            cursor = page["next_cursor"].as_str().map(ToOwned::to_owned);
+            if cursor.is_none() {
+                let distinct: std::collections::HashSet<&String> = ids.iter().collect();
+                assert_eq!(
+                    distinct.len(),
+                    ids.len(),
+                    "pages must be disjoint, got {ids:?}"
+                );
+                return ids;
+            }
+        }
+        panic!("cursor paging did not terminate: {ids:?}");
+    }
+
+    let admin_ids = walk_ids(app).await;
+    assert_eq!(
+        admin_ids,
+        ["req-b1", "req-a2", "req-a1"],
+        "every row exactly once, newest first"
+    );
+
+    let api_app = llm_proxy_api::UsageApi::new(&ledger, ADMIN_TOKEN).read_only_router();
+    let api_ids = walk_ids(api_app).await;
+    assert_eq!(
+        api_ids, admin_ids,
+        "the admin route and the /usage API must page identically over one ledger"
+    );
+}
+
+/// `since` is inclusive and `until` exclusive on the ledger time axis,
+/// exactly as on the `/usage` API.
+#[tokio::test]
+async fn usage_requests_honors_since_and_until() {
+    let (app, _dir, _ledger, base) = seeded_surface().await;
+    let rfc3339 = |at: OffsetDateTime| {
+        at.format(&time::format_description::well_known::Rfc3339)
+            .expect("rfc3339")
+    };
+    let ids_of = |page: &serde_json::Value| {
+        page["rows"]
+            .as_array()
+            .expect("rows array")
+            .iter()
+            .filter_map(|row| row["request_id"].as_str().map(ToOwned::to_owned))
+            .collect::<Vec<_>>()
+    };
+
+    let until = rfc3339(base - Duration::from_secs(5));
+    let (status, page) = body_of(app.clone(), get(&format!("/usage/requests?until={until}"))).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        ids_of(&page),
+        ["req-a2", "req-a1"],
+        "until excludes req-b1 at base"
+    );
+
+    let since = rfc3339(base - Duration::from_secs(15));
+    let (status, page) = body_of(app.clone(), get(&format!("/usage/requests?since={since}"))).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        ids_of(&page),
+        ["req-b1", "req-a2"],
+        "since excludes req-a1 at base - 20s"
+    );
+
+    let (status, page) = body_of(
+        app,
+        get(&format!("/usage/requests?since={since}&until={until}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(ids_of(&page), ["req-a2"], "both bounds together");
+}
+
+/// A malformed cursor or bound is the client's 400 in the admin envelope,
+/// the same answers the `/usage` API gives — never a silently first page.
+#[tokio::test]
+async fn usage_requests_rejects_a_bad_cursor_and_bounds() {
+    let (app, _ledger) = surface_with_usage().await;
+    for (query, blame) in [
+        ("cursor=garbage", "cursor"),
+        ("cursor=123:", "cursor"),
+        ("since=not-a-time", "since"),
+        ("until=not-a-time", "until"),
+        (
+            "since=2026-01-02T03:04:05Z&until=2026-01-01T00:00:00Z",
+            "since must be before until",
+        ),
+    ] {
+        let (status, body) = body_of(app.clone(), get(&format!("/usage/requests?{query}"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_eq!(
+            body["error"]["type"].as_str(),
+            Some("invalid_request_error"),
+            "{query} must use the invalid-request envelope, got {body}"
+        );
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(blame),
+            "{query}: the refusal names its blame ({blame}): {message}"
+        );
+    }
+}
 #[tokio::test]
 async fn usage_keys_lists_the_callers() {
     let (app, _ledger) = surface_with_usage().await;

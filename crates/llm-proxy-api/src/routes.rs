@@ -301,15 +301,18 @@ struct SummaryBody {
 }
 
 /// The `source` query parameter: which rows a view covers, observed only by
-/// default.
-fn parse_source(raw: Option<&str>) -> Result<SourceFilter, UsageApiError> {
+/// default. Shared with the admin surface so both answer a bad value with
+/// the same message.
+///
+/// # Errors
+///
+/// The message naming the accepted values when `raw` is present and is not
+/// one of them.
+pub fn parse_source_filter(raw: Option<&str>) -> Result<SourceFilter, String> {
     match raw {
         None => Ok(SourceFilter::Observed),
-        Some(raw) => SourceFilter::parse(raw).ok_or_else(|| {
-            UsageApiError::InvalidParam(format!(
-                "source must be one of observed, reported, all; got {raw:?}"
-            ))
-        }),
+        Some(raw) => SourceFilter::parse(raw)
+            .ok_or_else(|| format!("source must be one of observed, reported, all; got {raw:?}")),
     }
 }
 
@@ -345,7 +348,11 @@ async fn summary(
     };
     let groups = state
         .reader
-        .summary(since_ms, group, parse_source(params.source.as_deref())?)
+        .summary(
+            since_ms,
+            group,
+            parse_source_filter(params.source.as_deref()).map_err(UsageApiError::InvalidParam)?,
+        )
         .await
         .map_err(UsageApiError::Query)?;
     Ok(Json(SummaryBody {
@@ -372,7 +379,7 @@ struct RequestsBody {
     next_cursor: Option<String>,
 }
 
-fn parse_rfc3339_ms(name: &str, raw: &str) -> Result<i64, UsageApiError> {
+fn parse_rfc3339_ms(name: &str, raw: &str) -> Result<i64, String> {
     use time::format_description::well_known::Rfc3339;
     time::OffsetDateTime::parse(raw, &Rfc3339)
         .map(|ts| {
@@ -381,69 +388,106 @@ fn parse_rfc3339_ms(name: &str, raw: &str) -> Result<i64, UsageApiError> {
                 .saturating_add(i64::from(ts.millisecond()))
         })
         .map_err(|_parse_error| {
-            UsageApiError::InvalidParam(format!(
-                "{name} must be an RFC 3339 timestamp like 2026-01-02T03:04:05Z, got {raw:?}"
-            ))
+            format!("{name} must be an RFC 3339 timestamp like 2026-01-02T03:04:05Z, got {raw:?}")
         })
 }
 
-fn parse_cursor(raw: &str) -> Result<(i64, String), UsageApiError> {
+fn parse_cursor(raw: &str) -> Result<(i64, String), String> {
+    let malformed = || "cursor is malformed; pass back the next_cursor value unchanged".to_owned();
     let Some((ts, id)) = raw.split_once(':') else {
-        return Err(UsageApiError::InvalidParam(
-            "cursor is malformed; pass back the next_cursor value unchanged".to_owned(),
-        ));
+        return Err(malformed());
     };
-    let ts: i64 = ts.parse().map_err(|_parse_error| {
-        UsageApiError::InvalidParam(
-            "cursor is malformed; pass back the next_cursor value unchanged".to_owned(),
-        )
-    })?;
+    let ts: i64 = ts.parse().map_err(|_parse_error| malformed())?;
     if id.is_empty() {
-        return Err(UsageApiError::InvalidParam(
-            "cursor is malformed; pass back the next_cursor value unchanged".to_owned(),
-        ));
+        return Err(malformed());
     }
     Ok((ts, id.to_owned()))
 }
 
-async fn requests(
-    State(state): State<UsageState>,
-    Query(params): Query<RequestsParams>,
-) -> Result<Json<RequestsBody>, UsageApiError> {
-    let since_ms = match &params.since {
+/// The validated `since`/`until`/`limit`/`cursor` window of
+/// `GET /usage/requests`, shared by this crate's route and the admin
+/// surface's so both page and refuse identically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestsWindow {
+    /// Rows at or after this UNIX-epoch millisecond timestamp, when
+    /// `since` was given.
+    pub since_ms: Option<i64>,
+    /// Rows before this UNIX-epoch millisecond timestamp, when `until`
+    /// was given.
+    pub until_ms: Option<i64>,
+    /// Page size: 100 unless given, between 1 and the ledger's maximum.
+    pub limit: i64,
+    /// `(timestamp_ms, request_id)` of the last row of the previous page,
+    /// when `cursor` was given.
+    pub cursor: Option<(i64, String)>,
+}
+
+/// Validates the `since`, `until`, `limit` and `cursor` query parameters
+/// of `GET /usage/requests`.
+///
+/// # Errors
+///
+/// The message naming the offending parameter when a timestamp is not
+/// RFC 3339, `since` is not before `until`, `limit` is out of range, or
+/// `cursor` is not a `next_cursor` value this API issued.
+pub fn parse_requests_window(
+    since: Option<&str>,
+    until: Option<&str>,
+    limit: Option<i64>,
+    cursor: Option<&str>,
+) -> Result<RequestsWindow, String> {
+    let since_ms = match since {
         Some(raw) => Some(parse_rfc3339_ms("since", raw)?),
         None => None,
     };
-    let until_ms = match &params.until {
+    let until_ms = match until {
         Some(raw) => Some(parse_rfc3339_ms("until", raw)?),
         None => None,
     };
     if let (Some(since), Some(until)) = (since_ms, until_ms)
         && since >= until
     {
-        return Err(UsageApiError::InvalidParam(
-            "since must be before until".to_owned(),
+        return Err("since must be before until".to_owned());
+    }
+    let limit = limit.unwrap_or(100);
+    if !(1..=MAX_PAGE_LIMIT).contains(&limit) {
+        return Err(format!(
+            "limit must be between 1 and {MAX_PAGE_LIMIT}, got {limit}"
         ));
     }
-    let limit = params.limit.unwrap_or(100);
-    if !(1..=MAX_PAGE_LIMIT).contains(&limit) {
-        return Err(UsageApiError::InvalidParam(format!(
-            "limit must be between 1 and {MAX_PAGE_LIMIT}, got {limit}"
-        )));
-    }
-    let cursor = match &params.cursor {
+    let cursor = match cursor {
         Some(raw) => Some(parse_cursor(raw)?),
         None => None,
     };
+    Ok(RequestsWindow {
+        since_ms,
+        until_ms,
+        limit,
+        cursor,
+    })
+}
+
+async fn requests(
+    State(state): State<UsageState>,
+    Query(params): Query<RequestsParams>,
+) -> Result<Json<RequestsBody>, UsageApiError> {
+    let window = parse_requests_window(
+        params.since.as_deref(),
+        params.until.as_deref(),
+        params.limit,
+        params.cursor.as_deref(),
+    )
+    .map_err(UsageApiError::InvalidParam)?;
     let page = state
         .reader
         .requests(RequestFilter {
-            since_ms,
-            until_ms,
+            since_ms: window.since_ms,
+            until_ms: window.until_ms,
             provider: params.provider,
-            limit,
-            cursor,
-            source: parse_source(params.source.as_deref())?,
+            limit: window.limit,
+            cursor: window.cursor,
+            source: parse_source_filter(params.source.as_deref())
+                .map_err(UsageApiError::InvalidParam)?,
         })
         .await
         .map_err(UsageApiError::Query)?;

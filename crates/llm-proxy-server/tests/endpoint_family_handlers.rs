@@ -1196,6 +1196,7 @@ async fn layer_refusals_on_a_family_path_use_the_openai_error_shape() {
         llm_proxy_core::EndpointFamilyConfig {
             max_body_bytes: 64,
             request_timeout: Duration::from_secs(30),
+            max_response_body_bytes: None,
         },
     );
     let app = build_router(state(config, registry, Arc::new(RecordingBus::new())));
@@ -1888,6 +1889,7 @@ async fn native_layer_refusals_use_the_openai_error_shape() {
         llm_proxy_core::EndpointFamilyConfig {
             max_body_bytes: 64,
             request_timeout: Duration::from_secs(30),
+            max_response_body_bytes: None,
         },
     );
     let app = build_router(state(config, registry, Arc::new(RecordingBus::new())));

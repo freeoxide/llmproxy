@@ -71,3 +71,6 @@ tracing-subscriber = { workspace = true }
 bytes = "1"
 rust_decimal = { workspace = true }
 toml = { workspace = true }
+# Already locked at 0.4.14 (via hyper/reqwest): the h2c prior-knowledge
+# client in tests/host_guard.rs. No new crate enters the lockfile.
+h2 = "0.4"

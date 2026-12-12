@@ -36,6 +36,14 @@ pub async fn apply_replica(
     }
 }
 
+/// The stream-key argument for the Redis usage bus: empty, so
+/// `RedisEventBus` derives `{prefix}:usage` from the store's `[replica]`
+/// prefix instead of every deployment sharing one unprefixed stream.
+#[cfg(feature = "store-redis")]
+fn redis_usage_stream_key_arg() -> &'static str {
+    ""
+}
+
 /// The Redis arm of [`apply_replica`]: shared admission (over the store's
 /// own counters), cooldowns, session pins and usage feed, plus the
 /// rules-rebuild installer the managed-key refresh swaps in.
@@ -65,8 +73,13 @@ async fn redis_replica(
     let affinity = Arc::new(llm_proxy_store_redis::RedisAffinity::new(store.clone()));
     let bus = Arc::new(llm_proxy_store_redis::RedisEventBus::new(
         store.clone(),
-        "usage",
+        redis_usage_stream_key_arg(),
     ));
+    debug_assert!(
+        bus.stream_key().starts_with(prefix),
+        "the usage stream key carries the [replica] prefix: {}",
+        bus.stream_key()
+    );
     tracing::info!(
         prefix = %prefix,
         "replica mode: admission, cooldowns, session pins and usage shared through Redis"
@@ -75,9 +88,26 @@ async fn redis_replica(
         .with_cooldowns(cooldowns)
         .with_affinity(affinity)
         .with_event_bus(bus);
-    let installer = replica_admission_installer(state.clone(), move |auth, providers| {
-        llm_proxy_store_redis::replica_admission_over_config(auth, providers, store.clone())
+    // A hot reload rebuilds admission from the reloaded registry over
+    // this same store (see `AppState::with_admission_rebuilder`); the
+    // managed refresh re-installs it with the merged `[auth]`.
+    state.set_admission_rebuilder({
+        let auth = state.app_config().auth.clone();
+        let store = store.clone();
+        move |providers| {
+            std::sync::Arc::new(llm_proxy_store_redis::replica_admission_over_config(
+                &auth,
+                providers,
+                store.clone(),
+            ))
+        }
     });
+    let installer = replica_admission_installer(
+        state.clone(),
+        std::sync::Arc::new(move |auth, providers| {
+            llm_proxy_store_redis::replica_admission_over_config(auth, providers, store.clone())
+        }),
+    );
     Ok((state, Some(installer)))
 }
 
@@ -134,9 +164,23 @@ async fn postgres_replica(
         .with_cooldowns(cooldowns)
         .with_affinity(affinity)
         .with_event_bus(bus);
-    let installer = replica_admission_installer(state.clone(), move |auth, providers| {
-        llm_proxy_store_postgres::replica_admission_over_config(auth, providers, store.clone())
+    state.set_admission_rebuilder({
+        let auth = state.app_config().auth.clone();
+        let store = store.clone();
+        move |providers| {
+            std::sync::Arc::new(llm_proxy_store_postgres::replica_admission_over_config(
+                &auth,
+                providers,
+                store.clone(),
+            ))
+        }
     });
+    let installer = replica_admission_installer(
+        state.clone(),
+        std::sync::Arc::new(move |auth, providers| {
+            llm_proxy_store_postgres::replica_admission_over_config(auth, providers, store.clone())
+        }),
+    );
     Ok((state, Some(installer)))
 }
 
@@ -176,19 +220,25 @@ fn install_replica_admission(
 
 /// The rules-rebuild closure over the shared store: the counters live in
 /// the store, so a rebuilt step keeps enforcing the same windows and
-/// budgets between replicas.
+/// budgets between replicas. Each rebuild also re-installs the state's
+/// admission rebuilder capturing the merged `[auth]`, so a later hot
+/// reload rebuilds replica rules from the reloaded registry.
 #[cfg(any(feature = "store-redis", feature = "store-postgres"))]
-fn replica_admission_installer<
-    F: Fn(&llm_proxy_core::AuthConfig, &ProviderRegistry) -> llm_proxy_engine::PolicyAdmission
-        + Send
-        + Sync
-        + 'static,
->(
+fn replica_admission_installer(
     state: AppState,
-    rebuild: F,
+    rebuild: std::sync::Arc<
+        dyn Fn(&llm_proxy_core::AuthConfig, &ProviderRegistry) -> llm_proxy_engine::PolicyAdmission
+            + Send
+            + Sync,
+    >,
 ) -> crate::state::AdmissionInstaller {
     Box::new(move |auth| {
         let providers = state.providers();
+        state.set_admission_rebuilder({
+            let auth = auth.clone();
+            let rebuild = std::sync::Arc::clone(&rebuild);
+            move |providers| std::sync::Arc::new(rebuild(&auth, providers))
+        });
         Arc::new(rebuild(auth, &providers)) as Arc<dyn llm_proxy_engine::Admission>
     })
 }
@@ -215,17 +265,19 @@ fn spawn_purge_timer(store: llm_proxy_store_postgres::PostgresStore) {
     });
 }
 
-#[cfg(not(all(feature = "store-redis", feature = "store-postgres")))]
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(all(feature = "store-redis", feature = "store-postgres")))]
     use llm_proxy_adapters::ProviderAdapterRegistry;
+    #[cfg(not(all(feature = "store-redis", feature = "store-postgres")))]
     use llm_proxy_transport::ProxyClient;
 
     /// A `[replica]` config shaped like the one
     /// `tests/redis_replica_managed_keys.rs` boots against, pointed at a
     /// URL with no store behind it: the feature-off refusal must fire
     /// before any connection is attempted.
+    #[cfg(not(all(feature = "store-redis", feature = "store-postgres")))]
     fn replica_config(backend: ReplicaBackend, url: &str) -> AppConfig {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -257,6 +309,7 @@ prefix = "llm-proxy"
     /// The state exactly as `load_toml_state_from_config` builds it before
     /// it calls [`apply_replica`]: the config's phase-shaped client, an
     /// empty registry, the builtin adapters.
+    #[cfg(not(all(feature = "store-redis", feature = "store-postgres")))]
     fn replica_state(config: &AppConfig, registry: &ProviderRegistry) -> AppState {
         let proxy_client =
             ProxyClient::try_with_timeouts(&config.server.upstream_timeouts).unwrap();
@@ -315,6 +368,28 @@ prefix = "llm-proxy"
                 );
             }
             Ok(_) => panic!("a postgres [replica] must never start single-node silently"),
+        }
+    }
+
+    /// The stream key the Redis usage bus writes to is the store-prefixed
+    /// `{prefix}:usage`: with the argument `redis_replica` passes (empty)
+    /// the bus derives it from the store prefix, so two deployments
+    /// sharing one Redis never write into one unprefixed stream. With the
+    /// literal `"usage"` argument this fails (`"usage"`), which is what
+    /// the pre-fix call site passed.
+    #[cfg(feature = "store-redis")]
+    #[tokio::test]
+    async fn the_redis_usage_bus_derives_the_prefixed_stream_key() {
+        let server =
+            llm_proxy_store_redis::test_server::TestRedis::start().expect("bind the test Redis");
+        for prefix in ["tenant-a", "tenant-b"] {
+            let store = llm_proxy_store_redis::RedisStore::connect(&server.url(), prefix)
+                .await
+                .expect("connect the test store");
+            let bus =
+                llm_proxy_store_redis::RedisEventBus::new(store, redis_usage_stream_key_arg());
+            let expected = format!("{prefix}:usage");
+            assert_eq!(bus.stream_key(), expected.as_str());
         }
     }
 }

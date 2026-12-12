@@ -141,7 +141,8 @@ feature)
   creation and revocation times, and the key's admission policy (model
   and provider globs, rate windows, budget). **Never** a plaintext token:
   the issued `<key-id>.<secret>` token is shown exactly once at creation.
-- **Where:** the configured SQLite file.
+- **Where:** the configured SQLite file (WAL mode with a 5 s busy
+  timeout, since the daemon polls the same file).
 - **Retention:** until revoked; revoked rows are kept (they stop
   authenticating immediately) until the operator deletes the store.
 
@@ -166,14 +167,16 @@ features)
   expire on their window TTLs, leases after 1h, pins 24h after their last
   record) or Postgres (the replica schema; window rows and pins are purged
   on a timer). In Redis a cooldown is two keys, its reset and its reason,
-  written and deleted together; their names share no hash tag, so a Redis
-  Cluster deployment needs one.
+  written and deleted together. On a Redis Cluster the configured
+  prefix must carry a hash tag (connect refuses an untagged one), so
+  every key of a deployment shares one slot.
 - **Retention:** budget-window rows live as long as their window plus 48 h
   for late settlements (a week's for 7 days and 48 h, a month's for its
   length and 48 h; in Redis the list of leases holding in one, an hour
   longer); minute rows live two minutes past their minute, day rows
   48 h and session pins 24 h past the member's last answer; usage events
-  live until the operator drains or drops them.
+  live until the operator drains or drops them, or the usage stream's
+  default cap (about 1,000,000 entries) trims them.
 - **Leases never settled** (a crashed replica): Postgres releases what a
   lease held when the purge drops it, an hour after it was made. In Redis
   the lease record expires after 1h; a budget window then takes the

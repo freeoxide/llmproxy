@@ -122,8 +122,13 @@ async fn create_key(
     State(state): State<AdminState>,
     axum::Json(policy): axum::Json<KeyPolicyInput>,
 ) -> Response {
-    match create_key_json(&state.surface, &policy) {
-        Ok(issued) => {
+    // Argon2id and the SQLite insert are blocking work: run them on the
+    // blocking pool, never on a Tokio worker. The closure owns its surface
+    // clone; no lock is held across the await.
+    let surface = Arc::clone(&state.surface);
+    let joined = tokio::task::spawn_blocking(move || create_key_json(&surface, &policy)).await;
+    match joined {
+        Ok(Ok(issued)) => {
             use secrecy::ExposeSecret;
             (
                 StatusCode::CREATED,
@@ -136,7 +141,10 @@ async fn create_key(
             )
                 .into_response()
         }
-        Err(error) => action_error(error),
+        Ok(Err(error)) => action_error(error),
+        Err(join_error) => action_error(AdminActionError::internal(format!(
+            "issuing the key failed: {join_error}"
+        ))),
     }
 }
 
@@ -206,9 +214,17 @@ pub(crate) fn create_key_json(
 }
 
 async fn revoke_key(State(state): State<AdminState>, Path(key_id): Path<String>) -> Response {
-    match revoke_key_json(&state.surface, &key_id) {
-        Ok(()) => (StatusCode::OK, axum::Json(json!({ "revoked": key_id }))).into_response(),
-        Err(error) => action_error(error),
+    // The SQLite update runs on the blocking pool with the issuance.
+    let surface = Arc::clone(&state.surface);
+    let store_key_id = key_id.clone();
+    let joined =
+        tokio::task::spawn_blocking(move || revoke_key_json(&surface, &store_key_id)).await;
+    match joined {
+        Ok(Ok(())) => (StatusCode::OK, axum::Json(json!({ "revoked": key_id }))).into_response(),
+        Ok(Err(error)) => action_error(error),
+        Err(join_error) => action_error(AdminActionError::internal(format!(
+            "revoking the key failed: {join_error}"
+        ))),
     }
 }
 
@@ -296,16 +312,10 @@ struct SummaryParams {
 }
 
 /// The `source` query parameter of the usage views: the proxy's rows only
-/// unless it names another source.
+/// unless it names another source. Parsed by the `/usage` API's parser so
+/// both surfaces refuse a bad value with the same message.
 fn source_param(raw: Option<&str>) -> Result<SourceFilter, AdminActionError> {
-    match raw {
-        None => Ok(SourceFilter::Observed),
-        Some(raw) => SourceFilter::parse(raw).ok_or_else(|| {
-            AdminActionError::invalid(format!(
-                "source must be one of observed, reported, all; got {raw:?}"
-            ))
-        }),
-    }
+    llm_proxy_api::parse_source_filter(raw).map_err(AdminActionError::invalid)
 }
 
 async fn usage_summary(
@@ -345,8 +355,10 @@ async fn usage_requests(
 
 /// One page of request rows over the usage ledger: at most `limit` rows
 /// (100 unless given, never more than [`MAX_PAGE_LIMIT`]) for `provider`
-/// when it is given. A `limit` that is not such an integer is the
-/// client's `400`; a missing usage reader or a failed query is a `500`.
+/// when it is given, bounded by `since`/`until` and continued with
+/// `cursor` — validated by the `/usage` API's own parser, so both surfaces
+/// page and refuse identically. A `limit` that is not such an integer is
+/// the client's `400`; a missing usage reader or a failed query is a `500`.
 async fn usage_requests_page(
     surface: &AdminSurface,
     params: &HashMap<String, String>,
@@ -354,32 +366,34 @@ async fn usage_requests_page(
     let reader = surface.usage_ref().ok_or_else(|| {
         AdminActionError::internal("no usage views were attached to this surface")
     })?;
+    // The query arrives as strings here; only the integer spelling is this
+    // surface's to refuse — the range, bounds and cursor refuse through
+    // the shared parser below.
     let limit = match params.get("limit") {
-        Some(raw) => raw.parse::<i64>().map_err(|parse_error| {
+        Some(raw) => Some(raw.parse::<i64>().map_err(|parse_error| {
             AdminActionError::invalid(format!(
                 "limit must be an integer between 1 and {MAX_PAGE_LIMIT}, got {raw:?} ({parse_error})"
             ))
-        })?,
-        None => 100,
+        })?),
+        None => None,
     };
-    if !(1..=MAX_PAGE_LIMIT).contains(&limit) {
-        return Err(AdminActionError::invalid(format!(
-            "limit must be between 1 and {MAX_PAGE_LIMIT}, got {limit}"
-        )));
-    }
+    let window = llm_proxy_api::parse_requests_window(
+        params.get("since").map(String::as_str),
+        params.get("until").map(String::as_str),
+        limit,
+        params.get("cursor").map(String::as_str),
+    )
+    .map_err(AdminActionError::invalid)?;
     // Observed rows only unless asked otherwise: a reported caller is a
     // label an app chose, not a key.
-    let source = match source_param(params.get("source").map(String::as_str)) {
-        Ok(source) => source,
-        Err(error) => return Err(error),
-    };
+    let source = source_param(params.get("source").map(String::as_str))?;
     reader
         .requests(RequestFilter {
-            since_ms: None,
-            until_ms: None,
+            since_ms: window.since_ms,
+            until_ms: window.until_ms,
             provider: params.get("provider").cloned(),
-            limit,
-            cursor: None,
+            limit: window.limit,
+            cursor: window.cursor,
             source,
         })
         .await

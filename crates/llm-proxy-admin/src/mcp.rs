@@ -326,8 +326,17 @@ async fn call_tool(
                 serde_json::from_value(arguments.clone()).map_err(|error| {
                     ToolFailure::InvalidParams(format!("invalid key policy: {error}"))
                 })?;
-            let issued =
-                crate::routes::create_key_json(surface, &policy).map_err(from_action_error)?;
+            // Argon2id and the SQLite insert are blocking work: run them
+            // on the blocking pool, never on a Tokio worker, as the REST
+            // handler does. The closure owns its surface clone; no lock
+            // is held across the await.
+            let surface = surface.clone();
+            let issued = tokio::task::spawn_blocking(move || {
+                crate::routes::create_key_json(&surface, &policy)
+            })
+            .await
+            .map_err(|error| ToolFailure::Server(format!("issuing the key failed: {error}")))?
+            .map_err(from_action_error)?;
             json!({
                 "key_id": issued.key_id,
                 "token": issued.token.expose_secret(),
@@ -339,9 +348,16 @@ async fn call_tool(
             let key_id = arguments
                 .get("key_id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| ToolFailure::InvalidParams("revoke_key needs key_id".to_owned()))?;
-            crate::routes::revoke_key_json(surface, key_id).map_err(from_action_error)?;
-            json!({ "revoked": key_id })
+                .ok_or_else(|| ToolFailure::InvalidParams("revoke_key needs key_id".to_owned()))?
+                .to_owned();
+            // The SQLite update runs on the blocking pool with issuance.
+            let surface = surface.clone();
+            let revoked = key_id.clone();
+            tokio::task::spawn_blocking(move || crate::routes::revoke_key_json(&surface, &key_id))
+                .await
+                .map_err(|error| ToolFailure::Server(format!("revoking the key failed: {error}")))?
+                .map_err(from_action_error)?;
+            json!({ "revoked": revoked })
         }
         "get_config" => {
             crate::config_view::sanitize_config(surface.config_ref().ok_or_else(|| {

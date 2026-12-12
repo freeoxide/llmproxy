@@ -781,6 +781,7 @@ fn family(max_body_bytes: usize, request_timeout: Duration) -> EndpointFamilyCon
     EndpointFamilyConfig {
         max_body_bytes,
         request_timeout,
+        max_response_body_bytes: None,
     }
 }
 

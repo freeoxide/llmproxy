@@ -151,7 +151,12 @@ pub async fn reload_registry(
 
     // Build and validate the replacement engine from the proposed config
     // before touching anything live — including the config snapshot the
-    // serving engine reads, so a refused build really applies nothing. The
+    // serving engine reads, so a refused build really applies nothing. A
+    // successful build also rebuilds the admission rules from the
+    // reloaded registry (`AppState::with_admission_rebuilder`) over the
+    // same backend and holds them pending; they install into the auth
+    // pair immediately before the engine swap below (no await between),
+    // so new pricing and caps apply with the engine swap, never before. The
     // snapshot swap and the engine swap are two statements. This is safe
     // because the restart-required gate above guarantees the snapshots are
     // equal in everything the engine reads per stage (`[server]`, `[auth]`,
@@ -166,6 +171,12 @@ pub async fn reload_registry(
             )
         })?;
     let _previous_config = state.config_source().swap(next_config);
+    // Install the pair rules the candidate engine was built with in the
+    // same synchronous breath as the engine swap: requests still
+    // running on the old engine keep reserving against the old rules
+    // until this statement, and requests on the new engine see the
+    // new rules from the swap on.
+    state.install_pending_pair_admission();
     let _previous = state.swap_engine(engine);
     Ok(report)
 }
@@ -357,6 +368,41 @@ messages = "messages"
 
 [provider.model_aliases]
 "m" = "{marker_port}"
+"#
+            ),
+        )
+        .expect("provider file");
+    }
+
+    /// A priced provider (model `m` priced, so a budgeted key's cost is
+    /// estimable), optionally with a total in-flight cap.
+    #[cfg(feature = "admin-ui")]
+    fn write_priced_provider(
+        dir: &Path,
+        name: &str,
+        endpoint: &str,
+        concurrency_total: Option<u32>,
+    ) {
+        std::fs::create_dir_all(dir.join("providers")).expect("providers dir");
+        let concurrency = concurrency_total.map_or_else(String::new, |total| {
+            format!("\n[provider.concurrency]\ntotal = {total}\n")
+        });
+        std::fs::write(
+            dir.join(format!("providers/{name}.toml")),
+            format!(
+                r#"[provider]
+name = "{name}"
+api_key = "key-{name}"
+auth_style = "x-api-key"
+[provider.adapters.messages]
+protocol = "anthropic_messages"
+endpoint = "{endpoint}"
+[provider.routes]
+messages = "messages"
+{concurrency}
+[provider.pricing."m"]
+input = "0.000001"
+output = "0.000001"
 "#
             ),
         )
@@ -1275,5 +1321,107 @@ path = "{dir_path}/usage.db"
             Arc::ptr_eq(&before, after),
             "the untouched egress provider keeps its client across reloads"
         );
+    }
+
+    /// Fire one slow call at `provider` (it holds the in-flight slot),
+    /// assert an overlapping call is refused by a cap of 1, then let the
+    /// first call complete. Overlapping calls carry distinct ids and
+    /// hashes so single-flight coalescing cannot mask the admission cap.
+    #[cfg(feature = "admin-ui")]
+    async fn assert_cap_of_one_refuses_the_overlapping_call(
+        engine: &Arc<llm_proxy_engine::Engine>,
+        provider: &str,
+    ) {
+        use llm_proxy_engine::EngineError;
+
+        let in_flight = {
+            let engine = Arc::clone(engine);
+            let request = engine_request(provider)
+                .with_caller("laptop")
+                .with_request_id(format!("req-{provider}-1"))
+                .with_body_hash(format!("hash-{provider}-1"));
+            tokio::spawn(async move { engine.execute(request).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let second = engine
+            .execute(
+                engine_request(provider)
+                    .with_caller("laptop")
+                    .with_request_id(format!("req-{provider}-2"))
+                    .with_body_hash(format!("hash-{provider}-2")),
+            )
+            .await
+            .expect_err("a cap of 1 refuses the overlapping call");
+        assert!(
+            matches!(second, EngineError::Overloaded { .. }),
+            "the overlapping call is refused by the cap, not admitted: {second:?}"
+        );
+        let first = tokio::time::timeout(Duration::from_secs(10), in_flight)
+            .await
+            .expect("in-flight join")
+            .expect("in-flight task")
+            .expect("the in-flight call is priced and completes");
+        assert_eq!(first.core.usage.input_tokens, 3);
+    }
+
+    /// S2-2: on a managed-key daemon the admission step lives in the swap
+    /// pair, so a reload must rebuild the pair rules from the reloaded
+    /// registry. A provider added by the reload (priced, capped) must be
+    /// callable by a budgeted key and must enforce its new cap, a cap
+    /// changed by the reload must take effect, and a lease taken before
+    /// the reload settles on the shared backend.
+    #[cfg(feature = "admin-ui")]
+    #[tokio::test]
+    async fn a_reload_refreshes_managed_admission_pricing_and_caps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (slow_endpoint, _addr) = spawn_echo_upstream(Duration::from_millis(800), 3).await;
+        write_priced_provider(dir.path(), "prov", &slow_endpoint, None);
+        let key_store = dir.path().join("managed-keys.db");
+        let ledger = dir.path().join("usage.db");
+        let path = write_config(
+            dir.path(),
+            &format!(
+                "\n[auth]\nmode = \"client-keys\"\n\n[auth.clients.laptop]\nverifier = \"{PHC_A}\"\n\n[auth.clients.laptop.budget]\nusd_per_day = \"100.00\"\n\n[auth.admin]\ntoken = \"admin-tok\"\nkey_store = \"{}\"\n\n[storage]\npath = \"{}\"\n",
+                key_store.display(),
+                ledger.display()
+            ),
+        );
+        let state = state_for(dir.path()).await;
+        let engine = state.engine().expect("engine builds");
+        // A lease taken before the reload, on the slow provider: it must
+        // complete and settle on the shared backend across the reload.
+        let pre_reload = {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move {
+                engine
+                    .execute(engine_request("prov").with_caller("laptop"))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Add a priced, capped provider and reload.
+        write_priced_provider(dir.path(), "fresh", &slow_endpoint, Some(1));
+        reload_registry(&state, &path, None)
+            .await
+            .expect("the reload applies");
+
+        let pre_reload = tokio::time::timeout(Duration::from_secs(10), pre_reload)
+            .await
+            .expect("pre-reload join")
+            .expect("pre-reload task")
+            .expect("the pre-reload lease settles on the shared backend");
+        assert_eq!(pre_reload.core.usage.input_tokens, 3);
+
+        let engine = state.engine().expect("post-reload engine");
+        assert_cap_of_one_refuses_the_overlapping_call(&engine, "fresh").await;
+
+        // Change an existing provider cap by reload: uncapped -> 1.
+        write_priced_provider(dir.path(), "prov", &slow_endpoint, Some(1));
+        reload_registry(&state, &path, None)
+            .await
+            .expect("the second reload applies");
+        let engine = state.engine().expect("engine after the cap change");
+        assert_cap_of_one_refuses_the_overlapping_call(&engine, "prov").await;
     }
 }

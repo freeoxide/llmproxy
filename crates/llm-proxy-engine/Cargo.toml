@@ -35,6 +35,7 @@ time = { workspace = true }
 toml = { workspace = true }
 secrecy = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "fs"] }
 tokio-util = { workspace = true }
@@ -44,4 +45,3 @@ uuid = { workspace = true }
 [dev-dependencies]
 axum = { workspace = true, features = ["macros", "json"] }
 llm-proxy-storage = { workspace = true, features = ["test-utils", "sqlite"] }
-sha2 = "0.10"

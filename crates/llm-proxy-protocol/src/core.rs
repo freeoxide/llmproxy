@@ -717,12 +717,26 @@ pub enum StopReason {
 /// Token usage statistics; must carry [`UsageProvenance`] — never report
 /// fabricated or zero-filled usage as `ProviderReported`. Counts are `i32`,
 /// matching provider wire formats.
+///
+/// Counting invariant: `output_tokens` is the provider's total output-token
+/// count and already includes `reasoning_tokens`; the reasoning field is the
+/// reasoning subset of that total, reported separately so it can be priced
+/// apart — never add the two together. `input_tokens`, by contrast, is net
+/// of cache: `cache_read_input_tokens` and `cache_creation_input_tokens`
+/// are prompt tokens not counted in it (the Anthropic wire semantics every
+/// client encoder adds back when a dialect's prompt total includes them),
+/// so a prompt total adds them to `input_tokens` while an output total
+/// never adds reasoning.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Usage {
-    /// Number of tokens in the prompt.
+    /// Number of tokens in the prompt, net of cache reads/creation:
+    /// cache tokens are not counted in it, so a prompt total adds
+    /// `cache_read_input_tokens` and `cache_creation_input_tokens` back.
     pub input_tokens: i32,
-    /// Number of tokens in the completion.
+    /// Number of tokens in the completion, inclusive of reasoning:
+    /// `reasoning_tokens` is the reasoning subset of this total, never
+    /// added on top of it.
     pub output_tokens: i32,
     /// Reasoning token count (OpenAI/Responses-style).
     pub reasoning_tokens: Option<i32>,
