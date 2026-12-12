@@ -826,7 +826,98 @@ fn clamp_string_at_zero(db: &Arc<Db>, key: &str) {
 
 /// Pinned FNV-1a digest of crate::SETTLE_LEASE: repin only together with the handler below.
 #[cfg(test)]
-const SETTLE_LEASE_DIGEST: u64 = 0x1bb0_e602_7a16_c4da;
+const SETTLE_LEASE_DIGEST: u64 = 0x28be_61df_a3a3_f2fe;
+
+/// The settle script's up-front type check, natively: exactly the
+/// keys the settlement would write, conditionally as the Lua checks
+/// them (charged spent, nonzero reservation release, the tok net
+/// move, held slots, and per window hold by mode). Answers the
+/// {-1, KEYS index} reply for the first wrong-typed key.
+fn settle_type_reply(db: &Arc<Db>, keys: &[String], argv: &[String]) -> Option<String> {
+    let check = |at: usize, types: &[&str]| -> Option<String> {
+        let Some(key) = keys.get(at) else {
+            return Some(error("EVAL needs the settlement keys"));
+        };
+        if types.contains(&key_type_name(db, key).as_str()) {
+            None
+        } else {
+            Some(reply2(-1, i64::try_from(at + 1).unwrap_or(i64::MAX)))
+        }
+    };
+    if let Some(reply) = check(1, &["none", "zset"]) {
+        return Some(reply);
+    }
+    if argv.get(2).map(String::as_str) == Some("1")
+        && let Some(reply) = check(2, &["none", "string"])
+    {
+        return Some(reply);
+    }
+    if arg_i64(argv, 5) != 0
+        && let Some(reply) = check(3, &["none", "string"])
+    {
+        return Some(reply);
+    }
+    let reserved_tokens = arg_i64(argv, 8);
+    let tok_key = keys.get(4).map_or("", String::as_str);
+    let tok_existed = reserved_tokens > 0 && live_string_value(db, tok_key).is_some();
+    let delta = arg_i64(argv, 7) - if tok_existed { reserved_tokens } else { 0 };
+    if (delta != 0 || tok_existed)
+        && let Some(reply) = check(4, &["none", "string"])
+    {
+        return Some(reply);
+    }
+    if argv.get(10).map(String::as_str) == Some("1")
+        && let Some(reply) = check(5, &["none", "string"])
+    {
+        return Some(reply);
+    }
+    if argv.get(11).map(String::as_str) == Some("1")
+        && let Some(reply) = check(6, &["none", "string"])
+    {
+        return Some(reply);
+    }
+    let num_windows = usize::try_from(arg_i64(argv, 12).max(0)).unwrap_or(0);
+    for index in 0..num_windows {
+        let key_base = 7usize.saturating_add(index.saturating_mul(3));
+        let arg_base = 13usize.saturating_add(index.saturating_mul(5));
+        let reserved = arg_i64(argv, arg_base);
+        match arg_i64(argv, arg_base + 4) {
+            2 => {
+                if let Some(reply) = check(key_base, &["none", "string"]) {
+                    return Some(reply);
+                }
+                if let Some(reply) = check(key_base + 1, &["none", "hash"]) {
+                    return Some(reply);
+                }
+            }
+            1 => {
+                if let Some(reply) = check(key_base + 2, &["none", "string"]) {
+                    return Some(reply);
+                }
+                if let Some(reply) = check(key_base + 1, &["none", "hash"]) {
+                    return Some(reply);
+                }
+                if reserved != 0
+                    && let Some(reply) = check(key_base, &["none", "string"])
+                {
+                    return Some(reply);
+                }
+            }
+            0 => {
+                if let Some(reply) = check(key_base + 1, &["none", "hash"]) {
+                    return Some(reply);
+                }
+                if reserved != 0
+                    && let Some(reply) = check(key_base, &["none", "string"])
+                {
+                    return Some(reply);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
 
 fn handle_eval_settle_lease(db: &Arc<Db>, rest: &[String]) -> String {
     let Some(numkeys) = rest.get(1).and_then(|value| value.parse::<usize>().ok()) else {
@@ -846,7 +937,10 @@ fn handle_eval_settle_lease(db: &Arc<Db>, rest: &[String]) -> String {
         return error("EVAL needs the settlement keys");
     };
     if live_string_value(db, record_key).as_deref() != argv.first().map(String::as_str) {
-        return integer(0);
+        return reply2(0, 0);
+    }
+    if let Some(reply) = settle_type_reply(db, keys, argv) {
+        return reply;
     }
     {
         let mut map = db
@@ -891,7 +985,7 @@ fn handle_eval_settle_lease(db: &Arc<Db>, rest: &[String]) -> String {
         let _ = decr_clamped_string_value(db, model_key, 1);
     }
     settle_lease_windows_mirror(db, keys, argv, lease);
-    integer(1)
+    reply2(1, 0)
 }
 
 fn release_settle_hold(db: &Arc<Db>, listed: &str, taken: &str, lease: &str, reserved: i64) {
@@ -1129,6 +1223,10 @@ fn key_type_name(db: &Arc<Db>, key: &str) -> String {
         }
     }
     "none".to_owned()
+}
+
+fn reply2(code: i64, a: i64) -> String {
+    format!("*2\r\n{}{}", integer(code), integer(a))
 }
 
 fn reply4(code: i64, a: i64, b: i64, c: i64) -> String {
@@ -1747,6 +1845,10 @@ fn handle(args: &[String], db: &Arc<Db>) -> String {
                 _ => String::new(),
             };
             bulk(Some(&payload))
+        }
+        "TYPE" => {
+            let key = rest.first().map(String::as_str).unwrap_or_default();
+            simple(&key_type_name(db, key))
         }
         "AUTH" | "SELECT" | "CLIENT" | "COMMAND" => simple("OK"),
         "HELLO" => error("unknown command 'HELLO'"),

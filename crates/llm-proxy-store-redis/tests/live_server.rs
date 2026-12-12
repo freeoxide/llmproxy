@@ -1218,6 +1218,80 @@ async fn rekey_windows_on_the_real_cluster() {
     live_rekey_windows_growth(store.clone(), &url, "{llm-proxy-test}").await;
     live_rekey_windows_refusals(store, &url, "{llm-proxy-test}").await;
 }
+/// Follow-up R Step 2.1 live: a wrong-typed spent counter aborts
+/// settlement before the claim with WrongKeyType naming the key; the
+/// record and day reservation stand, and the retried settlement
+/// lands in full once the seed is removed.
+#[tokio::test]
+#[ignore = "needs a live Redis; set LLM_PROXY_TEST_REDIS"]
+async fn settlement_aborts_before_the_claim_on_a_wrong_type_counter_on_the_real_server() {
+    use redis::AsyncCommands;
+    let store = store().await;
+    let caller = fresh_caller("settype");
+    let admission = replica_admission(
+        budgeted_keys(&caller, "3"),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    );
+    let ticket = admission.reserve(&claim(&caller)).await.expect("reserve");
+    let lease = ticket.lease.clone().expect("a lease");
+    let now = OffsetDateTime::now_utc();
+    let day = format!(
+        "{:04}{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    );
+    let spent_key = format!("livesrv:ad:spent:{caller}:{day}");
+    let resv_key = format!("livesrv:ad:resv:{caller}:{day}");
+    let mut raw = conn_of().await;
+    let resv_before: Option<String> = raw.get(&resv_key).await.expect("read reservation");
+    assert!(resv_before.is_some(), "the day reservation stands");
+
+    let _: usize = raw
+        .hset(&spent_key, "seed", "1")
+        .await
+        .expect("seed a hash");
+    let backend = RedisAdmissionBackend::new(store);
+    let settlement = Settlement {
+        now,
+        succeeded: true,
+        usage_tokens: Some(400),
+        charged_usd: Some(600_000),
+    };
+    let error = backend
+        .settle_async(&lease, &settlement)
+        .await
+        .expect_err("a wrong-typed spent key aborts the settlement");
+    assert!(
+        matches!(
+            error,
+            llm_proxy_store_redis::RedisStoreError::WrongKeyType { .. }
+        ) && error.to_string().contains(&spent_key),
+        "the error names the offending key, got {error:?}"
+    );
+    let record: Option<String> = raw
+        .get(format!("livesrv:lease:{}", lease.as_str()))
+        .await
+        .expect("read the record");
+    assert!(record.is_some(), "the lease record is intact for a retry");
+    let resv_after: Option<String> = raw.get(&resv_key).await.expect("read reservation");
+    assert_eq!(resv_after, resv_before, "the day reservation is untouched");
+
+    let _: i64 = raw.del(&spent_key).await.expect("remove the seed");
+    backend
+        .settle_async(&lease, &settlement)
+        .await
+        .expect("the retried settlement lands in full");
+    let spent: Option<String> = raw.get(&spent_key).await.expect("read spent");
+    assert_eq!(spent.as_deref(), Some("600000"));
+    let record: Option<String> = raw
+        .get(format!("livesrv:lease:{}", lease.as_str()))
+        .await
+        .expect("read the record");
+    assert_eq!(record, None);
+}
 fn cluster_url() -> Option<String> {
     std::env::var("LLM_PROXY_TEST_REDIS_CLUSTER").ok()
 }

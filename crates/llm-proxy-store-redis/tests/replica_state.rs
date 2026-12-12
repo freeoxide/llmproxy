@@ -4438,3 +4438,83 @@ async fn failover_to_a_pricier_member_reprices_the_cost_hold_on_redis() {
     rw_settle_failed(&backend, &lease, sunday).await;
     assert!(matches!(server.get(&cost_key).as_deref(), None | Some("0")));
 }
+
+/// Follow-up R Step 2.1: a wrong-typed counter key aborts settlement
+/// before the lease is claimed: the error names the key, the record
+/// and every counter stand untouched, and after the operator removes
+/// the offending key the same settlement retries and lands in full.
+#[tokio::test]
+async fn settlement_aborts_before_the_claim_on_a_wrong_type_counter() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = rw_sunday();
+    let store = RedisStore::connect(&server.url(), "settle-type")
+        .await
+        .expect("connect");
+    let admission = replica_admission(budgeted("3"), pricing(), HashMap::new(), store.clone())
+        .with_clock({
+            let c = Arc::clone(&clock);
+            move || c()
+        });
+    let ticket = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("reserve");
+    let lease = ticket.lease.clone().expect("a lease");
+    let day = day_stamp(sunday);
+    let spent_key = format!("settle-type:ad:spent:key:{day}");
+    let resv_key = format!("settle-type:ad:resv:key:{day}");
+    assert_eq!(server.get(&resv_key).as_deref(), Some("1000000"));
+
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: usize = raw
+        .hset(&spent_key, "seed", "1")
+        .await
+        .expect("seed a hash");
+
+    let backend = RedisAdmissionBackend::new(store);
+    let settlement = Settlement {
+        now: sunday,
+        succeeded: true,
+        usage_tokens: Some(400),
+        charged_usd: Some(600_000),
+    };
+    let error = backend
+        .settle_async(&lease, &settlement)
+        .await
+        .expect_err("a wrong-typed spent key aborts the settlement");
+    assert!(
+        matches!(
+            error,
+            llm_proxy_store_redis::RedisStoreError::WrongKeyType { .. }
+        ) && error.to_string().contains(&spent_key),
+        "the error names the offending key, got {error:?}"
+    );
+    assert!(
+        server
+            .get(&format!("settle-type:lease:{}", lease.as_str()))
+            .is_some(),
+        "the lease record is intact for a retry"
+    );
+    assert_eq!(
+        server.get(&resv_key).as_deref(),
+        Some("1000000"),
+        "the day reservation is untouched"
+    );
+
+    let _: i64 = raw.del(&spent_key).await.expect("remove the seed");
+    backend
+        .settle_async(&lease, &settlement)
+        .await
+        .expect("the retried settlement lands in full");
+    assert_eq!(server.get(&spent_key).as_deref(), Some("600000"));
+    assert_eq!(
+        server.get(&format!("settle-type:lease:{}", lease.as_str())),
+        None
+    );
+    assert!(matches!(server.get(&resv_key).as_deref(), None | Some("0")));
+}

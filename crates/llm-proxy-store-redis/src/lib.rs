@@ -35,8 +35,8 @@
 //! (`{prefix}:leases`, score = deadline unix-ms).
 //! A replica that dies before settling never releases its own counters,
 //! so [`spawn_reaper`] runs on every replica: past the lease's deadline
-//! it releases exactly what settlement releases — once, claimed by the
-//! record's `DEL` reply count. The admit writes the index entry first and
+//! it releases exactly what settlement releases — once, claimed by
+//! comparing the stored record bytes. The admit writes the index entry first and
 //! the record second, both before any counter moves: the hold a budget
 //! window takes is listed under its lease as it is taken, and a listed
 //! hold with no record reads as a dead lease's, which the next check
@@ -60,9 +60,14 @@
 //! have taken the listing with the record atomically), which is what
 //! the in-admission reap in the budget-window script relies on. The
 //! reaper claims a lease the same way, with the same script and no
-//! settlement. Because the whole settlement is one script, a failed
+//! settlement. Because the whole settlement is one script, a lost
 //! round trip either applied it fully or not at all: when it did not
 //! apply, the record is still there and a retried settle works.
+//! Wrong-typed keys are detected before the claim and abort with the
+//! record intact; other runtime errors inside the script (such as a
+//! non-numeric counter value) can still abort part-way, after which
+//! the record may already be deleted by that claim and the remaining
+//! counters end only at their TTLs or the reaper.
 //!
 //! Money moves as integer micro-USD (`INCRBY`), never a float, matching
 //! the engine's money rule.
@@ -129,6 +134,18 @@ pub enum RedisStoreError {
         url: String,
         /// The untagged prefix that was refused.
         prefix: String,
+    },
+    /// Settlement aborted before any counter moved because a key it
+    /// would write has the wrong type; the lease record is intact, so
+    /// settling again after the key is fixed works.
+    #[error(
+        "admission settlement aborted before any counter moved; key {key} has the wrong type ({key_type})"
+    )]
+    WrongKeyType {
+        /// The offending key, by its declared name.
+        key: String,
+        /// What TYPE reported for it ("unknown" when even that failed).
+        key_type: String,
     },
     /// A stored lease record could not be decoded.
     #[error("stored admission lease is corrupt: {0}")]
@@ -499,10 +516,24 @@ return {1, held_now, spent}
 ///
 /// Every key the script touches is declared in KEYS (the caller builds
 /// the explicit list from the record); no key name is built inside
-/// Lua. Returns 1 when the lease was claimed and settled, 0 when the
-/// record had already changed or gone.
+/// Lua. Before the claim it type-checks every key it will write
+/// (conditionally, exactly where the moves below would touch them)
+/// and aborts with -1 and the KEYS index before deleting anything
+/// when one has the wrong type. Returns {1, 0} when the lease was
+/// claimed and settled, {0, 0} when the record had already changed
+/// or gone, {-1, index} on a wrong-typed key.
 pub(crate) const SETTLE_LEASE: &str = r#"
 if redis.replicate_commands then redis.replicate_commands() end
+local function type_name(key)
+  local t = redis.call('TYPE', key)
+  if type(t) == 'table' then return t.ok end
+  return t
+end
+local function is_type(key, expected)
+  local name = type_name(key)
+  return name == 'none' or name == expected
+end
+if not is_type(KEYS[1], 'string') then return {-1, 1} end
 local function decr_clamped(key, amount)
   if amount == 0 then return 0 end
   if redis.call('EXISTS', key) == 0 then return 0 end
@@ -513,7 +544,41 @@ local function decr_clamped(key, amount)
   end
   return v
 end
-if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {0, 0} end
+if not is_type(KEYS[2], 'zset') then return {-1, 2} end
+if tonumber(ARGV[3]) == 1 and not is_type(KEYS[3], 'string') then return {-1, 3} end
+if (tonumber(ARGV[6]) or 0) ~= 0 and not is_type(KEYS[4], 'string') then return {-1, 4} end
+local tok_reserved_pre = tonumber(ARGV[9]) or 0
+local tok_existed_pre = tok_reserved_pre > 0 and redis.call('EXISTS', KEYS[5]) == 1
+local tok_delta_pre = tonumber(ARGV[8]) or 0
+if tok_existed_pre then tok_delta_pre = tok_delta_pre - tok_reserved_pre end
+if (tok_delta_pre ~= 0 or tok_existed_pre) and not is_type(KEYS[5], 'string') then
+  return {-1, 5}
+end
+if tonumber(ARGV[11]) == 1 and not is_type(KEYS[6], 'string') then return {-1, 6} end
+if tonumber(ARGV[12]) == 1 and not is_type(KEYS[7], 'string') then return {-1, 7} end
+local num_windows_pre = tonumber(ARGV[13]) or 0
+for i = 1, num_windows_pre do
+  local key_base = 8 + (i - 1) * 3
+  local arg_base = 14 + (i - 1) * 5
+  local reserved_pre = tonumber(ARGV[arg_base]) or 0
+  local mode_pre = tonumber(ARGV[arg_base + 4]) or 0
+  if mode_pre == 2 then
+    if not is_type(KEYS[key_base], 'string') then return {-1, key_base} end
+    if not is_type(KEYS[key_base + 1], 'hash') then return {-1, key_base + 1} end
+  elseif mode_pre == 1 then
+    if not is_type(KEYS[key_base + 2], 'string') then return {-1, key_base + 2} end
+    if not is_type(KEYS[key_base + 1], 'hash') then return {-1, key_base + 1} end
+    if reserved_pre ~= 0 and not is_type(KEYS[key_base], 'string') then
+      return {-1, key_base}
+    end
+  elseif mode_pre == 0 then
+    if not is_type(KEYS[key_base + 1], 'hash') then return {-1, key_base + 1} end
+    if reserved_pre ~= 0 and not is_type(KEYS[key_base], 'string') then
+      return {-1, key_base}
+    end
+  end
+end
 redis.call('DEL', KEYS[1])
 redis.call('ZREM', KEYS[2], ARGV[2])
 if tonumber(ARGV[3]) == 1 then
@@ -570,7 +635,7 @@ for i = 1, num_windows do
     if removed == 1 then decr_clamped(taken, reserved) end
   end
 end
-return 1
+return {1, 0}
 "#;
 
 /// Re-price a lease's budget-window holds on failover as one atomic
@@ -874,10 +939,16 @@ impl RedisAdmissionBackend {
     /// # Errors
     ///
     /// [`RedisStoreError::Command`] when Redis fails,
+    /// [`RedisStoreError::WrongKeyType`] when a key the settlement
+    /// would write has the wrong type (the record is intact),
     /// [`RedisStoreError::CorruptLease`] when the stored record does not
-    /// decode. Because the settlement is one script, a failure either
-    /// applied it fully or not at all: when it did not apply, the
-    /// record is still there and a retried settle works; a record that
+    /// decode. A lost reply either applied the whole settlement or
+    /// not at all, and when it did not apply a retried settle works.
+    /// Wrong-typed keys are detected before the claim and surface as
+    /// [`RedisStoreError::WrongKeyType`] naming the key, with the
+    /// record intact for a retry once fixed; other runtime errors
+    /// inside the script (such as a non-numeric counter value) can
+    /// still abort part-way. A record that
     /// does not decode stays until the reaper logs it, deletes it with
     /// its index entry and moves on (releasing nothing, since a corrupt
     /// record names nothing reliably).
@@ -1061,16 +1132,51 @@ impl RedisAdmissionBackend {
         for arg in &args {
             command.arg(arg);
         }
-        let claimed: i64 = command.query_async(conn).await?;
-        if claimed == 0 {
+        let reply: Vec<i64> = command.query_async(conn).await?;
+        if reply.len() != 2 {
+            return Err(RedisStoreError::WrongKeyType {
+                key: "<settle script reply>".to_owned(),
+                key_type: format!("answered {reply:?}"),
+            });
+        }
+        let (code, detail) = (
+            reply.first().copied().unwrap_or(0),
+            reply.get(1).copied().unwrap_or(0),
+        );
+        if code == -1 {
+            return Err(self.settle_wrong_type(conn, &keys, detail).await);
+        }
+        if code == 0 {
             tracing::debug!(
                 lease,
                 "admission settle lost the claim to a concurrent settle or reap; the winner moved every counter"
             );
         }
-        Ok(claimed != 0)
+        Ok(code == 1)
     }
 
+    /// The WrongKeyType error for a settle script that aborted on
+    /// the KEYS index `detail` (1-based): kinds the key with a TYPE
+    /// query ("unknown" when even that fails) so the error names the
+    /// offending key and its actual type.
+    async fn settle_wrong_type(
+        &self,
+        conn: &mut ConnectionManager,
+        keys: &[String],
+        detail: i64,
+    ) -> RedisStoreError {
+        let index = usize::try_from(detail).unwrap_or(0);
+        let key = index
+            .checked_sub(1)
+            .and_then(|at| keys.get(at))
+            .cloned()
+            .unwrap_or_default();
+        let key_type: String = match redis::cmd("TYPE").arg(&key).query_async(conn).await {
+            Ok(found) => found,
+            Err(_) => "unknown".to_owned(),
+        };
+        RedisStoreError::WrongKeyType { key, key_type }
+    }
     /// Builds the REKEY_WINDOWS key list, per-hold plans and arguments
     /// from the record read: per hold, in record order, the taken
     /// counter, its held hash and, for a cost hold, the bucket's spent
