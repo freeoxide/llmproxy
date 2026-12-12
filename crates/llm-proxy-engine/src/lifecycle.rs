@@ -2909,6 +2909,12 @@ async fn emit_final_events(
     stream: StreamId,
     events: Vec<CoreEvent>,
 ) -> FinalEmit {
+    // Capture the whole batch's lifecycle state first: usage a decoder
+    // reports after an event a guard rejects (same batch) was still
+    // reported by the provider and must be billed.
+    for core_event in &events {
+        capture_state(ctx, core_event);
+    }
     for core_event in events {
         capture_state(ctx, &core_event);
         if let Some(error) = vet_event(inner, stream, &core_event).await {
@@ -4017,6 +4023,13 @@ async fn stream_committed(
                                     break 'outer;
                                 }
                             };
+                            // Capture the whole decoded batch's state
+                            // before vetting any of it: usage reported
+                            // after a rejecting event in this batch was
+                            // still reported by the provider and is billed.
+                            for core_event in &core_events {
+                                capture_state(ctx, core_event);
+                            }
                             for core_event in core_events {
                                 capture_state(ctx, &core_event);
                                 if let Some(error) = vet_event(inner, ctx.stream_id, &core_event).await {

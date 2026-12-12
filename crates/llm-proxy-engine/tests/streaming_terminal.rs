@@ -729,3 +729,121 @@ async fn a_recording_guard_on_a_clean_stream_sees_every_forwarded_event() {
     assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
     assert!(matches!(rows[0], Terminal::Completed(3)), "{rows:?}");
 }
+
+/// A decoder whose marker frame decodes to a rejecting text delta followed
+/// by a usage delta in the same batch: the usage after the rejecting event
+/// was still reported by the provider in that batch.
+#[derive(Debug)]
+struct BatchUsageDecoder {
+    inner: Box<dyn ProviderStreamDecoder + Send>,
+}
+
+impl ProviderStreamDecoder for BatchUsageDecoder {
+    fn decode_frame(&mut self, frame: &SseFrame) -> Result<Vec<CoreEvent>, ProviderError> {
+        if frame.data.contains("BATCH_SECRET") {
+            let mut usage = llm_proxy_protocol::core::Usage::default();
+            usage.output_tokens = 7;
+            return Ok(vec![
+                CoreEvent::TextDelta {
+                    index: 0,
+                    text: "SECRET2".to_owned(),
+                },
+                CoreEvent::UsageDelta { usage },
+            ]);
+        }
+        self.inner.decode_frame(frame)
+    }
+    fn finish(&mut self) -> Result<Vec<CoreEvent>, ProviderError> {
+        self.inner.finish()
+    }
+    fn saw_terminal(&self) -> bool {
+        self.inner.saw_terminal()
+    }
+}
+
+#[derive(Debug)]
+struct BatchUsageAdapter {
+    inner: AnthropicAdapter,
+}
+
+impl ProviderAdapter for BatchUsageAdapter {
+    fn protocol(&self) -> ProtocolName {
+        ProtocolName::new("e2_batch_stream")
+    }
+    fn encode_request(
+        &self,
+        core: &CoreRequest,
+        target: &ProviderAdapterTarget,
+        client: &ClientWireRequest,
+    ) -> Result<ProxyRequest, ProviderError> {
+        self.inner.encode_request(core, target, client)
+    }
+    fn decode_response(
+        &self,
+        bytes: &[u8],
+        target: &ProviderAdapterTarget,
+    ) -> Result<llm_proxy_protocol::core::CoreResponse, ProviderError> {
+        self.inner.decode_response(bytes, target)
+    }
+    fn new_stream_decoder(
+        &self,
+        target: &ProviderAdapterTarget,
+    ) -> Box<dyn ProviderStreamDecoder + Send> {
+        Box::new(BatchUsageDecoder {
+            inner: Box::new(self.inner.new_stream_decoder(target)),
+        })
+    }
+}
+
+#[tokio::test]
+async fn usage_reported_after_a_rejecting_event_in_the_same_batch_is_still_billed() {
+    let frames = vec![
+        START.to_owned(),
+        TEXT_HELLO.to_owned(),
+        "data: {\"type\":\"BATCH_SECRET\"}\n\n".to_owned(),
+        STOP.to_owned(),
+    ];
+    let endpoint = spawn_upstream(sse_router(frames)).await;
+    let bus = Arc::new(RecordingBus::new());
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint, "e2_batch_stream")])
+        .expect("provider registry");
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .adapters({
+            let mut adapters = llm_proxy_adapters::ProviderAdapterRegistry::new();
+            adapters
+                .register(Arc::new(BatchUsageAdapter {
+                    inner: AnthropicAdapter::new(),
+                }))
+                .expect("register batch adapter");
+            Arc::new(adapters)
+        })
+        .guard(Arc::new(StreamGuard {
+            behaviour: StreamGuardBehaviour::RejectSecret,
+            seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+
+    let events = collect(&engine, "req-batch-usage").await;
+    assert_eq!(
+        text_deltas(&events),
+        vec!["hello ".to_owned()],
+        "the secret delta is not forwarded: {events:?}"
+    );
+    assert_eq!(
+        error_messages(&events).len(),
+        1,
+        "one guard error: {events:?}"
+    );
+    let rows = terminal_rows(&bus, "req-batch-usage");
+    assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
+    match &rows[0] {
+        Terminal::Failed(_, _, output) => assert_eq!(
+            *output, 7,
+            "the usage decoded in the rejecting batch (after the rejected event) is billed"
+        ),
+        other => panic!("guard rejection is a failure row, got {other:?}"),
+    }
+}
