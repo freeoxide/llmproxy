@@ -775,6 +775,111 @@ impl PostgresAdmissionBackend {
         Ok(())
     }
 
+    /// Releases one in-flight member slot inside `tx`.
+    async fn release_member_slot(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        member: &str,
+    ) -> Result<(), EngineError> {
+        tx.execute(
+            "UPDATE admission_inflight_members \
+             SET count = GREATEST(count - 1, 0) WHERE member = $1",
+            &[&member],
+        )
+        .await
+        .map_err(|error| store_error(&error))?;
+        Ok(())
+    }
+
+    /// Releases one in-flight member-model slot inside `tx`.
+    async fn release_model_slot(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        member: &str,
+        model: &str,
+    ) -> Result<(), EngineError> {
+        tx.execute(
+            "UPDATE admission_inflight_models \
+             SET count = GREATEST(count - 1, 0) WHERE member = $1 AND model = $2",
+            &[&member, &model],
+        )
+        .await
+        .map_err(|error| store_error(&error))?;
+        Ok(())
+    }
+
+    /// Moves a lease's in-flight member slot from the old member to the
+    /// new one inside `tx`, touching the two rows in deterministic
+    /// lexicographic order: bytewise name order, which is the
+    /// COLLATE "C" order `release_expired_slot_holds` walks. Two
+    /// concurrent rekeys in opposite directions (A to B and B to A, by
+    /// different callers, so no caller lock serialises them) therefore
+    /// queue on the same first row instead of each holding the row the
+    /// other needs next. A refusal rolls the whole transaction back, so
+    /// releasing the old slot before acquiring the new one can never
+    /// strand the lease slotless.
+    async fn move_member_slot(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        old: &str,
+        held: bool,
+        new: &str,
+        cap: Option<u32>,
+    ) -> Result<(), EngineError> {
+        match (cap, held) {
+            (None, false) => Ok(()),
+            (Some(cap), false) => self.acquire_member_slot(tx, new, Some(cap)).await,
+            (None, true) => self.release_member_slot(tx, old).await,
+            (Some(cap), true) => {
+                if new <= old {
+                    self.acquire_member_slot(tx, new, Some(cap)).await?;
+                    self.release_member_slot(tx, old).await
+                } else {
+                    self.release_member_slot(tx, old).await?;
+                    self.acquire_member_slot(tx, new, Some(cap)).await
+                }
+            }
+        }
+    }
+
+    /// Moves a lease's in-flight model slot from the old
+    /// `(member, model)` pair to the new one inside `tx`, in the same
+    /// deterministic lexicographic order as `move_member_slot`, by
+    /// `(member, model)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the old and new (member, model) pairs plus the cap are one slot move"
+    )]
+    async fn move_model_slot(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        old_member: &str,
+        old_model: &str,
+        held: bool,
+        new_member: &str,
+        new_model: &str,
+        cap: Option<u32>,
+    ) -> Result<(), EngineError> {
+        match (cap, held) {
+            (None, false) => Ok(()),
+            (Some(cap), false) => {
+                self.acquire_model_slot(tx, new_member, new_model, Some(cap))
+                    .await
+            }
+            (None, true) => self.release_model_slot(tx, old_member, old_model).await,
+            (Some(cap), true) => {
+                if (new_member, new_model) <= (old_member, old_model) {
+                    self.acquire_model_slot(tx, new_member, new_model, Some(cap))
+                        .await?;
+                    self.release_model_slot(tx, old_member, old_model).await
+                } else {
+                    self.release_model_slot(tx, old_member, old_model).await?;
+                    self.acquire_model_slot(tx, new_member, new_model, Some(cap))
+                        .await
+                }
+            }
+        }
+    }
     /// Settlement of a lease's budget-window holds: each is released into
     /// the bucket it was made in, and what the request used is charged to
     /// the bucket current at settlement, so nothing is dropped at a
@@ -1420,27 +1525,23 @@ impl AdmissionBackend for PostgresAdmissionBackend {
             .await?;
         }
 
-        self.acquire_member_slot(&tx, member, member_cap).await?;
-        self.acquire_model_slot(&tx, member, model, model_cap)
+        // Move the in-flight slots member-table first, then model-table -
+        // the order admit and settle take - and inside each table in
+        // deterministic lexicographic order (move_member_slot /
+        // move_model_slot), so concurrent cross-caller rekeys in opposite
+        // directions queue instead of deadlocking AB-BA.
+        self.move_member_slot(&tx, &old_member, held_member_slot, member, member_cap)
             .await?;
-        if held_member_slot {
-            tx.execute(
-                "UPDATE admission_inflight_members \
-                 SET count = GREATEST(count - 1, 0) WHERE member = $1",
-                &[&old_member],
-            )
-            .await
-            .map_err(|error| store_error(&error))?;
-        }
-        if held_model_slot {
-            tx.execute(
-                "UPDATE admission_inflight_models \
-                 SET count = GREATEST(count - 1, 0) WHERE member = $1 AND model = $2",
-                &[&old_member, &old_model],
-            )
-            .await
-            .map_err(|error| store_error(&error))?;
-        }
+        self.move_model_slot(
+            &tx,
+            &old_member,
+            &old_model,
+            held_model_slot,
+            member,
+            model,
+            model_cap,
+        )
+        .await?;
         tx.execute(
             "UPDATE admission_leases SET member = $1, model = $2, \
              holds_member_slot = $3, holds_model_slot = $4, reserved_usd = $5 WHERE id = $6",

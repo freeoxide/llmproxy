@@ -1353,3 +1353,86 @@ async fn a_rekey_that_would_exceed_the_shared_budget_is_refused() {
         .await
         .expect("the refund released the original estimate");
 }
+
+/// Two callers failing over in opposite directions at the same moment
+/// (A -> B and B -> A) must never deadlock each other: the member and
+/// model slot rows a rekey touches are taken in one deterministic order,
+/// so the two transactions queue instead of waiting in a cycle. The
+/// advisory caller lock cannot help here - it serialises only
+/// transactions of the same caller - so fresh callers and members per
+/// round keep every round a genuine cross-caller race. On the old
+/// argument-order code Postgres aborts one rekey with a deadlock
+/// (SQLSTATE 40P01), surfacing as an Internal engine error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn concurrent_cross_caller_rekeys_never_deadlock() {
+    let store = store().await;
+    let nonce = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    for round in 0..50 {
+        let caller_a = format!("rekey-race-a-{nonce}-{round}");
+        let caller_b = format!("rekey-race-b-{nonce}-{round}");
+        let member_a = format!("rekey-race-member-a-{nonce}-{round}");
+        let member_b = format!("rekey-race-member-b-{nonce}-{round}");
+        let price = || ModelPricing {
+            input: "0.001".parse().expect("decimal"),
+            output: "0.001".parse().expect("decimal"),
+            ..ModelPricing::default()
+        };
+        let pricing = HashMap::from([
+            ((member_a.clone(), "m".to_owned()), price()),
+            ((member_b.clone(), "m".to_owned()), price()),
+        ]);
+        let caps = HashMap::from([
+            (
+                member_a.clone(),
+                (Some(10_u32), HashMap::from([("m".to_owned(), 10_u32)])),
+            ),
+            (
+                member_b.clone(),
+                (Some(10_u32), HashMap::from([("m".to_owned(), 10_u32)])),
+            ),
+        ]);
+        let keys = HashMap::from([
+            (caller_a.clone(), KeyPolicy::default()),
+            (caller_b.clone(), KeyPolicy::default()),
+        ]);
+        let admission = Arc::new(replica_admission(keys, pricing, caps, store.clone()));
+        let ticket_a = admission
+            .reserve(&claim_on(&caller_a, &member_a))
+            .await
+            .expect("caller A holds a lease on member A");
+        let ticket_b = admission
+            .reserve(&claim_on(&caller_b, &member_b))
+            .await
+            .expect("caller B holds a lease on member B");
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let to_b = {
+            let admission = Arc::clone(&admission);
+            let barrier = Arc::clone(&barrier);
+            let member_b = member_b.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                admission.rekey(&ticket_a, &member_b, "m").await
+            })
+        };
+        let to_a = {
+            let admission = Arc::clone(&admission);
+            let member_a = member_a.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                admission.rekey(&ticket_b, &member_a, "m").await
+            })
+        };
+        for (what, handle) in [("A->B", to_b), ("B->A", to_a)] {
+            let result = tokio::time::timeout(Duration::from_secs(30), handle)
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: rekey {what} never finished"))
+                .expect("rekey task");
+            assert!(
+                result.is_ok(),
+                "round {round}: concurrent cross-caller rekey {what} must succeed, got {result:?}"
+            );
+        }
+    }
+}
