@@ -947,6 +947,18 @@ mod tests {
         let (frames, error) = framer.push_chunk(&chunk);
         assert!(error.is_none(), "complete frames drain cleanly: {error:?}");
         assert_eq!(frames.len(), 100_000);
+        assert!(
+            framer.buffer.is_empty(),
+            "the cursor drain consumed the whole chunk in one push, retaining nothing"
+        );
+        assert_eq!(
+            framer.current_data_bytes, 0,
+            "per-frame charging resets at every blank-line boundary"
+        );
+        assert!(
+            framer.current_data_lines.is_empty(),
+            "no completed frame's lines are retained"
+        );
     }
 
     #[test]

@@ -281,7 +281,10 @@ async fn an_in_band_error_followed_by_usage_writes_exactly_one_failure_row() {
     let rows = terminal_rows(&bus, "req-usage-after-error");
     assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
     match &rows[0] {
-        Terminal::Failed(_, _, _) => {}
+        Terminal::Failed(_, _, output) => assert_eq!(
+            *output, 9,
+            "the one deferred row carries the final billed usage reported after the error"
+        ),
         other => panic!("the row must be the failure, got {other:?}"),
     }
 }
@@ -325,7 +328,12 @@ async fn client_disconnect_after_an_in_band_error_writes_one_terminal_row() {
 
 #[tokio::test]
 async fn a_truncated_stream_writes_one_failure_row() {
-    let endpoint = spawn_upstream(sse_router(vec![START.to_owned(), TEXT_HI.to_owned()])).await;
+    let endpoint = spawn_upstream(sse_router(vec![
+        START.to_owned(),
+        TEXT_HI.to_owned(),
+        USAGE3.to_owned(),
+    ]))
+    .await;
     let bus = Arc::new(RecordingBus::new());
     let engine = build_engine(endpoint, Arc::clone(&bus));
 
@@ -343,10 +351,12 @@ async fn a_truncated_stream_writes_one_failure_row() {
     );
     let rows = terminal_rows(&bus, "req-truncated");
     assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
-    assert!(
-        matches!(rows[0], Terminal::Failed(_, _, _)),
-        "truncation is a failure: {rows:?}"
-    );
+    match &rows[0] {
+        Terminal::Failed(_, _, output) => {
+            assert_eq!(*output, 3, "the deferred row carries the reported usage");
+        }
+        other => panic!("truncation is a failure: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -462,6 +472,7 @@ async fn a_trailing_frame_decode_error_is_surfaced_not_a_clean_end() {
     let frames = vec![
         START.to_owned(),
         TEXT_HI.to_owned(),
+        USAGE3.to_owned(),
         STOP.to_owned(),
         // No blank line: this frame only completes at sse_framer.finish(),
         // after the upstream EOF, where the decoder really errors.
@@ -481,10 +492,13 @@ async fn a_trailing_frame_decode_error_is_surfaced_not_a_clean_end() {
     let rows = terminal_rows(&bus, "req-trailing-boom");
     assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
     match &rows[0] {
-        Terminal::Failed(_, message, _) => assert!(
-            message.contains("boom-cause-marker"),
-            "the cause is in the failure row: {message}"
-        ),
+        Terminal::Failed(_, message, output) => {
+            assert!(
+                message.contains("boom-cause-marker"),
+                "the cause is in the failure row: {message}"
+            );
+            assert_eq!(*output, 3, "the deferred row carries the reported usage");
+        }
         other => panic!("a trailing decode error is a failure, not a clean end: {other:?}"),
     }
 }
@@ -494,6 +508,7 @@ async fn a_decode_error_mid_stream_writes_one_failure_row() {
     let frames = vec![
         START.to_owned(),
         TEXT_HI.to_owned(),
+        USAGE3.to_owned(),
         "data: {\"type\":\"E2_BOOM\"}\n\n".to_owned(),
         STOP.to_owned(),
     ];
@@ -509,10 +524,13 @@ async fn a_decode_error_mid_stream_writes_one_failure_row() {
     );
     let rows = terminal_rows(&bus, "req-mid-boom");
     assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
-    assert!(
-        matches!(rows[0], Terminal::Failed(_, _, _)),
-        "decode error is a failure: {rows:?}"
-    );
+    match &rows[0] {
+        Terminal::Failed(_, _, output) => assert_eq!(
+            *output, 3,
+            "the deferred row carries the usage reported before the decode error"
+        ),
+        other => panic!("decode error is a failure: {other:?}"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
