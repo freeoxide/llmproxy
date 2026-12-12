@@ -554,8 +554,10 @@ impl EngineBuilder {
     /// event bytes (default: DEFAULT_MAX_SHARED_STREAM_BYTES, 8 MiB).
     /// Past the cap a share stops recording and is marked exhausted: a
     /// late joiner runs its own request instead of replaying it, while
-    /// a joiner that already joined keeps the events recorded up to
-    /// the leader's terminal. The leader's own stream is unaffected.
+    /// a joiner that already joined replays the events recorded up to
+    /// the cap and then gets a synthetic truncation error and terminal,
+    /// not the leader's terminal. The leader's own stream is
+    /// unaffected.
     /// A zero cap disables stream sharing entirely: no share is taken
     /// or joined and every request runs its own upstream call.
     #[must_use]
