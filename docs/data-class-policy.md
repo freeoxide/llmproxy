@@ -141,7 +141,8 @@ feature)
   creation and revocation times, and the key's admission policy (model
   and provider globs, rate windows, budget). **Never** a plaintext token:
   the issued `<key-id>.<secret>` token is shown exactly once at creation.
-- **Where:** the configured SQLite file.
+- **Where:** the configured SQLite file (WAL mode with a 5 s busy
+  timeout, since the daemon polls the same file).
 - **Retention:** until revoked; revoked rows are kept (they stop
   authenticating immediately) until the operator deletes the store.
 

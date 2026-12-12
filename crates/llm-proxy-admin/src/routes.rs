@@ -122,8 +122,13 @@ async fn create_key(
     State(state): State<AdminState>,
     axum::Json(policy): axum::Json<KeyPolicyInput>,
 ) -> Response {
-    match create_key_json(&state.surface, &policy) {
-        Ok(issued) => {
+    // Argon2id and the SQLite insert are blocking work: run them on the
+    // blocking pool, never on a Tokio worker. The closure owns its surface
+    // clone; no lock is held across the await.
+    let surface = Arc::clone(&state.surface);
+    let joined = tokio::task::spawn_blocking(move || create_key_json(&surface, &policy)).await;
+    match joined {
+        Ok(Ok(issued)) => {
             use secrecy::ExposeSecret;
             (
                 StatusCode::CREATED,
@@ -136,7 +141,10 @@ async fn create_key(
             )
                 .into_response()
         }
-        Err(error) => action_error(error),
+        Ok(Err(error)) => action_error(error),
+        Err(join_error) => action_error(AdminActionError::internal(format!(
+            "issuing the key failed: {join_error}"
+        ))),
     }
 }
 
@@ -206,9 +214,17 @@ pub(crate) fn create_key_json(
 }
 
 async fn revoke_key(State(state): State<AdminState>, Path(key_id): Path<String>) -> Response {
-    match revoke_key_json(&state.surface, &key_id) {
-        Ok(()) => (StatusCode::OK, axum::Json(json!({ "revoked": key_id }))).into_response(),
-        Err(error) => action_error(error),
+    // The SQLite update runs on the blocking pool with the issuance.
+    let surface = Arc::clone(&state.surface);
+    let store_key_id = key_id.clone();
+    let joined =
+        tokio::task::spawn_blocking(move || revoke_key_json(&surface, &store_key_id)).await;
+    match joined {
+        Ok(Ok(())) => (StatusCode::OK, axum::Json(json!({ "revoked": key_id }))).into_response(),
+        Ok(Err(error)) => action_error(error),
+        Err(join_error) => action_error(AdminActionError::internal(format!(
+            "revoking the key failed: {join_error}"
+        ))),
     }
 }
 

@@ -30,6 +30,7 @@ thiserror = { workspace = true }
 humantime = "2.3"
 rust_decimal = { workspace = true }
 time = { workspace = true }
+tokio = { workspace = true }
 tower-http = { version = "0.6", features = ["set-header", "trace", "catch-panic"] }
 
 [dev-dependencies]

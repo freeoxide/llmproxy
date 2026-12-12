@@ -752,6 +752,35 @@ async fn a_malformed_usd_per_day_answers_400_and_stores_nothing() {
     );
 }
 
+/// A negative daily budget is a client mistake like a malformed one:
+/// 400, and nothing is stored.
+#[tokio::test]
+async fn a_negative_usd_per_day_answers_400_and_stores_nothing() {
+    let (app, _ledger) = surface().await;
+    let refused = app
+        .clone()
+        .oneshot(post(
+            "/keys",
+            Some(r#"{"usd_per_day": "-5.00"}"#.to_owned()),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(refused).await;
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("usd_per_day"),
+        "the refusal names the field: {message}"
+    );
+    let listed = json_body(app.oneshot(get("/keys")).await.expect("response")).await;
+    assert!(
+        listed["keys"]
+            .as_array()
+            .is_some_and(std::vec::Vec::is_empty),
+        "no key was stored for the refused policy"
+    );
+}
+
 #[tokio::test]
 async fn the_web_ui_serves_and_names_the_surface() {
     let (app, _ledger) = surface().await;
