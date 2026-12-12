@@ -515,9 +515,13 @@ pub trait AdmissionBackend: std::fmt::Debug + Send + Sync {
     /// Replace the clock this backend reads where a method takes no
     /// instant of its own (the failover re-pricing's day boundary). The
     /// admission wrapper forwards its policy clock here, so a rekey reads
-    /// the same instants reserve and settle were handed. The default
-    /// ignores it (backends handed every instant per call, or reading the
-    /// wall clock for a store shared across replicas, need no clock).
+    /// the same instants reserve and settle were handed. The wrapper
+    /// applies it at every `PolicyAdmission::over_backend` construction,
+    /// so a hot reload that rebuilds the wrapper over a live backend
+    /// re-applies the new wrapper's clock, replacing whatever clock the
+    /// backend held before. The default ignores it (backends handed
+    /// every instant per call, or reading the wall clock for a store
+    /// shared across replicas, need no clock).
     fn set_clock(&self, _clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>) {}
 }
 
@@ -756,14 +760,6 @@ impl MemoryAdmissionBackend {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Replace the clock the failover re-pricing reads (tests drive it by
-    /// hand; the admission wrapper forwards its own clock here).
-    #[must_use]
-    pub fn with_clock(self, clock: impl Fn() -> OffsetDateTime + Send + Sync + 'static) -> Self {
-        *self.lock_clock() = Arc::new(clock);
-        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
