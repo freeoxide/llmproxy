@@ -1723,6 +1723,72 @@ async fn settling_with_an_unplaceable_bucket_releases_the_hold_it_took() {
         "the hold is released into its own bucket and the unplaceable usage is not charged"
     );
 }
+
+/// A failover that changes only the model on the same member must not
+/// be refused at the member cap: the lease already holds that
+/// member's sole slot, its net in-flight count does not change, and
+/// taking the same row twice (acquire then release) would read as a
+/// second slot briefly held.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn a_same_member_rekey_at_the_member_cap_succeeds_on_postgres() {
+    let store = store().await;
+    let backend = PostgresAdmissionBackend::new(store.clone());
+    let nonce = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let caller = format!("rekey-same-member-{nonce}");
+    let member = format!("rekey-same-member-owner-{nonce}");
+    let price = || ModelPricing {
+        input: "0.001".parse().expect("decimal"),
+        output: "0.001".parse().expect("decimal"),
+        ..ModelPricing::default()
+    };
+    let pricing = HashMap::from([
+        ((member.clone(), "m".to_owned()), price()),
+        ((member.clone(), "m2".to_owned()), price()),
+    ]);
+    let caps = HashMap::from([(member.clone(), (Some(1_u32), HashMap::new()))]);
+    let admission = Arc::new(replica_admission(
+        HashMap::from([(caller.clone(), KeyPolicy::default())]),
+        pricing,
+        caps,
+        store,
+    ));
+
+    let ticket = admission
+        .reserve(&claim_on(&caller, &member))
+        .await
+        .expect("the lease holds the member's only slot");
+    admission
+        .rekey(&ticket, &member, "m2")
+        .await
+        .expect("a same-member rekey at the cap is a no-op for the member slot");
+
+    // The slot is still held exactly once: a second reserve on the
+    // member is refused at the cap.
+    let refused = admission
+        .reserve(&claim_on(&caller, &member))
+        .await
+        .expect_err("the member slot is still held after the rekey");
+    assert!(matches!(refused, EngineError::Overloaded { .. }));
+
+    // Settling releases it, and the member can be reserved again.
+    backend
+        .settle_async(
+            ticket.lease.as_ref().expect("a lease"),
+            &Settlement {
+                now: OffsetDateTime::now_utc(),
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle the rekeyed lease");
+    admission
+        .reserve(&claim_on(&caller, &member))
+        .await
+        .expect("settlement released the member slot");
+}
 /// One budget-window demand over the whole key, in the backend's units.
 fn window_demand(
     window: LimitWindow,

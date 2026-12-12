@@ -817,7 +817,10 @@ impl PostgresAdmissionBackend {
     /// queue on the same first row instead of each holding the row the
     /// other needs next. A refusal rolls the whole transaction back, so
     /// releasing the old slot before acquiring the new one can never
-    /// strand the lease slotless.
+    /// strand the lease slotless. A move to the member the lease
+    /// already holds a capped slot on is a no-op: the count does not
+    /// change, so at exactly the cap it must not read as a second
+    /// slot briefly taken.
     async fn move_member_slot(
         &self,
         tx: &tokio_postgres::Transaction<'_>,
@@ -831,7 +834,9 @@ impl PostgresAdmissionBackend {
             (Some(cap), false) => self.acquire_member_slot(tx, new, Some(cap)).await,
             (None, true) => self.release_member_slot(tx, old).await,
             (Some(cap), true) => {
-                if new <= old {
+                if new == old {
+                    Ok(())
+                } else if new <= old {
                     self.acquire_member_slot(tx, new, Some(cap)).await?;
                     self.release_member_slot(tx, old).await
                 } else {
@@ -845,7 +850,8 @@ impl PostgresAdmissionBackend {
     /// Moves a lease's in-flight model slot from the old
     /// `(member, model)` pair to the new one inside `tx`, in the same
     /// deterministic lexicographic order as `move_member_slot`, by
-    /// `(member, model)`.
+    /// `(member, model)`. A move to the pair the lease already holds
+    /// a capped slot on is likewise a no-op.
     #[expect(
         clippy::too_many_arguments,
         reason = "the old and new (member, model) pairs plus the cap are one slot move"
@@ -868,7 +874,9 @@ impl PostgresAdmissionBackend {
             }
             (None, true) => self.release_model_slot(tx, old_member, old_model).await,
             (Some(cap), true) => {
-                if (new_member, new_model) <= (old_member, old_model) {
+                if (new_member, new_model) == (old_member, old_model) {
+                    Ok(())
+                } else if (new_member, new_model) <= (old_member, old_model) {
                     self.acquire_model_slot(tx, new_member, new_model, Some(cap))
                         .await?;
                     self.release_model_slot(tx, old_member, old_model).await
@@ -880,6 +888,7 @@ impl PostgresAdmissionBackend {
             }
         }
     }
+
     /// Settlement of a lease's budget-window holds: each is released into
     /// the bucket it was made in, and what the request used is charged to
     /// the bucket current at settlement, so nothing is dropped at a
