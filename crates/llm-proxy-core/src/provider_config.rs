@@ -567,6 +567,15 @@ pub struct EndpointFamilyConfig {
     /// Maximum request duration this family applies.
     #[serde(with = "humantime_serde")]
     pub request_timeout: Duration,
+    /// Maximum upstream response body this family accepts, in bytes:
+    /// the cap applied to the answer buffered for the caller, so a
+    /// file/audio/image family can accept answers larger than the
+    /// transport default. Absent uses
+    /// [`DEFAULT_MAX_RESPONSE_BODY_BYTES`]; `0` means unlimited (the
+    /// request-body limit above has no validation rejecting `0`, so this
+    /// limit follows the same rule and keeps `0` as unlimited).
+    #[serde(default)]
+    pub max_response_body_bytes: Option<usize>,
 }
 
 /// Phase-shaped upstream timeouts (backlog 8, BUG-14): one set of phases for
@@ -879,6 +888,11 @@ pub struct PoolFile {
 /// Default body limit for one request: 32 MiB (as before the family split).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
+/// Default cap on a non-streaming upstream response body: 64 MiB, the
+/// same value as the transport's `DEFAULT_MAX_RESPONSE_BODY_BYTES`
+/// (defined there in terms of this constant so the two cannot drift).
+pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// The body limit a family applies, given the server defaults.
 #[must_use]
 pub fn family_max_body_bytes(server: &ServerConfig, family: &str) -> usize {
@@ -888,6 +902,18 @@ pub fn family_max_body_bytes(server: &ServerConfig, family: &str) -> usize {
         .map_or(DEFAULT_MAX_BODY_BYTES, |family_cfg| {
             family_cfg.max_body_bytes
         })
+}
+
+/// The upstream response-body cap a family applies: its configured
+/// `max_response_body_bytes` when set (`0` means unlimited), otherwise
+/// [`DEFAULT_MAX_RESPONSE_BODY_BYTES`].
+#[must_use]
+pub fn family_max_response_body_bytes(server: &ServerConfig, family: &str) -> usize {
+    server
+        .endpoint_families
+        .get(family)
+        .and_then(|family_cfg| family_cfg.max_response_body_bytes)
+        .unwrap_or(DEFAULT_MAX_RESPONSE_BODY_BYTES)
 }
 
 /// The request timeout a family applies, given the server default.
@@ -5173,6 +5199,67 @@ total = "120s"
         assert_eq!(
             cfg.server.upstream_timeouts.total,
             Some(Duration::from_secs(120))
+        );
+    }
+
+    #[test]
+    fn family_response_body_cap_parses_and_defaults() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+[server]
+bind = "127.0.0.1:3456"
+request_timeout = "300s"
+log_level = "info"
+hot_reload = false
+server_name = "t"
+
+[server.endpoint_families.files]
+max_body_bytes = 33554432
+request_timeout = "60s"
+max_response_body_bytes = 0
+
+[server.endpoint_families.images_generations]
+max_body_bytes = 33554432
+request_timeout = "60s"
+max_response_body_bytes = 12345
+
+[server.endpoint_families.embeddings]
+max_body_bytes = 33554432
+request_timeout = "60s"
+"#,
+        )
+        .expect("write config");
+
+        let cfg = load_app_config(&cfg_path).expect("config loads");
+        assert_eq!(
+            cfg.server.endpoint_families["files"].max_response_body_bytes,
+            Some(0)
+        );
+        assert_eq!(
+            cfg.server.endpoint_families["embeddings"].max_response_body_bytes, None,
+            "an omitted response-body cap stays unset"
+        );
+        assert_eq!(
+            family_max_response_body_bytes(&cfg.server, "files"),
+            0,
+            "0 is kept as unlimited, matching the unvalidated request-body limit"
+        );
+        assert_eq!(
+            family_max_response_body_bytes(&cfg.server, "images_generations"),
+            12345
+        );
+        assert_eq!(
+            family_max_response_body_bytes(&cfg.server, "embeddings"),
+            DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            "a family without the key uses the transport default"
+        );
+        assert_eq!(
+            family_max_response_body_bytes(&cfg.server, "rerank"),
+            DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            "an unconfigured family uses the transport default"
         );
     }
 

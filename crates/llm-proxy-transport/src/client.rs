@@ -27,7 +27,7 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default cap on a non-streaming upstream response body (`send` and
 /// `send_raw` success paths), in bytes: 64 MiB. A body that crosses the cap
 /// fails without being buffered whole.
-pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = llm_proxy_core::DEFAULT_MAX_RESPONSE_BODY_BYTES;
 
 /// Protocol-neutral HTTP client for upstream LLM providers, owning a
 /// connection-pooled [`reqwest::Client`].
@@ -313,6 +313,23 @@ impl ProxyClient {
         method: reqwest::Method,
         req: ProxyRequest,
     ) -> Result<UpstreamResponse, ProviderError> {
+        self.send_raw_with_cap(method, req, self.max_response_body_bytes)
+            .await
+    }
+
+    /// Like [`Self::send_raw`], but the success body is capped at
+    /// `max_response_body_bytes` for this call instead of the client's
+    /// configured cap: `0` means unlimited for this call. Endpoint
+    /// families pass their per-family limit here
+    /// (`family_max_response_body_bytes` in the config), so a
+    /// file/audio/image answer can exceed the client default without
+    /// raising it for every other caller.
+    pub async fn send_raw_with_cap(
+        &self,
+        method: reqwest::Method,
+        req: ProxyRequest,
+        max_response_body_bytes: usize,
+    ) -> Result<UpstreamResponse, ProviderError> {
         let bodiless = req.body.is_empty()
             && matches!(
                 method,
@@ -361,7 +378,7 @@ impl ProxyClient {
         let content_type = header(reqwest::header::CONTENT_TYPE);
         let content_disposition = header(reqwest::header::CONTENT_DISPOSITION);
         let body =
-            read_success_body_bounded(resp, self.max_response_body_bytes, self.stream_idle_timeout)
+            read_success_body_bounded(resp, max_response_body_bytes, self.stream_idle_timeout)
                 .await?;
         Ok(UpstreamResponse {
             status,
@@ -1995,6 +2012,74 @@ mod tests {
             .await
             .expect("a zero cap means unlimited");
         assert_eq!(body, expected);
+    }
+
+    /// Follow-up T2: a per-call cap on `send_raw_with_cap` overrides the
+    /// client default for that call only, so an endpoint family whose
+    /// file/audio/image answers legitimately exceed the default can
+    /// raise (or lower) it, while other callers keep the client cap.
+    #[tokio::test]
+    async fn send_raw_with_cap_overrides_the_client_default_for_one_call() {
+        let app = Router::new().route(
+            "/test",
+            axum::routing::get(fixed_body_handler).post(fixed_body_handler),
+        );
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_max_response_body_bytes(1024);
+        let expected = vec![b'x'; 4096];
+
+        let capped = client
+            .send_raw(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+            )
+            .await
+            .expect_err("the unchanged send_raw still applies the client default cap");
+        assert!(
+            capped.to_string().contains("max_response_body_bytes"),
+            "the default-cap error names the cap, got {capped}"
+        );
+
+        let raised = client
+            .send_raw_with_cap(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+                8192,
+            )
+            .await
+            .expect("a per-call cap above the body returns it intact");
+        assert_eq!(raised.body, expected);
+
+        let unlimited = client
+            .send_raw_with_cap(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+                0,
+            )
+            .await
+            .expect("a per-call cap of 0 means unlimited for that call");
+        assert_eq!(unlimited.body, expected);
+
+        let lowered = client
+            .send_raw_with_cap(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+                1024,
+            )
+            .await
+            .expect_err("a per-call cap below the body still fails naming that cap");
+        assert!(
+            lowered.to_string().contains("1024"),
+            "the per-call cap error names the per-call cap, got {lowered}"
+        );
+
+        assert_eq!(
+            llm_proxy_core::DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            DEFAULT_MAX_RESPONSE_BODY_BYTES,
+            "the core family default and the transport default cannot drift apart"
+        );
     }
 
     /// T1 regression: headers arrive, one chunk arrives, then the upstream

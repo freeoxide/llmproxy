@@ -130,6 +130,7 @@ fn tiny_body_limit_state() -> AppState {
         EndpointFamilyConfig {
             max_body_bytes: 16,
             request_timeout: Duration::from_secs(30),
+            max_response_body_bytes: None,
         },
     )]);
     state(AuthConfig::default(), families)

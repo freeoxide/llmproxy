@@ -332,7 +332,9 @@ async fn run_family(state: &AppState, meta: &RequestMeta, call: FamilyCall<'_>) 
         headers,
     };
     let client = engine.transport().client_for(&target.provider_name);
-    let upstream = forward(client, &target, api_key, outbound).await;
+    let max_response_body_bytes =
+        llm_proxy_core::family_max_response_body_bytes(&state.app_config().server, ctx.family);
+    let upstream = forward(client, &target, api_key, outbound, max_response_body_bytes).await;
     settle_guard.disarm();
     account(
         state,
@@ -409,12 +411,15 @@ fn family_url(endpoint: &str, resource: &str, client_query: Option<&str>) -> Str
 
 /// Sends the prepared family call to the resolved endpoint: the client's
 /// method, the picked credential, the provider's static headers, the
-/// allowlisted inbound headers, and the caller's content type.
+/// allowlisted inbound headers, and the caller's content type. The
+/// upstream success body is capped at the family's
+/// `max_response_body_bytes` for this call.
 async fn forward(
     client: &ProxyClient,
     target: &llm_proxy_core::ProviderAdapterTargetConfig,
     api_key: SecretString,
     outbound: Outbound<'_>,
+    max_response_body_bytes: usize,
 ) -> Result<UpstreamResponse, ProviderError> {
     let mut extra_headers: HashMap<String, String> = target
         .headers
@@ -449,7 +454,9 @@ async fn forward(
         extra_headers,
         forwarded_headers,
     };
-    client.send_raw(outbound.method, request).await
+    client
+        .send_raw_with_cap(outbound.method, request, max_response_body_bytes)
+        .await
 }
 
 /// The client-facing refusal for an upstream failure: the one status

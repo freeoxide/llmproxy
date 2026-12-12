@@ -29,6 +29,7 @@ mod tests {
                 EndpointFamilyConfig {
                     max_body_bytes: *max_body_bytes,
                     request_timeout: Duration::from_secs(60),
+                    max_response_body_bytes: None,
                 },
             );
         }
@@ -360,6 +361,7 @@ mod tests {
             EndpointFamilyConfig {
                 max_body_bytes: llm_proxy_core::DEFAULT_MAX_BODY_BYTES,
                 request_timeout: family_timeout,
+                max_response_body_bytes: None,
             },
         );
         let provider = ProviderConfig {
