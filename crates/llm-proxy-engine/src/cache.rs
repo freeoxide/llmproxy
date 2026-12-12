@@ -824,34 +824,8 @@ impl IdempotencyStore {
                 // the effective digest since, while a completed entry for
                 // this caller + key whose raw body (or route) differs is
                 // still a body mismatch, never a fresh claim.
-                let mut fallback_replay = None;
-                let mut fallback_exists = false;
-                for (stored_key, entry) in &table.entries {
-                    if stored_key.caller != caller || stored_key.idempotency_key != idempotency_key
-                    {
-                        continue;
-                    }
-                    let IdemEntry::Completed {
-                        matched: stored,
-                        outcome,
-                        completed_at,
-                        ..
-                    } = entry
-                    else {
-                        continue;
-                    };
-                    if completed_at.elapsed() >= self.ttl {
-                        continue;
-                    }
-                    fallback_exists = true;
-                    if stored.body_hash == matched.body_hash
-                        && stored.provider == matched.provider
-                        && stored.route_kind == matched.route_kind
-                    {
-                        fallback_replay = Some(outcome.clone());
-                        break;
-                    }
-                }
+                let (fallback_replay, fallback_exists) =
+                    Self::raw_fallback(&table, self.ttl, caller, idempotency_key, matched);
                 if let Some(outcome) = fallback_replay {
                     return IdempotencyAcquire::Replay(outcome);
                 }
@@ -867,6 +841,49 @@ impl IdempotencyStore {
                 })
             }
         }
+    }
+    /// The raw-body fallback for a claim miss under its effective digest:
+    /// the newest live completed outcome under the same caller + key
+    /// whose provider/route/raw body match, plus whether any live
+    /// completed entry exists for that caller + key at all. Deterministic
+    /// when several rewrites raced: newest completion wins.
+    fn raw_fallback(
+        table: &IdemTable,
+        ttl: Duration,
+        caller: &str,
+        idempotency_key: &str,
+        matched: &IdemMatch,
+    ) -> (Option<Box<StoredOutcome>>, bool) {
+        let mut newest: Option<(Instant, Box<StoredOutcome>)> = None;
+        let mut exists = false;
+        for (stored_key, entry) in &table.entries {
+            if stored_key.caller != caller || stored_key.idempotency_key != idempotency_key {
+                continue;
+            }
+            let IdemEntry::Completed {
+                matched: stored,
+                outcome,
+                completed_at,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            if completed_at.elapsed() >= ttl {
+                continue;
+            }
+            exists = true;
+            if stored.body_hash == matched.body_hash
+                && stored.provider == matched.provider
+                && stored.route_kind == matched.route_kind
+                && newest
+                    .as_ref()
+                    .is_none_or(|(completed, _)| *completed_at > *completed)
+            {
+                newest = Some((*completed_at, outcome.clone()));
+            }
+        }
+        (newest.map(|(_, outcome)| outcome), exists)
     }
     fn complete(&self, key: &IdemKey, matched: &IdemMatch, outcome: StoredOutcome) {
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
@@ -1332,5 +1349,43 @@ mod tests {
             ),
             "identical raw and effective digests replay"
         );
+    }
+    #[test]
+    fn the_raw_fallback_replays_the_newest_completion() {
+        let store = Arc::new(IdempotencyStore::new(Duration::from_secs(60), 16));
+        let messages = ProviderRouteKind::Messages;
+        let raw = matched("prov-a", messages, "raw-a");
+        // Two rewrites race: both claim while neither has completed, then
+        // complete in order - two live entries for one caller + key + raw.
+        let mut claims = Vec::new();
+        for effective in ["effective-a", "effective-b"] {
+            let IdempotencyAcquire::Claim(claim) =
+                store.claim("caller-a", "key-1", effective, &raw)
+            else {
+                panic!("claim under {effective} succeeds");
+            };
+            claims.push(claim);
+        }
+        for (claim, marker) in claims.into_iter().zip(["old", "new"]) {
+            claim.complete(StoredOutcome {
+                response: None,
+                events: vec![CoreEvent::TextDelta {
+                    index: 0,
+                    text: marker.to_owned(),
+                }],
+            });
+        }
+
+        let IdempotencyAcquire::Replay(outcome) =
+            store.claim("caller-a", "key-1", "effective-c", &raw)
+        else {
+            panic!("the raw fallback replays under a third effective digest");
+        };
+        match outcome.events.first() {
+            Some(CoreEvent::TextDelta { text, .. }) => {
+                assert_eq!(text, "new", "the newest completion wins deterministically")
+            }
+            other => panic!("expected the newest stored text delta, got {other:?}"),
+        }
     }
 }
