@@ -3561,3 +3561,155 @@ async fn without_passthrough_auth_presented_credentials_do_not_change_sharing() 
         "a non-passthrough provider keys sharing exactly as before"
     );
 }
+
+fn build_stream_cap_engine(endpoint: String, max_shared_stream_bytes: Option<usize>) -> Engine {
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
+    let mut builder = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>);
+    if let Some(cap) = max_shared_stream_bytes {
+        builder = builder.max_shared_stream_bytes(cap);
+    }
+    builder.build().expect("engine builds")
+}
+
+/// A counting SSE upstream: message_start, `text_count` identical text
+/// deltas with no delay, then message_stop after `stop_delay`. The pause
+/// before the stop is the window a test uses to launch a joiner while
+/// the leader is provably mid-stream.
+async fn spawn_gated_stream_upstream(
+    text_count: usize,
+    stop_delay: Duration,
+) -> (String, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/{*path}",
+        axum::routing::post(move || {
+            let calls = Arc::clone(&counted);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut chunks: Vec<(bytes::Bytes, Duration)> = vec![(
+                    bytes::Bytes::from_static(
+                        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+                    ),
+                    Duration::ZERO,
+                )];
+                for _ in 0..text_count {
+                    chunks.push((
+                        bytes::Bytes::from_static(
+                            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"0123456789\"}}\n\n",
+                        ),
+                        Duration::ZERO,
+                    ));
+                }
+                chunks.push((
+                    bytes::Bytes::from_static(
+                        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                    stop_delay,
+                ));
+                let body_stream = futures::stream::iter(chunks)
+                    .then(|(chunk, delay)| async move {
+                        tokio::time::sleep(delay).await;
+                        Ok::<_, std::convert::Infallible>(chunk)
+                    });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(body_stream),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    (spawn_upstream(app).await, calls)
+}
+
+fn count_text_deltas(events: &[CoreEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, CoreEvent::TextDelta { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn a_late_joiner_of_an_over_cap_stream_runs_its_own_request() {
+    // 512 bytes of estimated share size: the start event plus roughly
+    // the first five 10-byte deltas fit; the share exhausts well before
+    // the tenth delta the test waits for.
+    let (endpoint, calls) = spawn_gated_stream_upstream(12, Duration::from_millis(600)).await;
+    let engine = build_stream_cap_engine(endpoint, Some(512));
+
+    let leader = engine
+        .execute_stream(engine_request(true, "cap prompt", "caller-a", None))
+        .await
+        .expect("leader commits");
+    let mut leader_events = leader.head;
+    let mut leader_tail = leader.tail;
+    while count_text_deltas(&leader_events) < 10 {
+        let event = leader_tail.next().await.expect("leader delta arrives");
+        leader_events.push(event);
+    }
+
+    // The leader is parked before its stop chunk and its share is far
+    // past the cap: a joiner arriving now must run its own upstream
+    // call instead of replaying the exhausted share.
+    let joiner = engine
+        .execute_stream(engine_request(true, "cap prompt", "caller-a", None))
+        .await
+        .expect("late joiner runs its own stream");
+    let joiner_events = collect_stream(joiner).await;
+    assert_eq!(
+        count_text_deltas(&joiner_events),
+        12,
+        "the late joiner sees its own complete stream: {joiner_events:?}"
+    );
+
+    while let Some(event) = leader_tail.next().await {
+        leader_events.push(event);
+    }
+    assert_eq!(
+        count_text_deltas(&leader_events),
+        12,
+        "the leader is unaffected"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the over-cap late joiner made its own upstream call"
+    );
+}
+
+#[tokio::test]
+async fn a_joiner_of_an_under_cap_stream_still_replays_the_share() {
+    let (endpoint, calls) = spawn_gated_stream_upstream(12, Duration::from_millis(600)).await;
+    let engine = build_stream_cap_engine(endpoint, None);
+
+    let leader = engine
+        .execute_stream(engine_request(true, "roomy prompt", "caller-a", None))
+        .await
+        .expect("leader commits");
+    let mut leader_events = leader.head;
+    let mut leader_tail = leader.tail;
+    while count_text_deltas(&leader_events) < 3 {
+        let event = leader_tail.next().await.expect("leader delta arrives");
+        leader_events.push(event);
+    }
+
+    let joiner = engine
+        .execute_stream(engine_request(true, "roomy prompt", "caller-a", None))
+        .await
+        .expect("joiner joins the share");
+    let joiner_events = collect_stream(joiner).await;
+    while let Some(event) = leader_tail.next().await {
+        leader_events.push(event);
+    }
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "an under-cap joiner replays instead of calling upstream"
+    );
+    assert_eq!(joiner_events, leader_events);
+}

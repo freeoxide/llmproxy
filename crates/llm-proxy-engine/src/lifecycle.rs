@@ -3456,7 +3456,11 @@ impl StreamLadder {
     fn finish_stream(&mut self, end: StreamEnd) {
         if let Some(lead) = self.lead.take() {
             let share = lead.share();
+            // An exhausted share holds only a partial event list: never
+            // store it for idempotent replay (the claim drops, releasing
+            // the key, so a retry executes in full).
             if matches!(end, StreamEnd::Clean)
+                && !share.exhausted()
                 && let Some(claim) = self.idempotency.take()
             {
                 claim.complete(StoredOutcome {
@@ -4414,6 +4418,7 @@ async fn replay_next(mut state: StreamReplay) -> Option<(CoreEvent, StreamReplay
         // releasing the key — failures are not stored). The leader has
         // published its outcome by now, so its own claim already completed.
         if outcome.is_ok()
+            && !share.exhausted()
             && let Some(claim) = state.idempotency.take()
         {
             claim.complete(StoredOutcome {
