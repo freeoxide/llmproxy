@@ -148,17 +148,39 @@ fn parse_port(raw: &str) -> Option<u16> {
 /// or `localhost`. DNS rebinding needs a hostname to rebind, so admitting
 /// loopback spellings costs nothing the gate was built to stop; a client
 /// reaching the proxy through an SSH tunnel should use its address, not a
-/// tunnel hostname.
-fn host_is_allowed(host_header: &str) -> bool {
-    let bare = host_header.trim();
-    let Some((host, _port)) = split_host_port(bare) else {
-        return false;
-    };
+/// tunnel hostname. Parses such a value to its normalized host (`localhost`
+/// lowercased, a loopback IP in canonical form) and explicit port; `None`
+/// when the value is malformed or foreign.
+fn parse_allowed_host(value: &str) -> Option<(String, Option<u16>)> {
+    let (host, port) = split_host_port(value.trim())?;
     if host.eq_ignore_ascii_case("localhost") {
-        return true;
+        return Some(("localhost".to_owned(), port));
     }
-    host.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    let ip: std::net::IpAddr = host.parse().ok()?;
+    if ip.is_loopback() {
+        return Some((ip.to_string(), port));
+    }
+    None
+}
+
+/// Parses an allowed host value to its normalized host and effective port:
+/// the explicit port, or `default_port` when the value carries none (a bare
+/// `Host: localhost` has the listener scheme's default port, so it agrees
+/// with `:authority: localhost:80` on a plain-HTTP listener).
+fn parse_allowed_host_with_effective_port(value: &str, default_port: u16) -> Option<(String, u16)> {
+    let (host, port) = parse_allowed_host(value)?;
+    Some((host, port.unwrap_or(default_port)))
+}
+
+/// The default port a bare host value is read with: the URI scheme's when
+/// the request carries one, otherwise this listener's (TLS, or plain HTTP).
+fn scheme_default_port(req: &Request, policy: &HostOriginPolicy) -> u16 {
+    match req.uri().scheme_str() {
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => 443,
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => 80,
+        _ if policy.tls => 443,
+        _ => 80,
+    }
 }
 
 /// Whether a browser-supplied `Origin` names this proxy or an operator-listed
@@ -215,6 +237,57 @@ fn missing_host_must_be_refused(req: &Request) -> bool {
         || req.headers().contains_key("sec-fetch-site")
 }
 
+/// The host check: the `Host` header and the URI authority (HTTP/2
+/// carries its authority only there) are each judged, and when both are
+/// present they must also agree on the parsed host and effective port.
+/// Returns the refused header name and value on refusal: a foreign or
+/// malformed value, a non-UTF-8 `Host`, a disagreeing pair, and a missing
+/// host where `missing_host_must_be_refused` says so all fail closed.
+fn host_and_authority_refusal(
+    req: &Request,
+    policy: &HostOriginPolicy,
+) -> Option<(&'static str, String)> {
+    let default_port = scheme_default_port(req, policy);
+    let mut parsed_host: Option<(String, u16)> = None;
+    let mut host_raw: Option<&str> = None;
+    if let Some(host) = req.headers().get(header::HOST) {
+        match host.to_str() {
+            Ok(value) => match parse_allowed_host_with_effective_port(value, default_port) {
+                Some(parsed) => {
+                    parsed_host = Some(parsed);
+                    host_raw = Some(value);
+                }
+                None => return Some(("Host", value.to_owned())),
+            },
+            Err(_) => return Some(("Host", header_lossy(host))),
+        }
+    }
+    let mut parsed_authority: Option<(String, u16)> = None;
+    let mut authority_raw: Option<&str> = None;
+    match req.uri().authority() {
+        Some(authority) => {
+            match parse_allowed_host_with_effective_port(authority.as_str(), default_port) {
+                Some(parsed) => {
+                    parsed_authority = Some(parsed);
+                    authority_raw = Some(authority.as_str());
+                }
+                None => return Some(("Host", authority.as_str().to_owned())),
+            }
+        }
+        None if parsed_host.is_none() && missing_host_must_be_refused(req) => {
+            return Some(("Host", "<missing>".to_owned()));
+        }
+        None => {}
+    }
+    if let (Some(host_parsed), Some(authority_parsed), Some(host), Some(authority)) =
+        (parsed_host, parsed_authority, host_raw, authority_raw)
+        && host_parsed != authority_parsed
+    {
+        return Some(("Host", format!("{host} with :authority {authority}")));
+    }
+    None
+}
+
 /// The middleware. Installs nothing under client-keys auth; see the module
 /// docs. A request whose only foreign marker is an `Origin` header with no
 /// Fetch Metadata is admitted on purpose (captured CLI traffic sends one);
@@ -250,26 +323,10 @@ pub(crate) async fn enforce_host_origin(
             .into_response()
     };
 
-    // The host, from the `Host` header when there is one and from the
-    // URI authority otherwise (HTTP/2 carries its authority only there).
-    // A non-UTF-8 Host, a malformed authority, and a missing one where
-    // `missing_host_must_be_refused` says so all fail closed.
     const HOST_FIX: &str = "Anonymous auth serves loopback callers only; use a loopback \
          address or \"localhost\" as the host, not a rebound or tunneled hostname.";
-    match req.headers().get(header::HOST) {
-        Some(host) => match host.to_str() {
-            Ok(value) if host_is_allowed(value) => {}
-            Ok(value) => return refusal("Host", value, HOST_FIX),
-            Err(_) => return refusal("Host", &header_lossy(host), HOST_FIX),
-        },
-        None => match req.uri().authority() {
-            Some(authority) if host_is_allowed(authority.as_str()) => {}
-            Some(authority) => return refusal("Host", authority.as_str(), HOST_FIX),
-            None if missing_host_must_be_refused(&req) => {
-                return refusal("Host", "<missing>", HOST_FIX);
-            }
-            None => {}
-        },
+    if let Some((which, value)) = host_and_authority_refusal(&req, &policy) {
+        return refusal(which, &value, HOST_FIX);
     }
     // A browser request: an allowed Origin is admitted whatever Fetch
     // Metadata says (a fetch from an operator-listed origin is legitimately
@@ -317,6 +374,10 @@ pub(crate) async fn enforce_host_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn host_is_allowed(host_header: &str) -> bool {
+        parse_allowed_host(host_header).is_some()
+    }
 
     fn policy(port: u16, allowed: &[&str]) -> HostOriginPolicy {
         HostOriginPolicy {

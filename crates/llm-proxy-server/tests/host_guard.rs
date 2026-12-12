@@ -429,6 +429,16 @@ mod tests {
         }
     }
 
+    fn get_http2_with_host(uri: &str, host: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .version(axum::http::Version::HTTP_2)
+            .uri(uri)
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap()
+    }
+
     fn post_http2(uri: &str) -> Request<Body> {
         Request::builder()
             .method("POST")
@@ -483,6 +493,79 @@ mod tests {
             StatusCode::FORBIDDEN,
             "an HTTP/2 request whose :authority names this listener must pass"
         );
+    }
+
+    /// When both a `Host` header and a URI authority are present, both
+    /// are judged: neither may be foreign, and the two must agree on the
+    /// parsed host and the effective port (a bare `Host: localhost` and
+    /// `:authority: localhost:80` on a plain-HTTP listener are the same).
+    #[tokio::test]
+    async fn a_disagreeing_host_and_authority_pair_is_refused() {
+        let app = build_router(state(None, AuthConfig::default()));
+        for (host, uri) in [
+            ("127.0.0.1:3456", "http://127.0.0.1:9999/version"),
+            ("localhost:3456", "http://127.0.0.1:3456/version"),
+            ("localhost", "http://localhost:3456/version"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(get_http2_with_host(uri, host))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "Host {host:?} with authority in {uri:?} disagree and must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_host_or_authority_is_refused_when_both_are_present() {
+        let app = build_router(state(None, AuthConfig::default()));
+        for (host, uri) in [
+            (
+                "127.0.0.1:3456",
+                "http://rebind.attacker.example:3456/version",
+            ),
+            (
+                "rebind.attacker.example:3456",
+                "http://127.0.0.1:3456/version",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(get_http2_with_host(uri, host))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "Host {host:?} with authority in {uri:?} has a foreign side and must be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agreeing_host_and_authority_pair_is_admitted() {
+        let app = build_router(state(None, AuthConfig::default()));
+        for (host, uri) in [
+            ("localhost", "http://localhost:80/version"),
+            ("127.0.0.1:3456", "http://127.0.0.1:3456/version"),
+            ("LOCALHOST:3456", "http://localhost:3456/version"),
+            ("[::1]:3456", "http://[::1]:3456/version"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(get_http2_with_host(uri, host))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "Host {host:?} with authority in {uri:?} agree and must be admitted"
+            );
+        }
     }
 
     /// An HTTP/2 request carries no `Host` header to fall back on, so one
