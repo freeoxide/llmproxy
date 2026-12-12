@@ -1468,3 +1468,180 @@ async fn concurrent_cross_caller_rekeys_never_deadlock() {
         }
     }
 }
+/// Parity with the Redis store: a lease reserved under a policy with no
+/// `tpm` limit never added its estimate to the minute's token counter,
+/// so settling it must not subtract that estimate either - doing so eats
+/// tokens another same-minute lease reserved under a `tpm` limit. The
+/// policy changes between reserve and settle here (two replicas over one
+/// store, the second carrying the limit), which is the case the Redis
+/// store zeroes `reserved_tokens` for unless the key had `tpm`.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn settling_a_lease_without_tpm_does_not_eat_another_leases_tokens() {
+    let store = store().await;
+    let backend = PostgresAdmissionBackend::new(store.clone());
+    let caller = format!(
+        "tpm-parity-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let (_now, clock) = sunday_clock();
+    let with_clock = |admission: llm_proxy_engine::PolicyAdmission| {
+        admission.with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        })
+    };
+    let no_tpm = with_clock(replica_admission(
+        HashMap::from([(caller.clone(), KeyPolicy::default())]),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    ));
+    let with_tpm = with_clock(replica_admission(
+        HashMap::from([(
+            caller.clone(),
+            KeyPolicy {
+                limits: KeyWindowLimits {
+                    tpm: Some(150),
+                    ..KeyWindowLimits::default()
+                },
+                ..KeyPolicy::default()
+            },
+        )]),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    ));
+    // 50 in + 50 out = 100 reserved tokens per claim.
+    let full = AdmissionClaim {
+        estimated_input_tokens: 50,
+        max_output_tokens: Some(50),
+        ..claim(&caller)
+    };
+
+    let untracked = no_tpm
+        .reserve(&full)
+        .await
+        .expect("a lease under the policy with no tpm limit");
+    let tracked = with_tpm
+        .reserve(&full)
+        .await
+        .expect("100 of the 150 tpm reserved by the tracked lease");
+    drop(tracked);
+
+    // Settle the untracked lease with no usage: it reserved nothing in
+    // the minute counter, so the tracked lease's 100 must still stand.
+    backend
+        .settle_async(
+            untracked.lease.as_ref().expect("a lease"),
+            &Settlement {
+                now: clock(),
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle the untracked lease");
+
+    let (message, _) = refusal_of(with_tpm.reserve(&full).await);
+    assert!(
+        message.contains("tpm limit 150"),
+        "the tracked lease's tokens must survive the untracked settle: {message}"
+    );
+}
+
+/// When the bucket current at settlement cannot be placed (here: a hold
+/// whose window name this build does not know, as a mixed-version fleet
+/// can hold), settlement still releases the hold into the bucket it was
+/// taken in - the lease rows are already deleted, so nothing else ever
+/// releases it. The usage itself is not charged to any window.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn settling_with_an_unplaceable_bucket_releases_the_hold_it_took() {
+    let store = store().await;
+    let backend = PostgresAdmissionBackend::new(store.clone());
+    let caller = format!(
+        "unplaced-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let started = OffsetDateTime::now_utc();
+    let clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync> = Arc::new(move || started);
+    let admission = replica_admission(
+        with_windows(
+            &caller,
+            vec![window(
+                LimitWindow::Cycle { seconds: 5 * 3_600 },
+                WindowMetric::Tokens,
+                100,
+            )],
+        ),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let full = AdmissionClaim {
+        estimated_input_tokens: 50,
+        max_output_tokens: Some(50),
+        ..claim(&caller)
+    };
+    let ticket = admission
+        .reserve(&full)
+        .await
+        .expect("100 of 100 window tokens held");
+    let lease = ticket.lease.as_ref().expect("a lease").as_str().to_owned();
+
+    // Rename this hold and its counter row to a window name this build
+    // cannot place, as a lease written by another build would look.
+    let url = test_url().expect("LLM_PROXY_TEST_POSTGRES must be set");
+    let client = raw_client(&url).await;
+    let renamed = client
+        .execute(
+            "UPDATE admission_lease_windows SET window_name = 'cycle-unplaceable' \
+             WHERE lease_id = CAST($1::text AS uuid)",
+            &[&lease],
+        )
+        .await
+        .expect("rename the lease hold");
+    assert_eq!(renamed, 1, "exactly this lease's hold was renamed");
+    let renamed = client
+        .execute(
+            "UPDATE admission_windows SET window_name = 'cycle-unplaceable' \
+             WHERE caller = $1 AND window_name = 'cycle-18000'",
+            &[&caller],
+        )
+        .await
+        .expect("rename the counter row");
+    assert_eq!(renamed, 1, "exactly this caller's bucket was renamed");
+
+    backend
+        .settle_async(
+            ticket.lease.as_ref().expect("a lease"),
+            &Settlement {
+                now: started,
+                succeeded: true,
+                usage_tokens: Some(10),
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle succeeds despite the unplaceable bucket");
+
+    let row = client
+        .query_one(
+            "SELECT tokens FROM admission_windows \
+             WHERE caller = $1 AND window_name = 'cycle-unplaceable'",
+            &[&caller],
+        )
+        .await
+        .expect("read the bucket the hold was taken in");
+    assert_eq!(
+        row.get::<_, i64>(0),
+        0,
+        "the hold is released into its own bucket and the unplaceable usage is not charged"
+    );
+}

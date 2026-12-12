@@ -1012,6 +1012,17 @@ impl PostgresAdmissionBackend {
         day: &PgDate,
     ) -> Result<LeaseId, EngineError> {
         let id = Uuid::new_v4();
+        // Only a key with a tpm limit at reserve time had its estimate
+        // added to the minute's token counter (check_windows), and only
+        // that estimate may be released from it at settle or purge:
+        // storing the untracked estimate would let this lease's settle
+        // subtract tokens it never added, eating another same-minute
+        // lease's reservation. Mirrors the Redis store, which zeroes
+        // reserved_tokens unless the demand carried a tpm limit.
+        let lease_reserved_tokens: i64 = match demand.tpm {
+            Some(_) => i64::try_from(demand.reserved_tokens).unwrap_or(0),
+            None => 0,
+        };
         // Only the daily budget reserves against the day's row; a cost
         // window's estimate is held in its own bucket.
         let day_reserved_usd: i64 = match demand.budget_usd_per_day {
@@ -1030,7 +1041,7 @@ impl PostgresAdmissionBackend {
                 &demand.model,
                 &minute,
                 day,
-                &(i64::try_from(demand.reserved_tokens).unwrap_or(0)),
+                &lease_reserved_tokens,
                 &day_reserved_usd,
                 &demand.member_cap.is_some(),
                 &demand.model_cap.is_some(),
@@ -1083,6 +1094,9 @@ struct WindowDelta {
 /// Folds a lease's window holds and the settlement's charges into one delta
 /// per `(window_name, scope, bucket_start)` row: a hold's release lands in
 /// the bucket it was made in, a charge in the bucket current at settlement.
+/// When that bucket cannot be placed, the charge is dropped but the hold
+/// is still released into its own bucket: the caller has already deleted
+/// the lease rows, so leaving the release to the purge would never happen.
 /// The map's key order is the order its rows are written in.
 fn collect_window_deltas(
     lease: &LeaseId,
@@ -1100,22 +1114,22 @@ fn collect_window_deltas(
             hold.get(4),
         );
         let placed = LimitWindow::from_name(&name).and_then(|window| window.bucket_containing(now));
-        let Some(bucket) = placed else {
+        if placed.is_none() {
             tracing::warn!(
                 window = %name,
                 lease = lease.as_str(),
                 "admission settle: the hold's window or the bucket current now cannot be \
-                 placed on the calendar; the hold stays until the purge releases it"
+                 placed on the calendar; the hold is released into the bucket it was taken \
+                 in and the usage is not charged to its window"
             );
-            continue;
-        };
+        }
         match metric.as_str() {
             METRIC_TOKENS => {
                 let release = deltas
                     .entry((name.clone(), scope.clone(), made))
                     .or_default();
                 release.release_tokens = release.release_tokens.saturating_add(reserved);
-                if let Some(tokens) = settlement.usage_tokens {
+                if let (Some(tokens), Some(bucket)) = (settlement.usage_tokens, placed) {
                     let tokens = i64::try_from(tokens).unwrap_or(i64::MAX);
                     let charge = deltas.entry((name, scope, bucket.start)).or_default();
                     charge.add_tokens = charge.add_tokens.saturating_add(tokens);
@@ -1127,7 +1141,7 @@ fn collect_window_deltas(
                     .entry((name.clone(), scope.clone(), made))
                     .or_default();
                 release.release_usd = release.release_usd.saturating_add(reserved);
-                if let Some(charged) = settlement.charged_usd {
+                if let (Some(charged), Some(bucket)) = (settlement.charged_usd, placed) {
                     let charge = deltas.entry((name, scope, bucket.start)).or_default();
                     charge.add_usd = charge.add_usd.saturating_add(charged);
                     charge.bucket_end = Some(bucket.end);
