@@ -394,7 +394,8 @@ for i = 1, #holds, 2 do
   local held = tonumber(holds[i + 1]) or 0
   if redis.call('EXISTS', ARGV[6] .. field) == 0 then
     if counter_exists == 1 and held ~= 0 then
-      redis.call('DECRBY', KEYS[1], holds[i + 1])
+      local v = redis.call('DECRBY', KEYS[1], holds[i + 1])
+      if v < 0 then redis.call('SET', KEYS[1], 0, 'KEEPTTL') end
     end
     redis.call('HDEL', KEYS[2], field)
   end
@@ -473,7 +474,8 @@ local tok_existed = reserved_tokens > 0 and redis.call('EXISTS', KEYS[5]) == 1
 local delta = usage
 if tok_existed then delta = delta - reserved_tokens end
 if delta ~= 0 or tok_existed then
-  redis.call('INCRBY', KEYS[5], delta)
+  local v = redis.call('INCRBY', KEYS[5], delta)
+  if v < 0 then redis.call('SET', KEYS[5], 0, 'KEEPTTL') end
 end
 if has_usage then
   redis.call('EXPIRE', KEYS[5], ARGV[10])
@@ -500,7 +502,8 @@ for i = 1, num_windows do
     local net_delta = charge_amount
     if existed then net_delta = net_delta - given_back end
     if net_delta ~= 0 or existed then
-      redis.call('INCRBY', taken, net_delta)
+      local v = redis.call('INCRBY', taken, net_delta)
+      if v < 0 then redis.call('SET', taken, 0, 'KEEPTTL') end
     end
     redis.call('EXPIRE', taken, taken_ttl)
   elseif mode == 1 then

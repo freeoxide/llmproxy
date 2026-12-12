@@ -3518,3 +3518,138 @@ async fn settlement_recreates_counters_with_ttls_in_one_step() {
         );
     }
 }
+
+/// R5: reaping a dead hold never drives the counter below zero. The
+/// dead lease held 1,000 tokens but the counter now stands at 100
+/// (expired and recreated smaller); the next check gives the dead
+/// hold back clamped at zero, then takes its own 20 — never a
+/// negative counter a later admission could spend against.
+#[tokio::test]
+async fn reaping_a_dead_hold_never_drives_the_counter_negative() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let store = RedisStore::connect(&server.url(), "clamp-reap")
+        .await
+        .expect("connect");
+    let keys = with_windows(vec![window(LimitWindow::Week, WindowMetric::Tokens, 1_000)]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let held = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the dead lease to be holds the whole window");
+    let lease = held
+        .lease
+        .clone()
+        .expect("the redis backend issues a lease");
+
+    let week = at("2026-11-16T00:00:00Z");
+    let tok_key = format!("clamp-reap:ad:win:key:week::{week}:tok");
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: () = raw
+        .set_ex(&tok_key, "100", 3600)
+        .await
+        .expect("shrink the counter");
+    let _: i64 = raw
+        .del(format!("clamp-reap:lease:{}", lease.as_str()))
+        .await
+        .expect("the lease record is gone");
+
+    admission
+        .reserve(&claim_with_tokens("key", 10, Some(10)))
+        .await
+        .expect("the small claim fits once the dead hold is reaped clamped");
+    assert_eq!(
+        server.get(&tok_key).as_deref(),
+        Some("20"),
+        "the dead 1,000 was clamped at zero, not driven to -900 under the new hold"
+    );
+}
+
+/// R5: settlement releases clamped at zero. The day reservation, the
+/// minute's tokens and the member slot are all driven below what the
+/// lease holds before it settles (keys expired and recreated
+/// smaller); the settlement must leave each at 0, never negative —
+/// a negative reservation would enlarge the caller's budget.
+#[tokio::test]
+async fn settlement_releases_never_drive_counters_below_zero() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = OffsetDateTime::from_unix_timestamp(at("2026-11-22T12:00:00Z")).expect("sunday");
+    let store = RedisStore::connect(&server.url(), "clamp-settle")
+        .await
+        .expect("connect");
+    let backend = RedisAdmissionBackend::new(store.clone());
+    let admission = PolicyAdmission::over_backend(
+        budgeted_with_tpm("3", 3_000),
+        pricing(),
+        caps(2),
+        Arc::new(backend.clone()),
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let ticket = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the lease whose counters shrink under it");
+    let lease = ticket
+        .lease
+        .clone()
+        .expect("the redis backend issues a lease");
+
+    let day = day_stamp(sunday);
+    let minute = sunday.unix_timestamp().div_euclid(60);
+    let resv_key = format!("clamp-settle:ad:resv:key:{day}");
+    let tok_key = format!("clamp-settle:ad:tok:key:{minute}");
+    let slot_key = "clamp-settle:ad:infl:m:p";
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: () = raw
+        .set_ex(&resv_key, "100", 3600)
+        .await
+        .expect("shrink resv");
+    let _: () = raw
+        .set_ex(&tok_key, "10", 120)
+        .await
+        .expect("shrink tokens");
+    let _: () = raw
+        .set_ex(slot_key, "0", 3600)
+        .await
+        .expect("zero the slot");
+
+    backend
+        .settle_async(
+            &lease,
+            &Settlement {
+                now: sunday,
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle");
+
+    assert_eq!(
+        server.get(&resv_key).as_deref(),
+        Some("0"),
+        "reservation clamped"
+    );
+    assert_eq!(
+        server.get(&tok_key).as_deref(),
+        Some("0"),
+        "minute tokens clamped"
+    );
+    assert_eq!(server.get(slot_key).as_deref(), Some("0"), "slot clamped");
+}

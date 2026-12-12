@@ -651,6 +651,23 @@ fn arg_i64(args: &[String], index: usize) -> i64 {
 /// (release only, charge-then-release, or the net tokens move),
 /// releasing a hold only when its HDEL removes the listing. Returns
 /// 1 when claimed, 0 when the record had already changed or gone.
+fn clamp_string_at_zero(db: &Arc<Db>, key: &str) {
+    let mut map = db
+        .strings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((value, expiry)) = map
+        .get(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+        .cloned()
+    else {
+        return;
+    };
+    if value.parse::<i64>().unwrap_or(0) < 0 {
+        map.insert(key.to_owned(), ("0".to_owned(), expiry));
+    }
+}
+
 fn handle_eval_settle_lease(db: &Arc<Db>, rest: &[String]) -> String {
     let Some(numkeys) = rest.get(1).and_then(|value| value.parse::<usize>().ok()) else {
         return error("EVAL arguments are not numbers");
@@ -694,6 +711,7 @@ fn handle_eval_settle_lease(db: &Arc<Db>, rest: &[String]) -> String {
     let delta = arg_i64(argv, 7) - if tok_existed { reserved_tokens } else { 0 };
     if delta != 0 || tok_existed {
         let _ = incrby_string_value(db, tok_key, delta);
+        clamp_string_at_zero(db, tok_key);
     }
     if argv.get(6).map(String::as_str) == Some("1") {
         expire_string_value(
@@ -746,6 +764,7 @@ fn settle_lease_windows_mirror(db: &Arc<Db>, keys: &[String], argv: &[String], l
                 let net_delta = charge_amount - if existed { given_back } else { 0 };
                 if net_delta != 0 || existed {
                     let _ = incrby_string_value(db, taken, net_delta);
+                    clamp_string_at_zero(db, taken);
                 }
                 expire_string_value(db, taken, taken_ttl);
             }
@@ -977,7 +996,7 @@ fn reap_dead_budget_holds(db: &Arc<Db>, counter: &str, holds: &str, lease_prefix
                 let expiry = map.get(counter).and_then(|(_, at)| *at);
                 map.insert(
                     counter.to_owned(),
-                    (current.saturating_sub(held).to_string(), expiry),
+                    (current.saturating_sub(held).max(0).to_string(), expiry),
                 );
             }
         }
