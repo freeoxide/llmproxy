@@ -4059,3 +4059,61 @@ async fn an_identical_raw_body_replays_even_when_the_guard_rewrite_changed() {
         "an identical body under the same rewrite replays"
     );
 }
+
+#[tokio::test]
+async fn streaming_idempotent_replay_survives_a_zero_or_exhausted_share_cap() {
+    for cap in [0usize, 512] {
+        let (endpoint, calls) = if cap == 0 {
+            spawn_gated_stream_upstream(12, Duration::from_millis(50)).await
+        } else {
+            spawn_text_delayed_stream_upstream(
+                12,
+                Duration::from_millis(10),
+                Duration::from_millis(50),
+            )
+            .await
+        };
+        let registry =
+            ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
+        let mut config = test_config();
+        config.server.idempotency = IdempotencyConfig {
+            enabled: true,
+            ttl: Duration::from_secs(3600),
+            max_entries: 1024,
+        };
+        let engine = EngineBuilder::new(config)
+            .providers(Arc::new(registry))
+            .max_shared_stream_bytes(cap)
+            .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+            .build()
+            .expect("engine builds");
+        let request =
+            || engine_request(true, "idem stream prompt", "caller-a", Some("idem-stream"));
+
+        let leader = engine
+            .execute_stream(request())
+            .await
+            .expect("leader streams");
+        let leader_events = collect_stream(leader).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "cap={cap}: leader ran once"
+        );
+
+        let retry = engine
+            .execute_stream(request())
+            .await
+            .expect("retry replays the stored stream");
+        let retry_events = collect_stream(retry).await;
+        assert_eq!(
+            retry_events, leader_events,
+            "cap={cap}: the retry replays the leader's complete events"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "cap={cap}: the retry did not re-execute upstream"
+        );
+    }
+}

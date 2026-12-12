@@ -2583,6 +2583,12 @@ struct StreamContext {
     /// identical concurrent requests from the same caller may join it
     /// (plan 06 step 2).
     share: Option<Arc<StreamShare>>,
+    /// The events forwarded to this stream's client, collected for its
+    /// `Idempotency-Key` claim independently of the single-flight share:
+    /// the share cap bounds sharing, never this collector, so a zero or
+    /// exhausted share still completes the claim with the full sequence.
+    /// `Some` exactly when this request holds a claim.
+    idem_events: Option<Vec<CoreEvent>>,
     /// The route's affinity policy and the request's session id: the stream
     /// records its pin with the head's usage at commit and with its final
     /// usage at the end.
@@ -2630,6 +2636,7 @@ impl StreamContext {
             ticket,
             credential_id,
             share: None,
+            idem_events: None,
             affinity: AffinityConfig::default(),
             session_id: None,
             stream_id: StreamId::new(0),
@@ -2722,10 +2729,21 @@ fn record_failed_attempt(
 }
 
 fn capture_lifecycle(ctx: &mut StreamContext, event: &CoreEvent) {
+    tap_event(ctx, event);
+    capture_state(ctx, event);
+}
+
+/// Taps one forwarded event into the single-flight share (cap-bounded,
+/// for joiners) and, when this request holds an idempotency claim, into
+/// the claim's own uncapped collector. Callers tap only events cleared
+/// to forward (post-vetting, plus engine-synthetic in-band events).
+fn tap_event(ctx: &mut StreamContext, event: &CoreEvent) {
     if let Some(share) = &ctx.share {
         share.record(event);
     }
-    capture_state(ctx, event);
+    if let Some(events) = &mut ctx.idem_events {
+        events.push(event.clone());
+    }
 }
 
 /// Captures only the lifecycle state (first-token time, usage, stop
@@ -2958,9 +2976,7 @@ async fn emit_final_events(
         if let Some(error) = vet_event(inner, stream, &core_event).await {
             return FinalEmit::GuardRejected(error);
         }
-        if let Some(share) = &ctx.share {
-            share.record(&core_event);
-        }
+        tap_event(ctx, &core_event);
         if tx.send(core_event).await.is_err() {
             return FinalEmit::ClientGone;
         }
@@ -3057,6 +3073,7 @@ fn build_core_event_stream(
                 last_error: None,
                 lead,
                 idempotency,
+                idem_events: Vec::new(),
                 last_billed: Billed::default(),
             };
             let order = stream.ladder.order.clone();
@@ -3197,10 +3214,8 @@ async fn commit_and_stream(
         stream.finish_stream(StreamEnd::Failed(error));
         return;
     }
-    if let Some(share) = &committed.ctx.share {
-        for core_event in &head {
-            share.record(core_event);
-        }
+    for core_event in &head {
+        tap_event(&mut committed.ctx, core_event);
     }
     // Same opt-in as the non-streaming path: only sticky pools pin. The
     // stream's end records its final usage over the head's.
@@ -3251,6 +3266,7 @@ async fn commit_and_stream(
         share.signal_committed();
     }
     let end = stream_committed(inner, &mut committed.ctx, tx, committed.stream, cancel).await;
+    stream.idem_events = committed.ctx.idem_events.take().unwrap_or_default();
     end_guarded_stream(inner, committed.ctx.stream_id).await;
     // Publish the terminal outcome to single-flight joiners and store the
     // collected events for idempotent replay on a clean end only — a failed
@@ -3495,6 +3511,10 @@ struct StreamLadder {
     /// The idempotency claim (plan 06 step 3): completed with the collected
     /// events on a clean end.
     idempotency: Option<IdempotencyClaim>,
+    /// The committed stream's claim-collected events (see
+    /// `StreamContext::idem_events`), handed over at stream end so the
+    /// claim completes even when the share cap exhausted the share.
+    idem_events: Vec<CoreEvent>,
     /// The last provider-reported usage a failed pre-commit prefix carried,
     /// with the cost it was billed at the reporting attempt's pricing: what
     /// settlement charges when every attempt fails and the task stops (the
@@ -3528,16 +3548,21 @@ impl StreamLadder {
     fn finish_stream(&mut self, end: StreamEnd) {
         if let Some(lead) = self.lead.take() {
             let share = lead.share();
-            // An exhausted share holds only a partial event list: never
-            // store it for idempotent replay (the claim drops, releasing
-            // the key, so a retry executes in full).
             if matches!(end, StreamEnd::Clean)
-                && !share.exhausted()
                 && let Some(claim) = self.idempotency.take()
             {
+                // The claim's own collector holds the complete forwarded
+                // sequence independently of the share cap; the share's
+                // (possibly cap-truncated) list is only the fallback for
+                // a stream that somehow ran without a collector.
+                let events = if self.idem_events.is_empty() {
+                    share.collected()
+                } else {
+                    std::mem::take(&mut self.idem_events)
+                };
                 claim.complete(StoredOutcome {
                     response: None,
-                    events: share.collected(),
+                    events,
                 });
             }
             let outcome = match end {
@@ -3790,6 +3815,11 @@ async fn buffer_pre_commit(
     // The share joiners replay from (plan 06 step 2): the leader's events
     // are tapped as they are forwarded.
     ctx.share = stream_ladder.lead.as_ref().map(StreamLead::share);
+    // The claim collector runs independently of the share cap: a zero or
+    // exhausted share must not silently drop streaming idempotent storage.
+    if stream_ladder.idempotency.is_some() {
+        ctx.idem_events = Some(Vec::new());
+    }
     ctx.affinity = ladder.plan.affinity.clone();
     ctx.session_id = ladder.session_id.clone();
     let ladder_deadline = ladder.deadline;
@@ -4103,9 +4133,7 @@ async fn stream_committed(
                                             sanitized.clone(),
                                         ),
                                     };
-                                    if let Some(share) = &ctx.share {
-                                        share.record(&sanitized_event);
-                                    }
+                                    tap_event(ctx, &sanitized_event);
                                     if failure.is_none() {
                                         inner.metrics.record_failure();
                                         failure = Some(EngineError::ProviderDecode(sanitized));
@@ -4117,9 +4145,7 @@ async fn stream_committed(
                                     in_band_error_emitted = true;
                                     continue;
                                 }
-                                if let Some(share) = &ctx.share {
-                                    share.record(&core_event);
-                                }
+                                tap_event(ctx, &core_event);
                                 if tx.send(core_event).await.is_err() {
                                     client_gone = true;
                                     break 'outer;
