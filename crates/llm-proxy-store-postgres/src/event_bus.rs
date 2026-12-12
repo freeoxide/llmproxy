@@ -5,19 +5,27 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use llm_proxy_storage::{EventBus, ProxyEvent};
 use tokio::sync::mpsc;
 const DEFAULT_CHANNEL_CAPACITY: usize = 1024;
 const WRITE_BATCH_MAX: usize = 256;
 
+/// How long `close` waits for the writer to drain the queued events
+/// before returning anyway (and logging what may be lost).
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// [`EventBus`] appending every usage event to `usage_events` as one JSON
 /// payload per row. `emit` never blocks — a full channel drops the event
-/// and counts it in [`PostgresEventBus::dropped_events`]. Open inside a
+/// and counts it in [`PostgresEventBus::dropped_events`]. `close` drops
+/// the sender, waits (bounded by [`CLOSE_TIMEOUT`]) for the writer to
+/// drain what is queued, and is harmless to call again. Open inside a
 /// tokio runtime.
 #[derive(Debug)]
 pub struct PostgresEventBus {
-    tx: mpsc::Sender<ProxyEvent>,
+    tx: std::sync::Mutex<Option<mpsc::Sender<ProxyEvent>>>,
+    writer_done: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -34,12 +42,26 @@ impl PostgresEventBus {
     pub fn with_capacity(store: crate::PostgresStore, capacity: usize) -> Self {
         let (tx, rx) = mpsc::channel(capacity.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
-        tokio::spawn(writer_task(store, rx, Arc::clone(&dropped)));
-        Self { tx, dropped }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer_dropped = Arc::clone(&dropped);
+        tokio::spawn(async move {
+            writer_task(store, rx, writer_dropped).await;
+            if let Err(error) = done_tx.send(()) {
+                tracing::debug!(
+                    %error,
+                    "usage-table writer finished after its close receiver went away"
+                );
+            }
+        });
+        Self {
+            tx: std::sync::Mutex::new(Some(tx)),
+            writer_done: std::sync::Mutex::new(Some(done_rx)),
+            dropped,
+        }
     }
 
-    /// Number of events dropped so far (channel full, writer gone, or a
-    /// failed batch).
+    /// Number of events dropped so far (channel full, writer gone, a
+    /// failed batch or serialization, or emitted after close).
     #[must_use]
     pub fn dropped_events(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
@@ -68,7 +90,7 @@ async fn writer_task(
                 continue;
             }
         };
-        if write_batch(&mut client, &batch).await.is_err() {
+        if write_batch(&mut client, &batch, &dropped).await.is_err() {
             let lost =
                 dropped.fetch_add(batch.len() as u64, Ordering::Relaxed) + batch.len() as u64;
             tracing::warn!(
@@ -79,18 +101,26 @@ async fn writer_task(
     }
 }
 
+/// Counts one serialization failure in `dropped`, logs it, and returns
+/// the new total. A `ProxyEvent` always serializes in practice; the count
+/// keeps the failure visible in `dropped_events` rather than silent.
+fn note_serialization_failure(dropped: &AtomicU64, error: &serde_json::Error) -> u64 {
+    let lost = dropped.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::error!(%error, lost, "serializing a usage event failed; row dropped");
+    lost
+}
+
 async fn write_batch(
     client: &mut tokio_postgres::Client,
     batch: &[ProxyEvent],
+    dropped: &AtomicU64,
 ) -> Result<(), tokio_postgres::Error> {
     let tx = client.transaction().await?;
     for event in batch {
         let payload = match serde_json::to_value(event) {
             Ok(payload) => payload,
             Err(error) => {
-                // A ProxyEvent always serializes; treat a failure as a
-                // programming error and drop only this row.
-                tracing::error!(%error, "serializing a usage event failed; row dropped");
+                note_serialization_failure(dropped, &error);
                 continue;
             }
         };
@@ -105,7 +135,16 @@ async fn write_batch(
 
 impl EventBus for PostgresEventBus {
     fn emit(&self, event: &ProxyEvent) {
-        match self.tx.try_send(event.clone()) {
+        let sender = match self.tx.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let Some(sender) = sender else {
+            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::warn!(dropped, "event bus is closed; event dropped");
+            return;
+        };
+        match sender.try_send(event.clone()) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
@@ -122,6 +161,60 @@ impl EventBus for PostgresEventBus {
     }
 
     fn close(&self) {
-        // Drop our sender so the writer drains the queued batch and exits.
+        // Take and drop the sender so the writer drains the queued
+        // events and exits, then wait (bounded) for its done signal.
+        // Taking the receiver out first makes a second close a no-op.
+        // The guards drop before the wait, so neither lock is held
+        // across it. Callers wrap close in spawn_blocking: it may block
+        // the calling thread for up to CLOSE_TIMEOUT.
+        let sender = match self.tx.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        drop(sender);
+        let receiver = match self.writer_done.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        let Some(receiver) = receiver else {
+            return;
+        };
+        match receiver.recv_timeout(CLOSE_TIMEOUT) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    timeout = ?CLOSE_TIMEOUT,
+                    dropped = self.dropped_events(),
+                    "usage-table writer did not drain within the close timeout; queued events may be lost"
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                tracing::warn!(
+                    dropped = self.dropped_events(),
+                    "usage-table writer exited without signalling completion during close"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A serialization failure is counted in the drop counter (and
+    /// reported back as the new total), never silently dropped. A map
+    /// with a missing key cannot serialize to JSON, which gives the test
+    /// a real `serde_json` failure to feed the counter.
+    #[test]
+    fn serialization_failures_are_counted_as_dropped() {
+        let dropped = AtomicU64::new(0);
+        let error = serde_json::to_value(HashMap::from([(None::<String>, 1)]))
+            .expect_err("a missing map key cannot serialize to JSON");
+        assert_eq!(note_serialization_failure(&dropped, &error), 1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(note_serialization_failure(&dropped, &error), 2);
+        assert_eq!(dropped.load(Ordering::Relaxed), 2);
     }
 }

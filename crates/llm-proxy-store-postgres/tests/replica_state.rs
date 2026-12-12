@@ -1159,38 +1159,70 @@ async fn a_pin_recorded_by_one_replica_holds_on_another_until_the_purge_drops_it
 #[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
 async fn usage_events_append_to_the_shared_table() {
     let store = store().await;
-    let bus = PostgresEventBus::new(store.clone());
-    let request_id = format!("req-{}", OffsetDateTime::now_utc().unix_timestamp_nanos());
-    bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
-        request_id: request_id.clone(),
-        timestamp: OffsetDateTime::now_utc(),
-        caller: "key".to_owned(),
-        provider: "p".to_owned(),
-        route_kind: "messages".to_owned(),
-        client_protocol: "anthropic".to_owned(),
-        model: ModelRef {
-            requested: "m".to_owned(),
-            upstream: None,
-        },
-        streaming: false,
-        body_hash: "abc".to_owned(),
-        session_id: None,
-    }));
-    bus.close();
-    let lands = async {
-        loop {
-            if let Ok(1) = store
-                .count_usage_events_where("request_id", &request_id)
-                .await
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+    let bus = Arc::new(PostgresEventBus::new(store.clone()));
+    let marker = format!(
+        "req-close-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let event = |request_id: String| {
+        ProxyEvent::RequestReceived(RequestReceived {
+            request_id,
+            timestamp: OffsetDateTime::now_utc(),
+            caller: marker.clone(),
+            provider: "p".to_owned(),
+            route_kind: "messages".to_owned(),
+            client_protocol: "anthropic".to_owned(),
+            model: ModelRef {
+                requested: "m".to_owned(),
+                upstream: None,
+            },
+            streaming: false,
+            body_hash: "abc".to_owned(),
+            session_id: None,
+        })
     };
-    tokio::time::timeout(Duration::from_secs(10), lands)
+    for index in 0..20 {
+        bus.emit(&event(format!("{marker}-{index}")));
+    }
+    // close is a blocking flush (the production shutdown wraps it in
+    // spawn_blocking the same way): when it returns, everything queued
+    // is in the table, with no polling.
+    let closing = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closing.close())
         .await
-        .expect("the event reaches the shared table");
+        .expect("close task");
+    assert_eq!(
+        store
+            .count_usage_events_where("caller", &marker)
+            .await
+            .expect("count the flushed events"),
+        20,
+        "close flushed every queued event before returning"
+    );
+
+    // A second close is harmless.
+    let closing = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closing.close())
+        .await
+        .expect("second close task");
+
+    // Emitting after close drops the event and counts it: the writer is
+    // gone, so nothing can land later.
+    let dropped = bus.dropped_events();
+    bus.emit(&event(format!("{marker}-late")));
+    assert_eq!(
+        bus.dropped_events(),
+        dropped + 1,
+        "an event emitted after close is counted as dropped"
+    );
+    assert_eq!(
+        store
+            .count_usage_events_where("request_id", &format!("{marker}-late"))
+            .await
+            .expect("count the late event"),
+        0,
+        "an event emitted after close never reaches the table"
+    );
 }
 
 /// Per-member output prices in USD per token, for the rekey-repricing
