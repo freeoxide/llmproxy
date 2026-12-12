@@ -59,7 +59,10 @@ All eleven steps landed, each with regression tests:
    `Sec-Fetch-Site` from another site. `Origin` is judged only on requests
    carrying Fetch Metadata, because captured CLI traffic sends an `Origin`
    with no browser markers. Client-keys mode stands down (probes stay
-   unauthenticated).
+   unauthenticated). The host is also read from the HTTP/2 `:authority`
+   when there is no `Host` header; malformed and non-UTF-8 host, `Origin`
+   and `Sec-Fetch-Site` values fail closed, and under `[server.tls]` the
+   same-origin `Origin` is the `https://` spelling.
 2. `ConfigValidationError::CleartextCredentials` — `http://` adapter and
    discovery endpoints to off-machine hosts are refused at load (loopback
    literals and `localhost` exempt); `validate` and startup share the check.

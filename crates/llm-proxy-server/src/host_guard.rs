@@ -10,9 +10,14 @@
 //! Three signals, one gate:
 //!
 //! - **`Host` must name this listener** (a loopback spelling or `localhost`),
-//!   unconditionally. This is what refuses a rebound name: after rebind, the
-//!   page's own origin *is* the attacker's hostname, so `Sec-Fetch-Site`
-//!   reads `same-origin` and nothing but the `Host` betrays it.
+//!   unconditionally — from the `Host` header, or, under HTTP/2 where there
+//!   is no `Host` header, from the `:authority` the URI carries. A value
+//!   that is not valid UTF-8, a malformed authority, and (on HTTP/2 and
+//!   HTTP/3 requests, and on browser requests carrying `Sec-Fetch-Site`)
+//!   a missing authority all fail closed. This is what refuses a rebound
+//!   name: after rebind, the page's own origin *is* the attacker's
+//!   hostname, so `Sec-Fetch-Site` reads `same-origin` and
+//!   nothing but the host betrays it.
 //! - **`Origin` must name this proxy or an operator-listed origin** — but
 //!   only on requests that carry Fetch Metadata (`Sec-Fetch-*`). Browsers
 //!   attach Fetch Metadata to every scripted request; some non-browser
@@ -31,7 +36,7 @@
 //! rebinding buys it a 401.
 
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, Version, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
@@ -46,6 +51,9 @@ use llm_proxy_core::AuthMode;
 pub(crate) struct HostOriginPolicy {
     port: u16,
     allowed_origins: Vec<String>,
+    /// `[server.tls]` is configured: this listener's own origin is the
+    /// `https://` spelling, never the plain-HTTP one.
+    tls: bool,
 }
 
 impl HostOriginPolicy {
@@ -63,6 +71,7 @@ impl HostOriginPolicy {
         Self {
             port: config.server.bind.port(),
             allowed_origins,
+            tls: config.server.tls.is_some(),
         }
     }
 }
@@ -93,19 +102,46 @@ fn normalize_origin(raw: &str) -> Option<String> {
 }
 
 /// Splits `host[:port]` with IPv6 bracket handling. A bare bracketed IPv6
-/// literal has no port (an unbracketed port would be ambiguous).
+/// literal has no port (an unbracketed port would be ambiguous). Anything
+/// after `]` other than `:<valid port>`, userinfo, an empty host, and a
+/// malformed or out-of-range port are all refused (`None`) rather than
+/// read as the literal before them: `[::1].evil.com` is not `::1`.
 fn split_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
     if let Some(inner) = authority.strip_prefix('[') {
         let (host, rest) = inner.split_once(']')?;
-        let port = rest
-            .strip_prefix(':')
-            .and_then(|port| port.parse::<u16>().ok());
-        return Some((host, port));
+        if host.is_empty() || host.contains('[') || host.contains(']') {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some((host, None));
+        }
+        let port = parse_port(rest.strip_prefix(':')?)?;
+        return Some((host, Some(port)));
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return None;
     }
     match authority.rsplit_once(':') {
-        Some((host, port)) => Some((host, port.parse::<u16>().ok())),
+        Some((host, port)) => {
+            if host.is_empty() || host.contains(':') {
+                return None;
+            }
+            Some((host, Some(parse_port(port)?)))
+        }
         None => Some((authority, None)),
     }
+}
+
+/// A port is decimal digits parsing as a `u16`; nothing else (a trailing
+/// `.evil.com`, a second `:9090`, an empty value) is a port.
+fn parse_port(raw: &str) -> Option<u16> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u16>().ok()
 }
 
 /// A `Host` value names this proxy when its bare host is a loopback address
@@ -134,8 +170,9 @@ fn origin_is_allowed(origin: &str, policy: &HostOriginPolicy) -> bool {
     if policy.allowed_origins.contains(&candidate) {
         return true;
     }
+    let scheme = if policy.tls { "https" } else { "http" };
     for host in ["127.0.0.1", "localhost", "[::1]", "::1"] {
-        if candidate == format!("http://{host}:{}", policy.port) {
+        if candidate == format!("{scheme}://{host}:{}", policy.port) {
             return true;
         }
     }
@@ -157,6 +194,25 @@ fn request_carries_fetch_metadata(headers: &axum::http::HeaderMap) -> bool {
     ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
         .iter()
         .any(|name| headers.contains_key(*name))
+}
+/// A header value rendered for a refusal message and the log line. A
+/// non-UTF-8 value is shown lossily; it is never trusted as text.
+fn header_lossy(value: &HeaderValue) -> String {
+    String::from_utf8_lossy(value.as_bytes()).into_owned()
+}
+
+/// Whether a request with no host information at all must fail closed:
+/// an HTTP/2 (or HTTP/3) request, whose authority has nowhere else to
+/// live, and a request carrying `Sec-Fetch-Site`, which browsers attach
+/// to scripted requests (a browser always sends its host there, so its
+/// absence beside Fetch Metadata means it was stripped). A plain
+/// HTTP/1.1 request with neither is left to the transport and to
+/// in-process embedding; refusing it here would refuse every caller
+/// that builds origin-form requests, captured SDK traffic included
+/// (which sends `sec-fetch-mode` alone and must reach the engine).
+fn missing_host_must_be_refused(req: &Request) -> bool {
+    matches!(req.version(), Version::HTTP_2 | Version::HTTP_3)
+        || req.headers().contains_key("sec-fetch-site")
 }
 
 /// The middleware. Installs nothing under client-keys auth; see the module
@@ -194,16 +250,26 @@ pub(crate) async fn enforce_host_origin(
             .into_response()
     };
 
-    if let Some(host) = req.headers().get(header::HOST)
-        && let Ok(value) = host.to_str()
-        && !host_is_allowed(value)
-    {
-        return refusal(
-            "Host",
-            value,
-            "Anonymous auth serves loopback callers only; use a loopback address or \
-             \"localhost\" as the host, not a rebound or tunneled hostname.",
-        );
+    // The host, from the `Host` header when there is one and from the
+    // URI authority otherwise (HTTP/2 carries its authority only there).
+    // A non-UTF-8 Host, a malformed authority, and a missing one where
+    // `missing_host_must_be_refused` says so all fail closed.
+    const HOST_FIX: &str = "Anonymous auth serves loopback callers only; use a loopback \
+         address or \"localhost\" as the host, not a rebound or tunneled hostname.";
+    match req.headers().get(header::HOST) {
+        Some(host) => match host.to_str() {
+            Ok(value) if host_is_allowed(value) => {}
+            Ok(value) => return refusal("Host", value, HOST_FIX),
+            Err(_) => return refusal("Host", &header_lossy(host), HOST_FIX),
+        },
+        None => match req.uri().authority() {
+            Some(authority) if host_is_allowed(authority.as_str()) => {}
+            Some(authority) => return refusal("Host", authority.as_str(), HOST_FIX),
+            None if missing_host_must_be_refused(&req) => {
+                return refusal("Host", "<missing>", HOST_FIX);
+            }
+            None => {}
+        },
     }
     // A browser request: an allowed Origin is admitted whatever Fetch
     // Metadata says (a fetch from an operator-listed origin is legitimately
@@ -213,32 +279,36 @@ pub(crate) async fn enforce_host_origin(
     // CLI clients do); the Host check above already pinned it to this
     // listener's address.
     if request_carries_fetch_metadata(req.headers()) {
-        let origin = req
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|value| value.to_str().ok());
-        let origin_allowed = origin.is_some_and(|value| origin_is_allowed(value, &policy));
-        if let Some(value) = origin
-            && !origin_allowed
-        {
-            return refusal(
-                "Origin",
-                value,
-                "Cross-origin browser requests are not permitted; list the origin in \
-                 server.allowed_origins if it is yours.",
-            );
-        }
-        if origin.is_none()
-            && let Some(site) = req.headers().get("sec-fetch-site")
-            && let Ok(value) = site.to_str()
-            && !sec_fetch_site_is_allowed(value)
-        {
-            return refusal(
-                "Sec-Fetch-Site",
-                value,
-                "Requests scripted by another site are not permitted; call the proxy from \
-                 a non-browser client or its own origin.",
-            );
+        // An Origin that is present but not valid UTF-8 is present but not
+        // allowed, never absent: it must not fall through to the
+        // Sec-Fetch-Site check below as if no Origin had been sent.
+        match req.headers().get(header::ORIGIN) {
+            Some(origin) => {
+                let allowed = origin
+                    .to_str()
+                    .is_ok_and(|value| origin_is_allowed(value, &policy));
+                if !allowed {
+                    return refusal(
+                        "Origin",
+                        &header_lossy(origin),
+                        "Cross-origin browser requests are not permitted; list the origin in \
+                         server.allowed_origins if it is yours.",
+                    );
+                }
+            }
+            None => {
+                if let Some(site) = req.headers().get("sec-fetch-site") {
+                    let allowed = site.to_str().is_ok_and(sec_fetch_site_is_allowed);
+                    if !allowed {
+                        return refusal(
+                            "Sec-Fetch-Site",
+                            &header_lossy(site),
+                            "Requests scripted by another site are not permitted; call the proxy \
+                             from a non-browser client or its own origin.",
+                        );
+                    }
+                }
+            }
         }
     }
     next.run(req).await
@@ -255,6 +325,7 @@ mod tests {
                 .iter()
                 .filter_map(|origin| normalize_origin(origin))
                 .collect(),
+            tls: false,
         }
     }
 
@@ -290,6 +361,41 @@ mod tests {
     }
 
     #[test]
+    fn malformed_bracketed_userinfo_and_trailing_dot_hosts_are_refused() {
+        // Anything after `]` other than `:<valid port>`, userinfo in a Host
+        // value, a trailing-dot spelling, and a malformed or missing port
+        // must not collapse to the loopback literal before it.
+        for host in [
+            "[::1].evil.com",
+            "[::1]:8080.evil.com",
+            "[::1]:",
+            "[::1]:abc",
+            "[::1]:99999",
+            "[::1]evil",
+            "[::1]:8080:9090",
+            "localhost@evil.com",
+            "user@localhost:8787",
+            "localhost.",
+            "127.0.0.1.",
+            "localhost:",
+            "localhost:abc",
+            "localhost:99999",
+            "localhost:8080:9090",
+            ":8787",
+            "::1",
+        ] {
+            assert!(
+                !host_is_allowed(host),
+                "Host {host:?} is malformed or foreign and must be refused"
+            );
+        }
+        // The well-formed spellings beside the malformed ones still pass.
+        for host in ["[::1]", "[::1]:8787", "localhost", "127.0.0.1"] {
+            assert!(host_is_allowed(host), "Host {host:?} must be allowed");
+        }
+    }
+
+    #[test]
     fn origins_naming_this_listener_are_allowed() {
         let policy = policy(8787, &[]);
         for origin in [
@@ -313,6 +419,7 @@ mod tests {
             "http://localhost:3000",
             "https://app.attacker.example",
             "http://rebind.attacker.example:8787",
+            "http://[::1].evil.com:8787",
             "null",
             "",
         ] {
@@ -333,6 +440,24 @@ mod tests {
             &policy
         ));
         assert!(!origin_is_allowed("https://other.example", &policy));
+    }
+
+    #[test]
+    fn https_same_origin_requires_tls_and_http_requires_its_absence() {
+        let plain = policy(8787, &[]);
+        assert!(origin_is_allowed("http://localhost:8787", &plain));
+        assert!(
+            !origin_is_allowed("https://localhost:8787", &plain),
+            "an https origin is foreign to a plain-HTTP listener"
+        );
+        let mut tls = policy(8787, &[]);
+        tls.tls = true;
+        assert!(origin_is_allowed("https://localhost:8787", &tls));
+        assert!(origin_is_allowed("https://127.0.0.1:8787", &tls));
+        assert!(
+            !origin_is_allowed("http://localhost:8787", &tls),
+            "a TLS listener's own origin is the https spelling"
+        );
     }
 
     #[test]
