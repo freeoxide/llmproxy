@@ -2218,7 +2218,7 @@ mod tests {
     fn decode_usage_includes_thoughts_in_output_and_cached_in_prompt() {
         let target = make_target();
         let adapter = GeminiAdapter;
-        let body = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":200,"thoughtsTokenCount":800,"cachedContentTokenCount":30,"totalTokenCount":1030}}"#;
+        let body = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":200,"thoughtsTokenCount":800,"cachedContentTokenCount":30,"totalTokenCount":1100}}"#;
         let decoded = adapter.decode_response(body, &target).expect("decode");
         assert_eq!(decoded.usage.output_tokens, 1000);
         assert_eq!(decoded.usage.reasoning_tokens, Some(800));
@@ -2229,7 +2229,7 @@ mod tests {
         let frame = crate::sse::SseFrame {
             event: None,
             id: None,
-            data: r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":200,"thoughtsTokenCount":800,"cachedContentTokenCount":30,"totalTokenCount":1030}}"#.to_owned(),
+            data: r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":200,"thoughtsTokenCount":800,"cachedContentTokenCount":30,"totalTokenCount":1100}}"#.to_owned(),
         };
         let events = decoder.decode_frame(&frame).expect("stream decode");
         let usage = events
