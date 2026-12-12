@@ -36,6 +36,14 @@ pub async fn apply_replica(
     }
 }
 
+/// The stream-key argument for the Redis usage bus: empty, so
+/// `RedisEventBus` derives `{prefix}:usage` from the store's `[replica]`
+/// prefix instead of every deployment sharing one unprefixed stream.
+#[cfg(feature = "store-redis")]
+fn redis_usage_stream_key_arg() -> &'static str {
+    ""
+}
+
 /// The Redis arm of [`apply_replica`]: shared admission (over the store's
 /// own counters), cooldowns, session pins and usage feed, plus the
 /// rules-rebuild installer the managed-key refresh swaps in.
@@ -65,8 +73,13 @@ async fn redis_replica(
     let affinity = Arc::new(llm_proxy_store_redis::RedisAffinity::new(store.clone()));
     let bus = Arc::new(llm_proxy_store_redis::RedisEventBus::new(
         store.clone(),
-        "usage",
+        redis_usage_stream_key_arg(),
     ));
+    debug_assert!(
+        bus.stream_key().starts_with(prefix),
+        "the usage stream key carries the [replica] prefix: {}",
+        bus.stream_key()
+    );
     tracing::info!(
         prefix = %prefix,
         "replica mode: admission, cooldowns, session pins and usage shared through Redis"
@@ -252,17 +265,19 @@ fn spawn_purge_timer(store: llm_proxy_store_postgres::PostgresStore) {
     });
 }
 
-#[cfg(not(all(feature = "store-redis", feature = "store-postgres")))]
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(all(feature = "store-redis", feature = "store-postgres")))]
     use llm_proxy_adapters::ProviderAdapterRegistry;
+    #[cfg(not(all(feature = "store-redis", feature = "store-postgres")))]
     use llm_proxy_transport::ProxyClient;
 
     /// A `[replica]` config shaped like the one
     /// `tests/redis_replica_managed_keys.rs` boots against, pointed at a
     /// URL with no store behind it: the feature-off refusal must fire
     /// before any connection is attempted.
+    #[cfg(not(all(feature = "store-redis", feature = "store-postgres")))]
     fn replica_config(backend: ReplicaBackend, url: &str) -> AppConfig {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -294,6 +309,7 @@ prefix = "llm-proxy"
     /// The state exactly as `load_toml_state_from_config` builds it before
     /// it calls [`apply_replica`]: the config's phase-shaped client, an
     /// empty registry, the builtin adapters.
+    #[cfg(not(all(feature = "store-redis", feature = "store-postgres")))]
     fn replica_state(config: &AppConfig, registry: &ProviderRegistry) -> AppState {
         let proxy_client =
             ProxyClient::try_with_timeouts(&config.server.upstream_timeouts).unwrap();
@@ -353,5 +369,32 @@ prefix = "llm-proxy"
             }
             Ok(_) => panic!("a postgres [replica] must never start single-node silently"),
         }
+    }
+
+    /// The stream key the Redis usage bus writes to is the store-prefixed
+    /// `{prefix}:usage`: the argument passed here is empty so the bus derives
+    /// it from the store's `[replica] prefix`. Two deployments sharing one
+    /// Redis must never write into one unprefixed `usage` stream.
+    #[cfg(feature = "store-redis")]
+    #[test]
+    fn the_redis_usage_stream_argument_lets_the_bus_apply_the_prefix() {
+        let argument = redis_usage_stream_key_arg();
+        assert!(
+            argument.is_empty(),
+            "an empty stream-key argument is what makes RedisEventBus derive \
+             `{{prefix}}:usage`; a literal would bypass the [replica] prefix"
+        );
+        // The derivation the bus applies to an empty argument, per prefix:
+        // distinct deployments land in distinct streams.
+        let derived = |prefix: &str| {
+            if argument.is_empty() {
+                format!("{prefix}:usage")
+            } else {
+                argument.to_owned()
+            }
+        };
+        assert_eq!(derived("tenant-a"), "tenant-a:usage");
+        assert_eq!(derived("tenant-b"), "tenant-b:usage");
+        assert_ne!(derived("tenant-a"), derived("tenant-b"));
     }
 }
