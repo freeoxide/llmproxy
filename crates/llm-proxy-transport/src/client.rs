@@ -2420,6 +2420,82 @@ mod tests {
         }
     }
 
+    /// Every header name `rate_limit_reset_at` in
+    /// `crates/llm-proxy-engine/src/classification.rs` reads: `retry-after`
+    /// exactly, or any name containing both `ratelimit` and `reset` (the
+    /// Anthropic `anthropic-ratelimit-*-reset` and OpenAI/OpenRouter
+    /// `x-ratelimit-reset*` / `x-ratelimit-*-reset` forms).
+    const CLASSIFICATION_HEADERS: [&str; 7] = [
+        "retry-after",
+        "anthropic-ratelimit-requests-reset",
+        "anthropic-ratelimit-tokens-reset",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-requests-reset",
+        "x-ratelimit-reset",
+        "x-ratelimit-reset-tokens",
+    ];
+
+    /// A 429 carrying forty filler headers, then every header name the
+    /// engine classification reads (see the test below).
+    async fn classification_headers_error_handler() -> impl IntoResponse {
+        let mut headers = HeaderMap::new();
+        for index in 0..40 {
+            let name =
+                axum::http::header::HeaderName::from_bytes(format!("x-filler-{index}").as_bytes())
+                    .expect("x-filler-<n> is a valid header name");
+            headers.insert(name, axum::http::HeaderValue::from_static("v"));
+        }
+        for name in CLASSIFICATION_HEADERS {
+            let parsed = axum::http::header::HeaderName::from_bytes(name.as_bytes())
+                .expect("classification header names are valid");
+            headers.insert(parsed, axum::http::HeaderValue::from_static("7"));
+        }
+        (StatusCode::TOO_MANY_REQUESTS, headers, "upstream error")
+    }
+
+    /// Follow-up 5: ties `error_headers` prioritisation to the engine.
+    /// The hard-coded names are every header `rate_limit_reset_at` in
+    /// `crates/llm-proxy-engine/src/classification.rs` reads: `retry-after`
+    /// exactly, or any name containing both `ratelimit` and `reset` (the
+    /// Anthropic `anthropic-ratelimit-*-reset` and OpenAI/OpenRouter
+    /// `x-ratelimit-reset*` / `x-ratelimit-*-reset` forms). When that
+    /// file's matching rule gains a name, add it here: this test then
+    /// fails if the transport stops prioritising it.
+    #[tokio::test]
+    async fn every_classification_header_survives_a_header_heavy_error_response() {
+        let app = Router::new().route("/test", post(classification_headers_error_handler));
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new().expect("client");
+        let error = client
+            .send(raw_request(format!("{base}/test"), b"{}"))
+            .await
+            .expect_err("a 429 is an API error");
+        match error {
+            ProviderError::Api {
+                status, headers, ..
+            } => {
+                assert_eq!(status, 429);
+                assert!(
+                    headers.len() <= 32,
+                    "the header cap still holds, got {} headers",
+                    headers.len()
+                );
+                for expected in CLASSIFICATION_HEADERS {
+                    assert!(
+                        headers.iter().any(|(name, _)| name == expected),
+                        "{expected} is read by the engine classification and must \
+                         survive error_headers behind 40 filler headers, got: {headers:?}"
+                    );
+                    assert!(
+                        is_retry_advice_header(expected),
+                        "{expected} must be classified as retry advice by the transport"
+                    );
+                }
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
+    }
+
     /// T5 regression: after the idle timeout yields its error, the stream
     /// is terminal — polling again must return `None`, never a second
     /// error or a late data chunk.
