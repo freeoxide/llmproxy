@@ -373,10 +373,14 @@ pub struct UpstreamResponse {
     pub body: Vec<u8>,
 }
 
+/// Fused idle-timeout wrapper: once it yields `None` or an error (idle
+/// timeout or an inner error), every later poll returns `None`, so a
+/// consumer that polls again cannot observe a second outcome.
 struct IdleTimeoutStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>>,
     sleep: Pin<Box<Sleep>>,
     idle: Duration,
+    terminated: bool,
 }
 
 impl IdleTimeoutStream {
@@ -388,6 +392,7 @@ impl IdleTimeoutStream {
             inner,
             sleep: Box::pin(tokio::time::sleep(idle)),
             idle,
+            terminated: false,
         }
     }
 }
@@ -397,29 +402,48 @@ impl Stream for IdleTimeoutStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if this.terminated {
+            return Poll::Ready(None);
+        }
 
         match this.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(item)) => {
+            Poll::Ready(Some(Ok(bytes))) => {
                 this.sleep
                     .as_mut()
                     .reset(tokio::time::Instant::now() + this.idle);
-                Poll::Ready(Some(item))
+                Poll::Ready(Some(Ok(bytes)))
             }
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Err(error))) => {
+                this.terminated = true;
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.terminated = true;
+                Poll::Ready(None)
+            }
             Poll::Pending => match this.sleep.as_mut().poll(cx) {
-                Poll::Ready(()) => Poll::Ready(Some(Err(ProviderError::Http {
-                    message: format!(
-                        "upstream stream stalled: no data within {}s \
+                Poll::Ready(()) => {
+                    this.terminated = true;
+                    Poll::Ready(Some(Err(ProviderError::Http {
+                        message: format!(
+                            "upstream stream stalled: no data within {}s \
                              (stream idle timeout); aborting to avoid an \
                              open-ended stall (audit GAP-MED-2)",
-                        this.idle.as_secs()
-                    ),
-                    timeout: true,
-                    redirect: false,
-                }))),
+                            this.idle.as_secs()
+                        ),
+                        timeout: true,
+                        redirect: false,
+                    })))
+                }
                 Poll::Pending => Poll::Pending,
             },
         }
+    }
+}
+
+impl futures::stream::FusedStream for IdleTimeoutStream {
+    fn is_terminated(&self) -> bool {
+        self.terminated
     }
 }
 
@@ -2175,6 +2199,116 @@ mod tests {
             }
             other => panic!("expected ProviderError::Api, got {other:?}"),
         }
+    }
+
+    /// T5 regression: after the idle timeout yields its error, the stream
+    /// is terminal — polling again must return `None`, never a second
+    /// error or a late data chunk.
+    #[tokio::test]
+    async fn idle_timeout_error_is_terminal_for_the_stream() {
+        let app = Router::new().route("/test", post(stalling_handler));
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_stream_idle_timeout(Duration::from_millis(100));
+        let req = ProxyRequest {
+            url: format!("{base}/test"),
+            auth: AuthHeaders {
+                style: AuthStyle::Bearer,
+                api_key: SecretString::from("key"),
+            },
+            body: vec![],
+            stream: true,
+            extra_headers: std::collections::HashMap::new(),
+            forwarded_headers: std::collections::HashMap::new(),
+        };
+        let mut stream = client.send_stream(req).await.expect("stream opens");
+        let first = stream.next().await.expect("first chunk arrives");
+        assert!(first.is_ok(), "first chunk should be Ok: {first:?}");
+
+        let second = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the idle timeout must fire");
+        match second {
+            Some(Err(error)) => assert!(
+                error.to_string().contains("stalled"),
+                "the idle error names the stall, got: {error}"
+            ),
+            other => panic!("expected the idle-timeout error, got {other:?}"),
+        }
+
+        let third = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("a fused stream answers `None` immediately after the error");
+        assert!(
+            third.is_none(),
+            "after the timeout error the stream must be terminal, got {third:?}"
+        );
+        let fourth = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("a fused stream stays terminated");
+        assert!(
+            fourth.is_none(),
+            "the stream stays terminal, got {fourth:?}"
+        );
+    }
+
+    /// T5: `IdleTimeoutStream` reports itself terminated after the idle
+    /// error, and an inner error is terminal too — a late chunk queued
+    /// behind it is never observed.
+    #[tokio::test]
+    async fn idle_timeout_stream_is_fused_after_any_error() {
+        use futures::stream::FusedStream;
+        let pending: Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>> =
+            Box::pin(futures::stream::pending());
+        let mut stream = IdleTimeoutStream::new(pending, Duration::from_millis(10));
+        assert!(!stream.is_terminated(), "a fresh stream is not terminated");
+        let first = stream.next().await.expect("the idle error is yielded once");
+        assert!(
+            first
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("stalled")),
+            "the first outcome is the idle error, got {first:?}"
+        );
+        assert!(
+            stream.is_terminated(),
+            "the idle error terminates the stream"
+        );
+        assert!(
+            stream.next().await.is_none(),
+            "no second outcome is observable"
+        );
+        assert!(stream.next().await.is_none(), "the stream stays terminated");
+
+        let inner_error = ProviderError::Http {
+            message: "inner failure".to_owned(),
+            timeout: false,
+            redirect: false,
+        };
+        let after_error: Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>> =
+            Box::pin(futures::stream::iter(vec![
+                Err(inner_error),
+                Ok(Bytes::from_static(b"late")),
+            ]));
+        let mut stream = IdleTimeoutStream::new(after_error, Duration::from_secs(60));
+        let first = stream
+            .next()
+            .await
+            .expect("the inner error is yielded once");
+        assert!(
+            first
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("inner failure")),
+            "the first outcome is the inner error, got {first:?}"
+        );
+        assert!(
+            stream.is_terminated(),
+            "an inner error terminates the stream"
+        );
+        assert!(
+            stream.next().await.is_none(),
+            "the chunk queued behind the error must never be observed"
+        );
     }
 
     /// An upstream that accepts the request, then delays its response headers:
