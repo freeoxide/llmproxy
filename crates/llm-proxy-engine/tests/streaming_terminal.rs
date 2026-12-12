@@ -741,8 +741,10 @@ struct BatchUsageDecoder {
 impl ProviderStreamDecoder for BatchUsageDecoder {
     fn decode_frame(&mut self, frame: &SseFrame) -> Result<Vec<CoreEvent>, ProviderError> {
         if frame.data.contains("BATCH_SECRET") {
-            let mut usage = llm_proxy_protocol::core::Usage::default();
-            usage.output_tokens = 7;
+            let usage = llm_proxy_protocol::core::Usage {
+                output_tokens: 7,
+                ..llm_proxy_protocol::core::Usage::default()
+            };
             return Ok(vec![
                 CoreEvent::TextDelta {
                     index: 0,

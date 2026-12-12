@@ -168,9 +168,6 @@ pub(crate) struct EngineInner {
     /// The opt-in `Idempotency-Key` store (plan 06 step 3); `None` when the
     /// feature is off, in which case the header is ignored.
     pub(crate) idempotency: Option<Arc<IdempotencyStore>>,
-    /// The per-share byte cap the stream-share registry records under
-    /// (see EngineBuilder::max_shared_stream_bytes).
-    pub(crate) max_shared_stream_bytes: usize,
     /// Assigns [`StreamId`]s to committed stream attempts (slot 11): one
     /// counter per engine, so ids are unique across every stream this
     /// engine serves.
@@ -198,7 +195,6 @@ impl std::fmt::Debug for EngineInner {
             .field("singleflight", &self.singleflight)
             .field("stream_shares", &self.stream_shares)
             .field("idempotency", &self.idempotency)
-            .field("max_shared_stream_bytes", &self.max_shared_stream_bytes)
             .field("stream_ids", &self.stream_ids)
             .finish()
     }
@@ -654,7 +650,6 @@ impl EngineBuilder {
                 max_shared_stream_bytes,
             )),
             idempotency,
-            max_shared_stream_bytes,
             stream_ids: AtomicU64::new(0),
         };
         let inner = Arc::new(inner);
