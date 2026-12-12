@@ -3337,3 +3337,107 @@ async fn a_dropped_model_slot_during_admission_rolls_back_the_member_slot() {
         );
     }
 }
+
+/// R3: a settle racing a rekey of the same lease must never resurrect
+/// it. However the two interleave, no lease key survives once both
+/// return, and the slots and day reservation end where the settlement
+/// alone leaves them — released exactly once, never twice. With an
+/// unconditional record write the rekey resurrects a zombie lease
+/// (no index entry) whenever the settle lands between its read and
+/// its write.
+#[tokio::test]
+async fn a_settle_racing_a_rekey_never_resurrects_the_lease() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = OffsetDateTime::from_unix_timestamp(at("2026-11-22T12:00:00Z")).expect("sunday");
+    let store = RedisStore::connect(&server.url(), "rekey-race")
+        .await
+        .expect("connect");
+    let caps_ab: HashMap<String, (Option<u32>, HashMap<String, u32>)> = HashMap::from([
+        (
+            "a".to_owned(),
+            (Some(2), HashMap::from([("m".to_owned(), 2)])),
+        ),
+        (
+            "b".to_owned(),
+            (Some(2), HashMap::from([("m".to_owned(), 2)])),
+        ),
+    ]);
+    let backend = Arc::new(RedisAdmissionBackend::new(store.clone()));
+    let admission = PolicyAdmission::over_backend(
+        budgeted("3"),
+        reprice_pricing("0.000002", "0.00002"),
+        caps_ab,
+        Arc::clone(&backend) as Arc<dyn AdmissionBackend>,
+    )
+    .with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let day = day_stamp(sunday);
+    let resv_key = format!("rekey-race:ad:resv:key:{day}");
+
+    for iteration in 0..25 {
+        let ticket = admission
+            .reserve(&claim("key", "a", "m"))
+            .await
+            .expect("the lease to race over");
+        let lease = ticket
+            .lease
+            .clone()
+            .expect("the redis backend issues a lease");
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let settle_task = {
+            let backend = Arc::clone(&backend);
+            let lease = lease.clone();
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                backend
+                    .settle_async(
+                        &lease,
+                        &Settlement {
+                            now: sunday,
+                            succeeded: false,
+                            usage_tokens: None,
+                            charged_usd: None,
+                        },
+                    )
+                    .await
+                    .expect("settle wins or loses cleanly");
+            })
+        };
+        let rekey_task = {
+            let backend = Arc::clone(&backend);
+            let lease = lease.clone();
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                backend
+                    .rekey(&lease, "b", "m", Some(2), Some(2), None, None)
+                    .await
+            })
+        };
+        settle_task.await.expect("settle task");
+        let _rekey_outcome = rekey_task.await.expect("rekey task");
+
+        assert_eq!(
+            server.get(&format!("rekey-race:lease:{}", lease.as_str())),
+            None,
+            "iteration {iteration}: no lease key survives settle racing rekey"
+        );
+        for (label, key) in [
+            ("a member slot", "rekey-race:ad:infl:m:a".to_owned()),
+            ("a model slot", "rekey-race:ad:infl:mm:a:m".to_owned()),
+            ("b member slot", "rekey-race:ad:infl:m:b".to_owned()),
+            ("b model slot", "rekey-race:ad:infl:mm:b:m".to_owned()),
+            ("day reservation", resv_key.clone()),
+        ] {
+            let value = server.get(&key);
+            assert!(
+                value.is_none() || value.as_deref() == Some("0"),
+                "iteration {iteration}: the {label} ends released exactly once, got {value:?}"
+            );
+        }
+    }
+}

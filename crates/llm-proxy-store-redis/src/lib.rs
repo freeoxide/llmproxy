@@ -341,6 +341,36 @@ end
 return v
 "#;
 
+/// Compare-and-set for a lease record: store ARGV[2] in KEYS[1] only
+/// when the record still equals ARGV[1], keeping any TTL the record
+/// carries (records written by this build have none — the deadline
+/// index is the crash bound). Returns 1 when the write landed, 0 when
+/// the lease was settled, reaped or rekeyed under the reader: the
+/// caller then changes nothing further.
+pub(crate) const CAS_LEASE: &str = r#"
+if redis.replicate_commands then redis.replicate_commands() end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+return 1
+"#;
+
+/// `INCRBY` clamped at zero with its expiry as one atomic script, for
+/// a counter that must already exist: returns -1 and moves nothing
+/// when KEYS[1] is missing, otherwise increments by ARGV[1], resets a
+/// negative result to 0 keeping the TTL, or refreshes the expiry
+/// ARGV[2] for a non-negative result, and returns the new value.
+pub(crate) const INCR_CLAMPED_EXPIRE: &str = r#"
+if redis.replicate_commands then redis.replicate_commands() end
+if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+local v = redis.call('INCRBY', KEYS[1], ARGV[1])
+if v < 0 then
+  redis.call('SET', KEYS[1], 0, 'KEEPTTL')
+  return 0
+end
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+return v
+"#;
+
 /// One budget window's check and hold as one atomic script (plan 04,
 /// L7): reap the holds of dead leases listed in KEYS[2] (a listed lease
 /// is dead when its record key does not exist — settlement claims the
@@ -566,6 +596,26 @@ async fn decr_clamped(
         .map_err(|error| store_error(&error))
 }
 
+/// Increments an existing `key` by `amount` clamped at zero and
+/// refreshes its TTL, in one atomic script: returns -1 when the key
+/// is missing (nothing moves), else the new value (0 when clamped).
+async fn incr_clamped_expire(
+    conn: &mut ConnectionManager,
+    key: &str,
+    amount: i64,
+    ttl_secs: i64,
+) -> Result<i64, EngineError> {
+    redis::cmd("EVAL")
+        .arg(INCR_CLAMPED_EXPIRE)
+        .arg(1)
+        .arg(key)
+        .arg(amount)
+        .arg(ttl_secs.max(1))
+        .query_async::<i64>(conn)
+        .await
+        .map_err(|error| store_error(&error))
+}
+
 /// A reservation's amount for `INCRBY` and `DECRBY`.
 fn reserved_i64(amount: u64) -> i64 {
     i64::try_from(amount).unwrap_or(i64::MAX)
@@ -581,6 +631,13 @@ fn reserved_i64(amount: u64) -> i64 {
 enum UndoStep {
     /// Decrement a plain counter by `amount`, clamped at zero.
     DecrClamped { key: String, amount: i64 },
+    /// Increment a counter back by `amount` with a fresh TTL (the
+    /// inverse of a clamped shrink, e.g. a rekey re-pricing undone).
+    Incr {
+        key: String,
+        amount: i64,
+        ttl_secs: i64,
+    },
     /// Release one budget-window hold by its atomic script.
     ReleaseHold {
         counter: String,
@@ -1040,24 +1097,34 @@ impl RedisAdmissionBackend {
         format!("{}:ad:infl:mm:{member}:{model}", self.store.prefix)
     }
 
-    async fn release_slots(
-        &self,
-        conn: &mut ConnectionManager,
-        record: &LeaseRecord,
-    ) -> Result<(), RedisStoreError> {
+    /// Releases the slots `record` names, best effort: each release is
+    /// the clamped decrement (a slot key that already expired stays
+    /// gone, never negative) and a failure is logged and continued
+    /// past — the slot keys carry the in-flight TTL, which ends what a
+    /// failed release leaves. Used for a rekey's old slots once the
+    /// record already names the new member; settlement releases slots
+    /// inside its one script instead.
+    async fn release_slots(&self, conn: &mut ConnectionManager, record: &LeaseRecord) {
         if record.holds_member_slot {
             let key = self.member_slot_key(&record.member);
-            if conn.exists(&key).await? {
-                let _: i64 = conn.decr(&key, 1).await?;
+            if let Err(error) = decr_clamped(conn, &key, 1).await {
+                tracing::warn!(
+                    %error,
+                    key,
+                    "releasing an in-flight member slot failed; it expires within the hour"
+                );
             }
         }
         if record.holds_model_slot {
             let key = self.model_slot_key(&record.member, &record.model);
-            if conn.exists(&key).await? {
-                let _: i64 = conn.decr(&key, 1).await?;
+            if let Err(error) = decr_clamped(conn, &key, 1).await {
+                tracing::warn!(
+                    %error,
+                    key,
+                    "releasing an in-flight model slot failed; it expires within the hour"
+                );
             }
         }
-        Ok(())
     }
 
     /// Acquires the new member/model in-flight slots for a rekey, each
@@ -1122,24 +1189,34 @@ impl RedisAdmissionBackend {
 
     /// Moves a rekey's day reservation by `new - record.reserved_usd` on
     /// the lease's own day key, so settle and the reaper release exactly
-    /// what the lease now holds. This is the move alone: whether the
+    /// what the lease now holds, and logs the inverse move in `undo`
+    /// for a rekey that fails afterwards. The move is the clamped
+    /// increment script: a day key that has already expired moves
+    /// nothing and logs nothing. This is the move alone: whether the
     /// budget allows it is [`Self::reprice_day_reservation`]'s check.
     async fn move_day_reservation(
         &self,
         conn: &mut ConnectionManager,
         record: &LeaseRecord,
         new: MicroUsd,
+        undo: &mut Vec<UndoStep>,
     ) -> Result<(), EngineError> {
         let delta = new - record.reserved_usd;
-        if delta != 0 {
-            let key = self.reserved_key(&record.caller, &record.day);
-            if conn
-                .exists(&key)
-                .await
-                .map_err(|error| store_error(&error))?
-            {
-                let _: i64 = incr_and_expire(conn, &key, delta, DAY_TTL.as_secs() as i64).await?;
-            }
+        if delta == 0 {
+            return Ok(());
+        }
+        let key = self.reserved_key(&record.caller, &record.day);
+        let moved = incr_clamped_expire(conn, &key, delta, DAY_TTL.as_secs() as i64).await?;
+        if moved >= 0 {
+            undo.push(if delta > 0 {
+                UndoStep::DecrClamped { key, amount: delta }
+            } else {
+                UndoStep::Incr {
+                    key,
+                    amount: -delta,
+                    ttl_secs: DAY_TTL.as_secs() as i64,
+                }
+            });
         }
         Ok(())
     }
@@ -1150,28 +1227,31 @@ impl RedisAdmissionBackend {
     /// checked, so the `INCRBY` reply is that reservation as this rekey
     /// leaves it — two rekeys (or a rekey and an admission) of one caller
     /// running at the same time cannot both grow into room the budget has
-    /// for one. A refusal subtracts the growth again; the lease keeps the
-    /// reservation it had.
+    /// for one. The growth is logged in `undo` the moment it lands, so
+    /// a refusal or a Redis failure rolls it back through the caller's
+    /// drain; the lease keeps the reservation it had.
     ///
     /// The budget guards today's counters. A lease made today is inside
     /// today's reservation, so only its growth is added and that one
     /// increment is the move. A lease made on an earlier day keeps its
     /// reservation on that day's counter — the one settlement releases it
     /// from — so its new estimate is parked on today's counter for the
-    /// check alone, taken back off, and the move is made on its own day's
-    /// counter.
+    /// check alone, taken back off (and its undo step dropped), and the
+    /// move is made on its own day's counter.
     ///
     /// # Errors
     ///
     /// [`EngineError::BudgetExhausted`] when the day's spend plus its
-    /// reservation after the growth exceeds `budget_usd_per_day`, every
-    /// counter as it was; [`EngineError::Internal`] when Redis fails.
+    /// reservation after the growth exceeds `budget_usd_per_day`;
+    /// [`EngineError::Internal`] when Redis fails. Either way the
+    /// caller drains `undo`, leaving every counter as it was.
     async fn reprice_day_reservation(
         &self,
         conn: &mut ConnectionManager,
         record: &LeaseRecord,
         new: MicroUsd,
         budget_usd_per_day: Option<MicroUsd>,
+        undo: &mut Vec<UndoStep>,
     ) -> Result<(), EngineError> {
         let now = OffsetDateTime::now_utc();
         let today = day_stamp(now);
@@ -1190,6 +1270,10 @@ impl RedisAdmissionBackend {
         {
             let resv = self.reserved_key(&record.caller, &today);
             let after = incr_and_expire(conn, &resv, grow, DAY_TTL.as_secs() as i64).await?;
+            undo.push(UndoStep::DecrClamped {
+                key: resv.clone(),
+                amount: grow,
+            });
             // `spent` is read strictly after the reservation, as every
             // admission reads it: a settle charges before it releases.
             let spent: Option<i64> = conn
@@ -1200,10 +1284,6 @@ impl RedisAdmissionBackend {
             // The day's reservation without this lease's growth.
             let without = after.saturating_sub(grow);
             if spent.saturating_add(after) > budget {
-                let _: i64 = conn
-                    .decr(&resv, grow)
-                    .await
-                    .map_err(|error| store_error(&error))?;
                 return Err(EngineError::BudgetExhausted {
                     message: format!(
                         "daily budget of {} USD would be exceeded for this key (spent {}, \
@@ -1219,18 +1299,18 @@ impl RedisAdmissionBackend {
             if !made_today {
                 // Parked for the check alone. It comes back off today's
                 // counter before the move, so a failed move leaves the
-                // lease with its old reservation and nothing on today's.
-                let _: i64 = conn
-                    .decr(&resv, grow)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                return self.move_day_reservation(conn, record, new).await;
+                // lease with its old reservation and nothing on today's;
+                // the growth's undo step goes with it, the park already
+                // undone by the clamped decrement itself.
+                let _: i64 = decr_clamped(conn, &resv, grow).await?;
+                let _ = undo.pop();
+                return self.move_day_reservation(conn, record, new, undo).await;
             }
             // The increment above is the move: the lease's own day is
-            // today.
+            // today, and its undo step stays logged for the caller.
             return Ok(());
         }
-        self.move_day_reservation(conn, record, new).await
+        self.move_day_reservation(conn, record, new, undo).await
     }
 
     /// The per-caller checks of one admission, in order: rpm, rpd, tpm, the
@@ -1542,6 +1622,13 @@ impl RedisAdmissionBackend {
                 UndoStep::DecrClamped { key, amount } => {
                     decr_clamped(conn, key, *amount).await.map(|_| ())
                 }
+                UndoStep::Incr {
+                    key,
+                    amount,
+                    ttl_secs,
+                } => incr_and_expire(conn, key, *amount, *ttl_secs)
+                    .await
+                    .map(|_| ()),
                 UndoStep::ReleaseHold {
                     counter,
                     holds,
@@ -1698,22 +1785,24 @@ impl AdmissionBackend for RedisAdmissionBackend {
         if record.member == member && record.model == model {
             return Ok(());
         }
+        let old_record = record.clone();
 
         // Acquire the new slots first; on saturation nothing has moved
         // (acquire drains its own steps on failure), and the steps it
         // returns join this rekey's undo log for every later failure.
-        let undo = self
+        let mut undo = self
             .acquire_rekey_slots(&mut conn, member, model, member_cap, model_cap)
             .await?;
 
         // Re-price the day reservation (fix 05-7). When the re-pricing
-        // refuses or fails, the slots acquired above are released
-        // through the undo log, and the lease keeps its old member and
-        // reservation. The lease's reservation counts against the day it
-        // was made on — the day settlement releases it from.
+        // refuses or fails, the slots acquired above and the re-pricing
+        // move itself are undone through the log, and the lease keeps
+        // its old member and reservation. The lease's reservation counts
+        // against the day it was made on — the day settlement releases
+        // it from.
         if let Some(new) = new_estimate_usd {
             if let Err(error) = self
-                .reprice_day_reservation(&mut conn, &record, new, budget_usd_per_day)
+                .reprice_day_reservation(&mut conn, &record, new, budget_usd_per_day, &mut undo)
                 .await
             {
                 self.drain_undo(&mut conn, &undo).await;
@@ -1721,23 +1810,55 @@ impl AdmissionBackend for RedisAdmissionBackend {
             }
             record.reserved_usd = new;
         }
-        // Release the old slots and record the move. The record carries
-        // no TTL — the deadline lives in the index and is unchanged by a
-        // rekey, so a moving lease keeps its crash bound.
-        self.release_slots(&mut conn, &record)
-            .await
-            .map_err(|error: RedisStoreError| EngineError::Internal(error.to_string()))?;
+
+        // Record the move by compare-and-set: the write lands only
+        // while the lease still holds the record read above, keeping
+        // the lease's TTL (there is none — the deadline lives in the
+        // index and is unchanged by a rekey, so a moving lease keeps
+        // its crash bound). A settle or reap that claimed the lease in
+        // between answers 0: the new slots and the re-pricing are
+        // undone and nothing is resurrected.
         record.member = member.to_owned();
         record.model = model.to_owned();
         record.holds_member_slot = member_cap.is_some();
         record.holds_model_slot = model_cap.is_some();
-        let payload = serde_json::to_string(&record).map_err(|error| {
-            EngineError::Internal(format!("serializing admission lease: {error}"))
-        })?;
-        let _: Option<String> = conn
-            .set(record_key, payload)
+        let payload = match serde_json::to_string(&record) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.drain_undo(&mut conn, &undo).await;
+                return Err(EngineError::Internal(format!(
+                    "serializing admission lease: {error}"
+                )));
+            }
+        };
+        let claimed: i64 = match redis::cmd("EVAL")
+            .arg(CAS_LEASE)
+            .arg(1)
+            .arg(&record_key)
+            .arg(&raw)
+            .arg(&payload)
+            .query_async(&mut conn)
             .await
-            .map_err(|error| store_error(&error))?;
+        {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                self.drain_undo(&mut conn, &undo).await;
+                return Err(store_error(&error));
+            }
+        };
+        if claimed == 0 {
+            self.drain_undo(&mut conn, &undo).await;
+            return Err(EngineError::Internal(format!(
+                "admission lease {} changed while it was rekeyed; the rekey was aborted",
+                lease.as_str()
+            )));
+        }
+
+        // The record now names the new member and its slots, which are
+        // held; the old slots go back best effort (their keys carry
+        // the in-flight TTL), so a failed release cannot strand the
+        // rekey half-moved — record, index and slots agree from here.
+        self.release_slots(&mut conn, &old_record).await;
         Ok(())
     }
 }

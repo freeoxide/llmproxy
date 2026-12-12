@@ -792,6 +792,65 @@ fn handle_eval_release_hold(db: &Arc<Db>, rest: &[String]) -> String {
     integer(decr_clamped_string_value(db, counter, amount))
 }
 
+/// The lease compare-and-set script, natively: store the new record
+/// only when the stored one still equals the expected, keeping any
+/// expiry. `rest` is script, count, key, expected, new value.
+fn handle_eval_cas_lease(db: &Arc<Db>, rest: &[String]) -> String {
+    let (Some(key), Some(expected), Some(value)) = (rest.get(2), rest.get(3), rest.get(4)) else {
+        return error("EVAL needs one key and two arguments");
+    };
+    let mut map = db
+        .strings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((current, expiry)) = map
+        .get(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+        .cloned()
+    else {
+        return integer(0);
+    };
+    if current != *expected {
+        return integer(0);
+    }
+    map.insert(key.clone(), (value.clone(), expiry));
+    integer(1)
+}
+
+/// The clamped increment-with-expiry script, natively: a missing key
+/// answers -1 and moves nothing; an existing key increments, clamps
+/// at zero keeping its expiry, or refreshes its expiry for a
+/// non-negative result. `rest` is script, count, key, delta, ttl.
+fn handle_eval_incr_clamped_expire(db: &Arc<Db>, rest: &[String]) -> String {
+    let (Some(key), Some(delta), Some(ttl)) = (rest.get(2), rest.get(3), rest.get(4)) else {
+        return error("EVAL needs one key and two arguments");
+    };
+    let (Ok(delta), Ok(ttl)) = (delta.parse::<i64>(), ttl.parse::<u64>()) else {
+        return error("EVAL arguments are not numbers");
+    };
+    let mut map = db
+        .strings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((value, expiry)) = map
+        .get(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+        .cloned()
+    else {
+        return integer(-1);
+    };
+    let next = value.parse::<i64>().unwrap_or(0).saturating_add(delta);
+    if next < 0 {
+        map.insert(key.clone(), ("0".to_owned(), expiry));
+        return integer(0);
+    }
+    map.insert(
+        key.clone(),
+        (next.to_string(), Some(now_ms() + ttl.saturating_mul(1_000))),
+    );
+    integer(next)
+}
+
 fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(script), Some(numkeys)) = (rest.first(), rest.get(1)) else {
         return error("EVAL needs a script and the number of keys");
@@ -813,6 +872,12 @@ fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     }
     if script == crate::RELEASE_HOLD && numkeys == "2" {
         return handle_eval_release_hold(db, rest);
+    }
+    if script == crate::CAS_LEASE && numkeys == "1" {
+        return handle_eval_cas_lease(db, rest);
+    }
+    if script == crate::INCR_CLAMPED_EXPIRE && numkeys == "1" {
+        return handle_eval_incr_clamped_expire(db, rest);
     }
     error("this test server only runs the crate's own scripts")
 }

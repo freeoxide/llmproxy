@@ -23,8 +23,8 @@ use llm_proxy_core::{
     KeyBudgetConfig, KeyWindowLimits, ModelPricing, UnestimatableCostPolicy, WindowMetric,
 };
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, CooldownReason, Cooldowns, EngineError, KeyPolicy,
-    LimitWindow, Settlement, WindowRule,
+    Admission, AdmissionBackend, AdmissionClaim, AdmissionOutcome, CooldownReason, Cooldowns,
+    EngineError, KeyPolicy, LimitWindow, Settlement, WindowRule,
 };
 use llm_proxy_protocol::core::ModelRef;
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived};
@@ -446,4 +446,96 @@ async fn admissions_racing_a_settlement_on_the_real_server_never_exceed_the_caps
         !admitted_during_settle,
         "no admission granted against exposure already over the caps on the real server"
     );
+}
+
+/// R3 against the real server: a settlement racing a rekey of the same
+/// lease never resurrects it, and the slots end released exactly once
+/// however the two interleave.
+#[tokio::test]
+#[ignore = "needs a live Redis; set LLM_PROXY_TEST_REDIS"]
+async fn a_settle_racing_a_rekey_on_the_real_server_never_resurrects_the_lease() {
+    let store = store().await;
+    let caller = fresh_caller("rekeyrace");
+    let caps: HashMap<String, (Option<u32>, HashMap<String, u32>)> = HashMap::from([(
+        "p".to_owned(),
+        (Some(2), HashMap::from([("m".to_owned(), 2)])),
+    )]);
+    let backend = Arc::new(RedisAdmissionBackend::new(store.clone()));
+    let admission = Arc::new(llm_proxy_engine::PolicyAdmission::over_backend(
+        HashMap::from([(caller.clone(), KeyPolicy::default())]),
+        pricing(),
+        caps,
+        Arc::clone(&backend) as Arc<dyn llm_proxy_engine::AdmissionBackend>,
+    ));
+    let mut raw = conn_of().await;
+
+    for iteration in 0..10 {
+        let ticket = admission
+            .reserve(&claim(&caller))
+            .await
+            .expect("the lease to race over");
+        let lease = ticket
+            .lease
+            .clone()
+            .expect("the redis backend issues a lease");
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let settle_task = {
+            let backend = Arc::clone(&backend);
+            let lease = lease.clone();
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                backend
+                    .settle_async(
+                        &lease,
+                        &Settlement {
+                            now: OffsetDateTime::now_utc(),
+                            succeeded: false,
+                            usage_tokens: None,
+                            charged_usd: None,
+                        },
+                    )
+                    .await
+                    .expect("settle wins or loses cleanly");
+            })
+        };
+        let rekey_task = {
+            let backend = Arc::clone(&backend);
+            let lease = lease.clone();
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                backend
+                    .rekey(&lease, "b", "m", Some(2), Some(2), None, None)
+                    .await
+            })
+        };
+        settle_task.await.expect("settle task");
+        let _rekey_outcome = rekey_task.await.expect("rekey task");
+
+        let lease_key = format!("livesrv:lease:{}", lease.as_str());
+        let surviving: Option<String> = {
+            use redis::AsyncCommands;
+            raw.get(&lease_key).await.expect("read the lease key")
+        };
+        assert_eq!(
+            surviving, None,
+            "iteration {iteration}: no lease key survives on the real server"
+        );
+        for slot in [
+            "livesrv:ad:infl:m:p",
+            "livesrv:ad:infl:mm:p:m",
+            "livesrv:ad:infl:m:b",
+            "livesrv:ad:infl:mm:b:m",
+        ] {
+            let value: Option<String> = {
+                use redis::AsyncCommands;
+                raw.get(slot).await.expect("read the slot")
+            };
+            assert!(
+                value.is_none() || value.as_deref() == Some("0"),
+                "iteration {iteration}: slot {slot} ends released, got {value:?}"
+            );
+        }
+    }
 }
