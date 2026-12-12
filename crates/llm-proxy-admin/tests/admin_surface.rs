@@ -967,6 +967,7 @@ async fn mcp_protocol_rules_are_enforced() {
 async fn mcp_create_key_tool_issues_a_working_token() {
     let (app, _ledger) = surface().await;
     let called = app
+        .clone()
         .oneshot(mcp_post(
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"create_key","arguments":{"rpm":10}}}"#.to_owned(),
             Some("tools/call"),
@@ -980,6 +981,33 @@ async fn mcp_create_key_tool_issues_a_working_token() {
     let payload: serde_json::Value = serde_json::from_str(text).expect("tool payload is JSON");
     let token = payload["token"].as_str().expect("one-time token");
     assert!(token.contains('.'), "the tool returns the prefixed token");
+
+    // The revoke tool answers through the same blocking-pool path.
+    let key_id = payload["key_id"].as_str().expect("issued key id");
+    let revoke_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {"name": "revoke_key", "arguments": {"key_id": key_id}},
+    })
+    .to_string();
+    let revoked = app
+        .oneshot(mcp_post(
+            revoke_body,
+            Some("tools/call"),
+            Some("revoke_key"),
+        ))
+        .await
+        .expect("response");
+    assert_eq!(revoked.status(), StatusCode::OK);
+    let body = json_body(revoked).await;
+    assert_eq!(body["result"]["isError"], false, "got {body}");
+    let text = body["result"]["content"][0]["text"].as_str().expect("text");
+    let payload: serde_json::Value = serde_json::from_str(text).expect("tool payload is JSON");
+    assert_eq!(
+        payload["revoked"], key_id,
+        "the tool confirms the revoked key"
+    );
 }
 
 /// Tool failures carry the JSON-RPC code of their blame, never "method
