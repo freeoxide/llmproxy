@@ -950,51 +950,35 @@ pub(crate) fn build_egress_clients(
 }
 
 /// The usage-ledger bus: SQLite when `[storage]` is configured, the no-op
-/// bus otherwise. A ledger that cannot be opened refuses startup when a
-/// key depends on seeded counters (the same fail-closed rule as seeding);
-/// otherwise the ledger is reporting only and the proxy serves without it,
-/// loudly.
+/// bus otherwise. A ledger that cannot be opened refuses startup in every
+/// configuration: that is an operator configuration error, and silently
+/// serving without persistence would lose the ledger (and `/usage`) the
+/// operator configured. The warn-and-serve rule is confined to seeding
+/// READ errors on a ledger that opened, when no key depends on the
+/// seeded counters (see `seed_admission_from_ledger`).
 fn build_event_bus(
     app_config: &AppConfig,
 ) -> Result<std::sync::Arc<dyn llm_proxy_storage::EventBus>> {
     match &app_config.storage {
         Some(storage) => {
-            let opened = llm_proxy_storage::SqliteEventBus::open(
+            let bus = llm_proxy_storage::SqliteEventBus::open(
                 &storage.path,
                 llm_proxy_storage::RetentionPolicy {
                     max_age: storage.max_age,
                     max_rows: storage.max_rows,
                     prune_every: storage.prune_interval,
                 },
+            )
+            .with_context(|| format!("opening usage ledger at {}", storage.path.display()))?;
+            info!(
+                path = %storage.path.display(),
+                "persisting usage events to the SQLite ledger"
             );
-            match opened {
-                Ok(bus) => {
-                    info!(
-                        path = %storage.path.display(),
-                        "persisting usage events to the SQLite ledger"
-                    );
-                    Ok(std::sync::Arc::new(bus))
-                }
-                Err(error)
-                    if app_config.replica.is_some()
-                        || !depends_on_seeded_counters(&app_config.auth) =>
-                {
-                    tracing::warn!(
-                        %error,
-                        path = %storage.path.display(),
-                        "usage ledger could not be opened; continuing without it because \
-                         no configured key depends on seeded counters"
-                    );
-                    Ok(std::sync::Arc::new(llm_proxy_storage::NoopBus))
-                }
-                Err(error) => Err(error)
-                    .with_context(|| format!("opening usage ledger at {}", storage.path.display())),
-            }
+            Ok(std::sync::Arc::new(bus))
         }
         None => Ok(std::sync::Arc::new(llm_proxy_storage::NoopBus)),
     }
 }
-
 /// The day window a seeding read at `now` covers: the unix-millisecond
 /// start of `now`'s UTC day, paired with `now` itself — the instant the
 /// seeded counts are applied to. One captured instant for both, so a read
@@ -2243,6 +2227,28 @@ verifier = "{phc}"
         .await
         .expect("an rpm-only key does not depend on seeded counters; the ledger is reporting only");
         state.engine().expect("engine builds");
+    }
+    /// An unopenable ledger refuses startup even when no key depends on
+    /// seeded counters: failing to open is an operator configuration
+    /// error, unlike a seeding read failure on a ledger that opened.
+    #[tokio::test]
+    async fn an_unopenable_ledger_refuses_startup_without_seeded_counter_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("usage.db");
+        std::fs::write(&ledger, b"not a sqlite ledger").expect("garbage ledger");
+        let path = windowed_config(dir.path(), Some(&ledger), "");
+        let error = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect_err("an unopenable ledger is fatal even without seeded-counter keys");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&ledger.display().to_string()),
+            "the refusal names the ledger path: {message}"
+        );
     }
     /// Seeding itself (not just the ledger open) failures on an unreadable
     /// ledger: the error surfaces to the caller instead of an empty seed.
