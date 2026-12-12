@@ -4,8 +4,8 @@
 //! settlement. This module was extracted from the axum layer so the server,
 //! an SDK embedder and the bindings all run the same pipeline.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
@@ -23,7 +23,7 @@ use llm_proxy_storage::{
     AttemptOutcome, ProxyEvent, RequestReceived, ResponseCompleted, ResponseFailed,
 };
 use rust_decimal::Decimal;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
@@ -1390,14 +1390,18 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Computes the sharing identity for `req` under `inner`'s guards: with
+/// Computes the sharing identity for `req`: with
 /// no guard configured the raw body digest is the effective digest and
 /// nothing changes; with at least one request guard, the effective
 /// digest is SHA-256(raw body_hash || SHA-256(canonical JSON of the
 /// post-guard core)) in hex, so two raw bodies differing only in fields
 /// the core does not carry stay distinct while a changed guard rewrite
 /// of the same raw body keys differently.
-fn sharing_identity(inner: &EngineInner, req: &EngineRequest) -> SharingIdentity {
+fn sharing_identity(
+    inner: &EngineInner,
+    req: &EngineRequest,
+    passthrough: bool,
+) -> SharingIdentity {
     let body_hash = if inner.guards.is_empty() || req.body_hash.is_empty() {
         req.body_hash.clone()
     } else {
@@ -1409,11 +1413,60 @@ fn sharing_identity(inner: &EngineInner, req: &EngineRequest) -> SharingIdentity
         hasher.update(core_digest);
         hex_lower(&hasher.finalize())
     };
+    // Passthrough auth: the caller is usually "anonymous" while the
+    // presented credential is the tenant's real upstream identity, so
+    // sharing must key on a keyed digest of that credential — never the
+    // credential itself, and never a digest an offline party could
+    // brute-force against a captured key. With no credential presented
+    // the request shares nothing at all.
+    let (caller, sharing_allowed) = if !passthrough {
+        (req.caller.clone(), true)
+    } else {
+        match req.inbound.auth.as_ref() {
+            None => (req.caller.clone(), false),
+            Some(credential) => {
+                use sha2::{Digest as _, Sha256};
+                let mut hasher = Sha256::new();
+                hasher.update(process_sharing_key());
+                hasher.update(credential.expose_secret().as_bytes());
+                (
+                    format!("{}:{}", req.caller, hex_lower(&hasher.finalize())),
+                    true,
+                )
+            }
+        }
+    };
     SharingIdentity {
-        caller: req.caller.clone(),
+        caller,
         body_hash,
-        sharing_allowed: true,
+        sharing_allowed,
     }
+}
+
+/// Whether the plan's first member forwards the client's own credential
+/// (the same flag credential picking reads per attempt).
+fn passthrough_for_plan(inner: &EngineInner, plan: &RoutePlan) -> bool {
+    plan.candidates.first().is_some_and(|candidate| {
+        inner
+            .providers
+            .get(&candidate.target.provider_name)
+            .is_some_and(|provider| provider.passthrough_auth)
+    })
+}
+
+/// The per-process sharing key: 32 random bytes built once from two
+/// UUIDv4s, so a credential digest is unforgeable and unlinkable across
+/// processes and never leaves this one.
+fn process_sharing_key() -> &'static [u8; 32] {
+    static PROCESS_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    PROCESS_KEY.get_or_init(|| {
+        let first = uuid::Uuid::new_v4().into_bytes();
+        let second = uuid::Uuid::new_v4().into_bytes();
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(&first);
+        key[16..].copy_from_slice(&second);
+        key
+    })
 }
 /// Slot 4's outcome for one request.
 enum IdempotencyStep {
@@ -1553,7 +1606,7 @@ async fn run_once_attempt(
 
     // Slot 4: claim the idempotency key — before the cache, single-flight
     // and budget checks (plan 06 step 3).
-    let sharing = sharing_identity(inner, req);
+    let sharing = sharing_identity(inner, req, passthrough_for_plan(inner, &plan));
     let idempotency = idempotency_step(inner, req, &sharing)?;
     if let IdempotencyStep::Replay(outcome) = &idempotency {
         // A stored outcome answers immediately — unless the first request
@@ -2242,7 +2295,7 @@ async fn execute_stream_attempt(
 
     // Slot 4: claim the idempotency key (plan 06 step 3), before
     // single-flight and budget checks.
-    let sharing = sharing_identity(&inner, &req);
+    let sharing = sharing_identity(&inner, &req, passthrough_for_plan(&inner, &plan));
     let idempotency = match idempotency_step(&inner, &req, &sharing) {
         Ok(step) => step,
         Err(error) => {

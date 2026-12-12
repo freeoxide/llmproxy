@@ -3303,3 +3303,261 @@ async fn a_changed_guard_rewrite_of_the_same_raw_body_misses_the_cache() {
         "the raw digest is part of the effective key, not the post-guard core alone"
     );
 }
+
+fn passthrough_provider(endpoint: String) -> ProviderConfig {
+    let mut provider = provider(endpoint);
+    provider.passthrough_auth = true;
+    provider
+}
+
+fn build_passthrough_engine(
+    endpoint: String,
+    bus: Arc<RecordingBus>,
+    cache: Option<MemoryCache>,
+    idempotency: bool,
+) -> Engine {
+    let registry =
+        ProviderRegistry::from_providers(vec![passthrough_provider(endpoint)]).expect("registry");
+    let mut config = test_config();
+    if idempotency {
+        config.server.idempotency = IdempotencyConfig {
+            enabled: true,
+            ttl: Duration::from_secs(3600),
+            max_entries: 1024,
+        };
+    }
+    let mut builder = EngineBuilder::new(config)
+        .providers(Arc::new(registry))
+        .event_bus(bus as Arc<dyn EventBus>);
+    if let Some(cache) = cache {
+        builder = builder.cache(Arc::new(cache));
+    }
+    builder.build().expect("engine builds")
+}
+
+fn with_credential(mut request: EngineRequest, credential: Option<&str>) -> EngineRequest {
+    request.inbound.auth =
+        credential.map(|credential| secrecy::SecretString::from(credential.to_owned()));
+    request
+}
+
+#[tokio::test]
+async fn passthrough_credentials_share_neither_cache_nor_idempotent_replays() {
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_passthrough_engine(
+        endpoint,
+        Arc::clone(&bus),
+        Some(MemoryCache::new(Duration::from_secs(60), 16)),
+        true,
+    );
+
+    let tenant_a = || {
+        with_credential(
+            engine_request(false, "passthrough prompt", "anonymous", Some("idem-1")),
+            Some("tenant-a-token"),
+        )
+    };
+    let tenant_b = || {
+        with_credential(
+            engine_request(false, "passthrough prompt", "anonymous", Some("idem-1")),
+            Some("tenant-b-token"),
+        )
+    };
+
+    engine.execute(tenant_a()).await.expect("tenant a runs");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    engine
+        .execute(tenant_b())
+        .await
+        .expect("tenant b runs its own call, not a's copy");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "a different presented credential must miss tenant a's cache entry and idempotent outcome"
+    );
+
+    engine
+        .execute(tenant_b())
+        .await
+        .expect("tenant b replays its own outcome");
+    engine
+        .execute(tenant_a())
+        .await
+        .expect("tenant a replays its own outcome");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "the same credential twice still hits / replays as before"
+    );
+
+    let no_credential = with_credential(
+        engine_request(false, "passthrough prompt", "anonymous", Some("idem-1")),
+        None,
+    );
+    let refused = engine.execute(no_credential).await;
+    assert!(
+        refused.is_err(),
+        "no credential on a passthrough provider is not answered from another tenant's entry"
+    );
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "the credential-less request never reached the upstream or a shared entry"
+    );
+}
+
+async fn spawn_delayed_stream_upstream() -> (String, Arc<AtomicUsize>) {
+    let stream_calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&stream_calls);
+    let app = Router::new().route(
+        "/{*path}",
+        axum::routing::post(move || {
+            let calls = Arc::clone(&counted);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let chunks = vec![
+                    bytes::Bytes::from_static(
+                        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+                    ),
+                    bytes::Bytes::from_static(
+                        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"shared\"}}\n\n",
+                    ),
+                    bytes::Bytes::from_static(
+                        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                ];
+                let body_stream =
+                    futures::stream::iter(chunks).map(Ok::<_, std::convert::Infallible>);
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(body_stream),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let endpoint = spawn_upstream(app).await;
+    (endpoint, stream_calls)
+}
+
+#[tokio::test]
+async fn passthrough_credentials_do_not_join_single_flights_or_stream_shares() {
+    let upstream = CountingUpstream::new(Duration::from_millis(150));
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let engine = build_passthrough_engine(endpoint, Arc::new(RecordingBus::new()), None, false);
+
+    let a = with_credential(
+        engine_request(false, "flight prompt", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let b = with_credential(
+        engine_request(false, "flight prompt", "anonymous", None),
+        Some("tenant-b-token"),
+    );
+    let (first, second) = futures::future::join(engine.execute(a), engine.execute(b)).await;
+    first.expect("tenant a flight runs");
+    second.expect("tenant b flight runs its own call");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "different credentials never join one single flight"
+    );
+
+    let a = with_credential(
+        engine_request(false, "flight prompt two", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let a2 = with_credential(
+        engine_request(false, "flight prompt two", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let (first, second) = futures::future::join(engine.execute(a), engine.execute(a2)).await;
+    first.expect("leader runs");
+    second.expect("same-credential joiner shares");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        3,
+        "the same credential twice still joins the flight (one more upstream call)"
+    );
+}
+
+#[tokio::test]
+async fn passthrough_credentials_do_not_join_stream_shares() {
+    let (stream_endpoint, stream_calls) = spawn_delayed_stream_upstream().await;
+    let stream_engine =
+        build_passthrough_engine(stream_endpoint, Arc::new(RecordingBus::new()), None, false);
+
+    let a = with_credential(
+        engine_request(true, "stream prompt", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let b = with_credential(
+        engine_request(true, "stream prompt", "anonymous", None),
+        Some("tenant-b-token"),
+    );
+    let (leader, joiner) = futures::future::join(
+        stream_engine.execute_stream(a),
+        stream_engine.execute_stream(b),
+    )
+    .await;
+    let _ = collect_stream(leader.expect("tenant a streams")).await;
+    let _ = collect_stream(joiner.expect("tenant b streams its own share")).await;
+    assert_eq!(
+        stream_calls.load(Ordering::SeqCst),
+        2,
+        "different credentials never join one stream share"
+    );
+
+    let a = with_credential(
+        engine_request(true, "stream prompt two", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let a2 = with_credential(
+        engine_request(true, "stream prompt two", "anonymous", None),
+        Some("tenant-a-token"),
+    );
+    let (leader, joiner) = futures::future::join(
+        stream_engine.execute_stream(a),
+        stream_engine.execute_stream(a2),
+    )
+    .await;
+    let _ = collect_stream(leader.expect("leader streams")).await;
+    let _ = collect_stream(joiner.expect("same-credential joiner shares")).await;
+    assert_eq!(
+        stream_calls.load(Ordering::SeqCst),
+        3,
+        "the same credential twice still joins the stream share (one more upstream call)"
+    );
+}
+
+#[tokio::test]
+async fn without_passthrough_auth_presented_credentials_do_not_change_sharing() {
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_engine(
+        endpoint,
+        Arc::clone(&bus),
+        Some(MemoryCache::new(Duration::from_secs(60), 16)),
+    );
+    let a = with_credential(
+        engine_request(false, "plain prompt", "anonymous", None),
+        Some("ignored-token-a"),
+    );
+    let b = with_credential(
+        engine_request(false, "plain prompt", "anonymous", None),
+        Some("ignored-token-b"),
+    );
+    engine.execute(a).await.expect("first runs");
+    engine.execute(b).await.expect("second is a cache hit");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "a non-passthrough provider keys sharing exactly as before"
+    );
+}
