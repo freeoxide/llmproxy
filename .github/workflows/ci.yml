@@ -5,7 +5,7 @@ jobs:
   quality:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1
@@ -44,7 +44,7 @@ jobs:
   unused-deps:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1
@@ -61,7 +61,7 @@ jobs:
   features-off:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1
@@ -90,7 +90,7 @@ jobs:
       matrix:
         feature: [store-redis, store-postgres, admin-ui, semantic-cache, mcp-gateway, endpoint-families]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1
@@ -106,7 +106,7 @@ jobs:
   feature-closures:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1
@@ -133,6 +133,32 @@ jobs:
           fi
           if cargo tree -p llm-proxy-transport -e normal --locked | grep -q tiktoken-rs; then
             echo "llm-proxy-transport depends on tiktoken-rs"
+            exit 1
+          fi
+
+      - name: Core and engine tests without default features
+        run: |
+          cargo test -p llm-proxy-core --no-default-features --locked
+          cargo test -p llm-proxy-engine --no-default-features --locked
+
+      - name: SDK without default features does not depend on tiktoken-rs
+        run: |
+          if cargo tree -p llm-proxy-sdk --no-default-features -e normal --locked | grep -q tiktoken-rs; then
+            echo "llm-proxy-sdk --no-default-features still depends on tiktoken-rs"
+            exit 1
+          fi
+          if cargo tree -p llm-proxy-sdk --no-default-features --features server -e normal --locked | grep -q tiktoken-rs; then
+            echo "llm-proxy-sdk --no-default-features --features server still depends on tiktoken-rs"
+            exit 1
+          fi
+          if cargo tree -p llm-proxy-server --no-default-features -e normal --locked | grep -q tiktoken-rs; then
+            echo "llm-proxy-server --no-default-features still depends on tiktoken-rs"
+            exit 1
+          fi
+          # Positive control: the opt-in must still pull tiktoken-rs, so
+          # removing the feature everywhere cannot pass silently.
+          if ! cargo tree -p llm-proxy-sdk --no-default-features --features tiktoken -e normal --locked | grep -q tiktoken-rs; then
+            echo "llm-proxy-sdk --no-default-features --features tiktoken does not depend on tiktoken-rs"
             exit 1
           fi
 
@@ -175,7 +201,7 @@ jobs:
   publish-dry-run:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1
@@ -219,7 +245,7 @@ jobs:
       LLM_PROXY_TEST_REDIS: redis://127.0.0.1:6379
       LLM_PROXY_TEST_POSTGRES: postgres://postgres:llm-proxy-ci@127.0.0.1:5432/postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.96.1

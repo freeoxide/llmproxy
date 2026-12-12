@@ -1392,6 +1392,96 @@ mod tests {
         );
     }
 
+    /// A client wire of the given dialect carrying `seed: 7` beside the
+    /// keys that dialect's decode consumes, so `seed` is the only leftover
+    /// field the cross-format policy sees.
+    fn client_with_seed(format: ClientWireFormat) -> ClientWireRequest {
+        let body = match format {
+            ClientWireFormat::OpenAiResponses => serde_json::json!({
+                "model": "gemini-2.5-pro",
+                "input": "hi",
+                "seed": 7,
+            }),
+            ClientWireFormat::AnthropicMessages => serde_json::json!({
+                "model": "gemini-2.5-pro",
+                "max_tokens": 64,
+                "messages": [],
+                "seed": 7,
+            }),
+            _ => serde_json::json!({
+                "model": "gemini-2.5-pro",
+                "messages": [],
+                "seed": 7,
+            }),
+        };
+        ClientWireRequest::new(format, body)
+    }
+
+    fn seed_core_request() -> CoreRequest {
+        make_core_request(vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }])
+    }
+
+    #[test]
+    fn responses_seed_is_rejected_naming_seed_on_strict_and_omitted_on_lossy() {
+        // The Responses API has no seed: the disposition table rejects it
+        // for a Gemini target, and the lossy twin must not emit it into
+        // generationConfig after logging the drop (fix brief 02-11).
+        let core = seed_core_request();
+        let client = client_with_seed(ClientWireFormat::OpenAiResponses);
+
+        let err = GeminiAdapter
+            .encode_request(&core, &make_target(), &client)
+            .expect_err("a Responses seed has no Gemini equivalent on a strict route");
+        assert!(
+            err.to_string().contains("seed"),
+            "the rejection must name seed: {err}"
+        );
+
+        let mut lossy_target = make_target();
+        lossy_target.lossy = true;
+        let proxy_req = GeminiAdapter
+            .encode_request(&core, &lossy_target, &client)
+            .expect("a lossy route drops the Responses seed instead of failing");
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert!(
+            body["generation_config"].get("seed").is_none(),
+            "a lossy route must send no seed in generationConfig: {body}"
+        );
+    }
+
+    #[test]
+    fn anthropic_seed_is_rejected_naming_seed_on_strict_and_omitted_on_lossy() {
+        // The Anthropic Messages API has no seed either: same strict
+        // rejection naming seed, same lossy omission (fix brief 02-11).
+        let core = seed_core_request();
+        let client = client_with_seed(ClientWireFormat::AnthropicMessages);
+
+        let err = GeminiAdapter
+            .encode_request(&core, &make_target(), &client)
+            .expect_err("an Anthropic seed has no Gemini equivalent on a strict route");
+        assert!(
+            err.to_string().contains("seed"),
+            "the rejection must name seed: {err}"
+        );
+
+        let mut lossy_target = make_target();
+        lossy_target.lossy = true;
+        let proxy_req = GeminiAdapter
+            .encode_request(&core, &lossy_target, &client)
+            .expect("a lossy route drops the Anthropic seed instead of failing");
+        let body: serde_json::Value = serde_json::from_slice(&proxy_req.body).unwrap();
+        assert!(
+            body["generation_config"].get("seed").is_none(),
+            "a lossy route must send no seed in generationConfig: {body}"
+        );
+    }
+
     #[test]
     fn top_k_from_core_maps_to_generation_config() {
         let mut core = make_core_request(vec![CoreMessage {

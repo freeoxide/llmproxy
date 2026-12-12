@@ -896,6 +896,76 @@ async fn spawn_stalling_sse_upstream() -> String {
     format!("http://{addr}")
 }
 
+/// Serves the canned OpenAI Chat SSE body (the `openai_chat_sse` response
+/// of `bindings/shared/cases.json`) with a 250 ms gap before every chunk,
+/// the gap the contract harness uses beside `spawn_canned`, so a consumer
+/// can put the stream down between the finish chunk (which decodes to
+/// `MessageStop`) and the trailing usage-only chunk.
+async fn spawn_openai_chat_sse_upstream() -> String {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let events = [
+                "data: {\"id\":\"chatcmpl-s\",\"object\":\"chat.completion.chunk\",\"created\":1770000000,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":null}]}\n\n".to_owned(),
+                "data: {\"id\":\"chatcmpl-s\",\"object\":\"chat.completion.chunk\",\"created\":1770000000,\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".to_owned(),
+                "data: {\"id\":\"chatcmpl-s\",\"object\":\"chat.completion.chunk\",\"created\":1770000000,\"model\":\"gpt-4o\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n".to_owned(),
+                "data: [DONE]\n\n".to_owned(),
+            ];
+            let stream = futures::stream::iter(events).then(|chunk| async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok::<axum::body::Bytes, std::convert::Infallible>(axum::body::Bytes::from(chunk))
+            });
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            tracing::trace!(%error, "openai chat sse upstream stopped");
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Serves nothing for an hour: with a retry hold budget the engine commits
+/// the stream with an empty head, and every event stays in the tail.
+async fn spawn_silent_sse_upstream() -> String {
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            let first = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_silent\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":4,\"output_tokens\":0}}}\n\n".to_owned();
+            let stream = futures::stream::once(async move {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok::<axum::body::Bytes, std::convert::Infallible>(axum::body::Bytes::from(first))
+            });
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(stream),
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            tracing::trace!(%error, "silent upstream stopped");
+        }
+    });
+    format!("http://{addr}")
+}
+
 fn streaming_bridge(base_url: &str) -> Bridge {
     let config = json!({
         "record_usage": true,
@@ -1311,10 +1381,36 @@ async fn dropping_a_stream_settles_client_cancelled_without_waiting_for_the_upst
 }
 
 /// The same settlement must hold when the consumer never reads a single
-/// event: dropping the stream right after `execute_stream` cancels too.
+/// event and the engine committed with an empty head: the upstream stays
+/// silent, the retry hold budget commits the stream anyway, and dropping
+/// it right after `execute_stream` (before any read, with nothing in the
+/// head to deliver) still cancels the parked tail.
 #[tokio::test]
 async fn a_stream_dropped_before_the_first_read_is_cancelled() {
-    let bridge = streaming_bridge(&spawn_stalling_sse_upstream().await);
+    let base_url = spawn_silent_sse_upstream().await;
+    let config = json!({
+        "record_usage": true,
+        "providers": [{
+            "name": "streamco",
+            "api_key": "operator-key",
+            "auth_style": "x-api-key",
+            "retry": {
+                "max_attempts": 1,
+                "backoff": "5ms",
+                "cooldown": "50ms",
+                "total_timeout": "0s",
+                "hold": "250ms"
+            },
+            "adapters": {
+                "messages": {
+                    "protocol": "anthropic_messages",
+                    "endpoint": format!("{base_url}/v1/messages")
+                }
+            },
+            "routes": { "messages": "messages" }
+        }]
+    });
+    let bridge = Bridge::from_json(&config).expect("bridge builds");
 
     let stream = bridge
         .execute_stream(
@@ -1324,7 +1420,7 @@ async fn a_stream_dropped_before_the_first_read_is_cancelled() {
             &ExecuteOptions::default(),
         )
         .await
-        .expect("stream starts");
+        .expect("the hold commits the silent stream with an empty head");
     drop(stream);
 
     assert_settles_client_cancelled(&bridge).await;
@@ -1371,6 +1467,70 @@ async fn a_fully_consumed_stream_that_is_dropped_stays_completed() {
     }
     drop(stream);
     assert_completed_without_client_cancel(&bridge).await;
+}
+
+/// Dropping the stream at `MessageStop` while the provider's usage-only
+/// chunk still trails it (the OpenAI Chat decoder emits that usage after
+/// the terminal event) must settle as `response_completed` carrying the
+/// trailing usage, with no `ClientCancelled` row: the pump keeps reading
+/// the engine stream to its end after the consumer goes away past the
+/// terminal event (fix brief 10-1).
+#[tokio::test]
+async fn a_stream_dropped_at_message_stop_with_trailing_usage_settles_completed_with_that_usage() {
+    let base_url = spawn_openai_chat_sse_upstream().await;
+    let config = json!({
+        "record_usage": true,
+        "providers": [{
+            "name": "chatstream",
+            "api_key": "operator-key",
+            "auth_style": "bearer",
+            "adapters": {
+                "chat": {
+                    "protocol": "openai_chat_completions",
+                    "endpoint": format!("{base_url}/v1/chat/completions")
+                }
+            },
+            "routes": { "chat_completions": "chat" }
+        }]
+    });
+    let bridge = Bridge::from_json(&config).expect("bridge builds");
+    let mut body = openai_body();
+    body["stream"] = json!(true);
+
+    let stream = bridge
+        .execute_stream(
+            "chatstream",
+            "openai_chat_completions",
+            &body,
+            &ExecuteOptions::default(),
+        )
+        .await
+        .expect("stream starts");
+    loop {
+        let Some(event) = stream.next().await else {
+            panic!("the stream ended before the terminal event");
+        };
+        if event.get("MessageStop").is_some() {
+            break;
+        }
+    }
+    // The usage-only chunk is still pending behind its 250 ms gap.
+    drop(stream);
+
+    assert_completed_without_client_cancel(&bridge).await;
+    let completed = bridge
+        .usage_events()
+        .into_iter()
+        .find(|event| event.get("kind").and_then(Value::as_str) == Some("response_completed"))
+        .expect("a completed row exists");
+    assert_eq!(
+        completed["usage"]["input_tokens"], 10,
+        "the trailing usage-only chunk's prompt tokens reach the completed row: {completed}"
+    );
+    assert_eq!(
+        completed["usage"]["output_tokens"], 2,
+        "the trailing usage-only chunk's completion tokens reach the completed row: {completed}"
+    );
 }
 
 /// Every bridge in the process shares one async runtime, and that one

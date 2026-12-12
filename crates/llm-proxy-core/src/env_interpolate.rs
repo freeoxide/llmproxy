@@ -205,4 +205,53 @@ mod tests {
         assert_eq!(refs[0].0, "DUP");
         assert_eq!(refs[1].0, "DUP");
     }
+
+    #[test]
+    fn nested_open_resumes_at_the_inner_candidate() {
+        let _lock = crate::test_support::TestEnvLock::acquire();
+        let _guard =
+            crate::test_support::EnvVarGuard::set("_LLM_PROXY_TEST_RESUME_NESTED", "hello");
+        // The outer `${` has no valid name before the next `${`, so it is
+        // left literal and interpolation resumes at the inner candidate.
+        let result = interpolate_env_vars("${${_LLM_PROXY_TEST_RESUME_NESTED}");
+        assert_eq!(result, "${hello");
+        assert_eq!(
+            find_env_var_refs("${${_LLM_PROXY_TEST_RESUME_NESTED}"),
+            vec![(
+                "_LLM_PROXY_TEST_RESUME_NESTED".to_owned(),
+                Some("hello".to_owned())
+            )]
+        );
+        assert_eq!(
+            find_unresolved_env_var("${${_LLM_PROXY_TEST_RESUME_NESTED}"),
+            Some("_LLM_PROXY_TEST_RESUME_NESTED".to_owned())
+        );
+    }
+
+    #[test]
+    fn stray_close_brace_does_not_block_a_later_candidate() {
+        let _lock = crate::test_support::TestEnvLock::acquire();
+        let _guard = crate::test_support::EnvVarGuard::set("_LLM_PROXY_TEST_RESUME_STRAY", "hello");
+        let result = interpolate_env_vars("a} ${_LLM_PROXY_TEST_RESUME_STRAY}");
+        assert_eq!(result, "a} hello");
+    }
+
+    #[test]
+    fn invalid_candidate_is_skipped_and_the_next_one_resolves() {
+        let _lock = crate::test_support::TestEnvLock::acquire();
+        let _guard =
+            crate::test_support::EnvVarGuard::set("_LLM_PROXY_TEST_RESUME_INVALID", "hello");
+        assert_eq!(
+            interpolate_env_vars("${bad name ${_LLM_PROXY_TEST_RESUME_INVALID}"),
+            "${bad name hello"
+        );
+        assert_eq!(
+            interpolate_env_vars("${bad-name} ${_LLM_PROXY_TEST_RESUME_INVALID}"),
+            "${bad-name} hello"
+        );
+        assert_eq!(
+            interpolate_env_vars("${} ${_LLM_PROXY_TEST_RESUME_INVALID}"),
+            "${} hello"
+        );
+    }
 }

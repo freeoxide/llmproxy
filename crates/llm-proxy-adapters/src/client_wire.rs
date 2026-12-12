@@ -1467,6 +1467,65 @@ mod tests {
     }
 
     #[test]
+    fn uncarried_system_blocks_are_rejected_by_name_and_pass_on_lossy_routes() {
+        // System-role messages hoist into core.system at decode, so the
+        // cross-format walk covers the top-level blocks too: an opaque
+        // system block is named system[s], not silently dropped (09-6).
+        use llm_proxy_protocol::core::{CoreMessage, CoreRole};
+        let mut core = media_core_request();
+        core.system = vec![
+            CoreContent::Text {
+                text: "be terse".into(),
+                cache: None,
+            },
+            CoreContent::Opaque {
+                block: json!({"type": "input_audio", "input_audio": {"data": "AA=="}}),
+            },
+            CoreContent::Document {
+                source: json!({"type": "url", "url": "https://example.com/spec.pdf"}),
+            },
+        ];
+        // Keep the message side fully carriable so only system blocks name.
+        core.messages = vec![CoreMessage {
+            role: CoreRole::User,
+            content: vec![CoreContent::Text {
+                text: "hi".into(),
+                cache: None,
+            }],
+        }];
+        let err = check_cross_format_content(
+            &core,
+            &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
+            false,
+        )
+        .expect_err("opaque and document system blocks cannot cross formats");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("system[1] type=input_audio"),
+            "the opaque system block must be named by its system index: {msg}"
+        );
+        assert!(
+            msg.contains("system[2] type=document"),
+            "the document system block must be named by its system index: {msg}"
+        );
+        assert!(
+            !msg.contains("system[0]"),
+            "the carriable text system block must not be named: {msg}"
+        );
+        assert!(
+            !msg.contains("messages[0]"),
+            "the carriable user text must not be named: {msg}"
+        );
+
+        check_cross_format_content(
+            &core,
+            &ProtocolName::new(protocols::OPENAI_CHAT_COMPLETIONS),
+            true,
+        )
+        .expect("lossy drops uncarried system blocks instead of rejecting");
+    }
+
+    #[test]
     fn content_the_cross_format_encoders_cannot_carry_passes_on_lossy_routes() {
         check_cross_format_content(
             &media_core_request(),

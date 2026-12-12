@@ -1905,7 +1905,13 @@ async fn run_ladder_once(
                             latency: attempt_start.elapsed(),
                         },
                     );
-                    return Err(error.into());
+                    return Err(LadderFailure {
+                        error,
+                        billed: Box::new(Billed {
+                            usage: Some(core_resp.usage.clone()),
+                            cost,
+                        }),
+                    });
                 }
             }
             let guards_rewrote_response =

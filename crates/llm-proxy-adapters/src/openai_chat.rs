@@ -1197,6 +1197,123 @@ mod tests {
         );
     }
 
+    fn tool_role_core(content: Vec<CoreContent>) -> CoreRequest {
+        make_core_request(vec![CoreMessage {
+            role: CoreRole::Tool,
+            content,
+        }])
+    }
+
+    fn text_tool_result(tool_use_id: &str, text: &str, is_error: bool) -> CoreContent {
+        CoreContent::ToolResult {
+            tool_use_id: tool_use_id.into(),
+            content: vec![CoreContent::Text {
+                text: text.into(),
+                cache: None,
+            }],
+            is_error,
+            cache: None,
+        }
+    }
+
+    fn encode_chat_body(core: &CoreRequest, lossy: bool) -> serde_json::Value {
+        let mut target = make_target();
+        target.lossy = lossy;
+        let proxy_req = OpenAiChatAdapter
+            .encode_request(core, &target, &client_wire(core))
+            .unwrap();
+        serde_json::from_slice(&proxy_req.body).unwrap()
+    }
+
+    #[test]
+    fn tool_role_text_result_encodes_as_tool_message_on_strict_and_lossy_routes() {
+        let core = tool_role_core(vec![text_tool_result("call_1", "72 degrees", false)]);
+        for lossy in [false, true] {
+            let body = encode_chat_body(&core, lossy);
+            assert_eq!(
+                body["messages"],
+                serde_json::json!([{
+                    "role": "tool",
+                    "content": "72 degrees",
+                    "tool_call_id": "call_1",
+                }]),
+                "a Tool-role text result must reach the Chat upstream as its tool                  message (lossy={lossy}): {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_role_failed_result_carries_the_tool_error_marker() {
+        let core = tool_role_core(vec![text_tool_result("call_1", "sensor offline", true)]);
+        for lossy in [false, true] {
+            let body = encode_chat_body(&core, lossy);
+            assert_eq!(
+                body["messages"][0]["content"], "[tool error] sensor offline",
+                "a failed result is marked, never sent bare (lossy={lossy}): {body}"
+            );
+            assert_eq!(body["messages"][0]["tool_call_id"], "call_1");
+        }
+    }
+
+    #[test]
+    fn tool_role_turn_mixing_result_with_other_blocks_is_rejected_on_strict_and_dropped_on_lossy() {
+        // Beside a tool result, a loose text block has no Chat slot: strict
+        // rejects naming the block, lossy drops the loose block and keeps
+        // only the result's tool message.
+        let core = tool_role_core(vec![
+            text_tool_result("call_1", "72 degrees", false),
+            CoreContent::Text {
+                text: "loose note".into(),
+                cache: None,
+            },
+        ]);
+
+        let err = OpenAiChatAdapter
+            .encode_request(&core, &make_target(), &client_wire(&core))
+            .expect_err("a loose block beside a tool result must reject on a strict route");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("messages[0].content[1] type=text"),
+            "the rejection must name the loose block: {msg}"
+        );
+
+        let body = encode_chat_body(&core, true);
+        assert_eq!(
+            body["messages"],
+            serde_json::json!([{
+                "role": "tool",
+                "content": "72 degrees",
+                "tool_call_id": "call_1",
+            }]),
+            "on a lossy route only the result survives, the loose block is dropped: {body}"
+        );
+    }
+
+    #[test]
+    fn tool_role_turn_with_several_results_sends_one_tool_message_per_result() {
+        let core = tool_role_core(vec![
+            text_tool_result("call_1", "first result", false),
+            text_tool_result("call_2", "second result", true),
+        ]);
+        let body = encode_chat_body(&core, false);
+        assert_eq!(
+            body["messages"],
+            serde_json::json!([
+                {
+                    "role": "tool",
+                    "content": "first result",
+                    "tool_call_id": "call_1",
+                },
+                {
+                    "role": "tool",
+                    "content": "[tool error] second result",
+                    "tool_call_id": "call_2",
+                },
+            ]),
+            "each result gets its own tool message with its matching id: {body}"
+        );
+    }
+
     /// Encodes a user message carrying one image and returns its wire
     /// content array, so the serialized `image_url` part shape is asserted.
     fn encode_user_image_content(source: serde_json::Value) -> serde_json::Value {

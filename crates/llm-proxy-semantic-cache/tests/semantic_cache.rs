@@ -762,3 +762,174 @@ async fn a_request_a_pre_call_guard_refuses_is_never_answered_from_the_cache() {
     assert_eq!(cache.hits(), 1);
     assert_eq!(*counter.requests.lock().await, 1);
 }
+
+// ---------------------------------------------------------------------------
+// Decoder-to-cache misses (fix brief 09-6): a request decoded from a client
+// wire body that carries input the normalized core does not model must
+// never be served a plain-text cached answer with the same words, and a
+// plain-text request must never be served an answer stored (if at all)
+// under such a decoded request.
+
+/// Stores one plain-text answer, sanity-checks that the plain request hits
+/// it, then asserts the decoded request misses it (hits stay at the sanity
+/// hit only).
+async fn assert_decoded_misses_cached_plain(decoded: &CoreRequest, prompt: &str) {
+    let cache = SemanticCache::new(
+        config(0.6, Duration::from_secs(600), 16),
+        Box::new(NgramEmbedder::new()),
+    );
+    store_one(&cache, "key", prompt).await;
+
+    let plain = core_request(prompt);
+    let hit = cache
+        .lookup(&cache_key("key", &plain))
+        .await
+        .expect("lookup");
+    assert!(hit.is_some(), "sanity: the plain-text request itself hits");
+
+    let miss = cache
+        .lookup(&cache_key("key", decoded))
+        .await
+        .expect("lookup");
+    assert!(
+        miss.is_none(),
+        "the decoded request carrying unmodeled input must not be served the plain-text answer"
+    );
+    assert_eq!(
+        cache.hits(),
+        1,
+        "only the plain sanity lookup counted as a hit"
+    );
+}
+
+#[tokio::test]
+async fn openai_chat_input_audio_and_file_parts_miss_a_cached_plain_text_request() {
+    let prompt = "Describe this recording.";
+    let wire = serde_json::json!({
+        "model": "gpt-4o",
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}},
+                {"type": "file", "file": {"filename": "notes.pdf", "file_data": "AAAA"}},
+            ],
+        }],
+    });
+    let typed: llm_proxy_protocol::openai::ChatCompletionRequest =
+        serde_json::from_value(wire).expect("typed chat request parses");
+    let decoded = llm_proxy_protocol::client::openai_chat::decode_request(typed)
+        .expect("chat decode succeeds");
+    assert!(
+        decoded.messages.iter().any(|message| {
+            message
+                .content
+                .iter()
+                .any(|block| matches!(block, CoreContent::Opaque { .. }))
+        }),
+        "sanity: the unmodeled parts ride as opaque blocks: {:?}",
+        decoded.messages
+    );
+
+    assert_decoded_misses_cached_plain(&decoded, prompt).await;
+
+    // And the decoded request is uncacheable outright: storing it serves
+    // nothing to the plain-text request with the same words.
+    let cache = SemanticCache::new(
+        config(0.6, Duration::from_secs(600), 16),
+        Box::new(NgramEmbedder::new()),
+    );
+    cache
+        .store(&cache_key("key", &decoded), &cached_entry())
+        .await;
+    let plain = core_request(prompt);
+    let miss = cache
+        .lookup(&cache_key("key", &plain))
+        .await
+        .expect("lookup");
+    assert!(
+        miss.is_none(),
+        "an opaque-bearing request stores nothing a plain-text request could hit"
+    );
+    assert_eq!(cache.hits(), 0);
+}
+
+#[tokio::test]
+async fn responses_server_tool_misses_a_cached_plain_text_request() {
+    let prompt = "What is the capital of France?";
+    let wire = serde_json::json!({
+        "model": "gpt-4o",
+        "input": prompt,
+        "tools": [{"type": "web_search"}],
+    });
+    let decoded = llm_proxy_protocol::client::responses::decode_request(&wire)
+        .expect("responses decode succeeds");
+    assert!(
+        decoded.tools.is_empty(),
+        "sanity: the server tool stays out of the core tool list: {:?}",
+        decoded.tools
+    );
+    assert!(
+        decoded
+            .metadata
+            .raw
+            .contains_key("llm_proxy_unmodeled_input"),
+        "sanity: the server tool is recorded as unmodeled input: {:?}",
+        decoded.metadata.raw
+    );
+
+    assert_decoded_misses_cached_plain(&decoded, prompt).await;
+}
+
+#[tokio::test]
+async fn gemini_server_tool_misses_a_cached_plain_text_request() {
+    let prompt = "What is the capital of France?";
+    let wire = serde_json::json!({
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "tools": [{"googleSearch": {}}],
+    });
+    let decoded =
+        llm_proxy_protocol::client::gemini::decode_request(&wire, "gemini-2.5-pro", false)
+            .expect("gemini decode succeeds");
+    assert!(
+        decoded.tools.is_empty(),
+        "sanity: the server tool stays out of the core tool list: {:?}",
+        decoded.tools
+    );
+    assert!(
+        decoded
+            .metadata
+            .raw
+            .contains_key("llm_proxy_unmodeled_input"),
+        "sanity: the server tool is recorded as unmodeled input: {:?}",
+        decoded.metadata.raw
+    );
+
+    assert_decoded_misses_cached_plain(&decoded, prompt).await;
+}
+
+#[tokio::test]
+async fn gemini_thinking_budget_zero_misses_a_cached_request_without_one() {
+    let prompt = "What is the capital of France?";
+    let wire = serde_json::json!({
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}},
+    });
+    let decoded =
+        llm_proxy_protocol::client::gemini::decode_request(&wire, "gemini-2.5-pro", false)
+            .expect("gemini decode succeeds");
+    assert!(
+        decoded.sampling.thinking.is_none(),
+        "sanity: a zero budget leaves no thinking hint in the core request"
+    );
+    assert!(
+        decoded
+            .metadata
+            .raw
+            .contains_key("llm_proxy_unmodeled_input"),
+        "sanity: the zero budget is recorded as unmodeled input: {:?}",
+        decoded.metadata.raw
+    );
+
+    assert_decoded_misses_cached_plain(&decoded, prompt).await;
+}

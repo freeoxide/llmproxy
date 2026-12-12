@@ -843,6 +843,33 @@ members = [{members}]
     }
 
     #[test]
+    fn load_from_dir_rejects_a_pool_name_exceeding_the_length_limit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write_provider(dir.path(), "alpha.toml", "alpha");
+        let long_name = "a".repeat(crate::provider_config::MAX_PROVIDER_NAME_LEN + 1);
+        write_pool(dir.path(), "long.toml", &long_name, "\"alpha\"");
+
+        let err = ProviderRegistry::load_from_dir(dir.path()).expect_err("pool name too long");
+        assert!(
+            err.to_string().contains(&long_name),
+            "expected the over-long pool name to be rejected by name, got: {err}"
+        );
+    }
+
+    #[test]
+    fn load_from_dir_accepts_a_pool_name_at_the_length_limit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        write_provider(dir.path(), "alpha.toml", "alpha");
+        let name = "a".repeat(crate::provider_config::MAX_PROVIDER_NAME_LEN);
+        write_pool(dir.path(), "pool.toml", &name, "\"alpha\"");
+
+        let registry = ProviderRegistry::load_from_dir(dir.path()).expect("load_from_dir");
+        let pool = registry.pool(&name).expect("the at-limit pool loads");
+        assert_eq!(pool.members, ["alpha"]);
+        assert!(registry.contains_route(&name));
+    }
+
+    #[test]
     fn from_parts_rejects_pool_name_collisions_with_providers() {
         let provider = ProviderConfig {
             name: "clash".to_owned(),

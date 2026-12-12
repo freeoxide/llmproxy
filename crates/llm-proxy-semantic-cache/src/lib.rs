@@ -251,3 +251,76 @@ impl Cache for SemanticCache {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(value: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().expect("object").clone()
+    }
+
+    #[test]
+    fn extras_digest_is_stable_for_equal_metadata() {
+        let first = raw(
+            &serde_json::json!({"llm_proxy_unmodeled_input": {"thinkingConfig": [{"thinkingBudget": 0}]}}),
+        );
+        let again = raw(
+            &serde_json::json!({"llm_proxy_unmodeled_input": {"thinkingConfig": [{"thinkingBudget": 0}]}}),
+        );
+        let empty_a = serde_json::Map::new();
+        let empty_b = serde_json::Map::new();
+        assert_eq!(extras_digest(&first), extras_digest(&again));
+        assert_eq!(extras_digest(&empty_a), extras_digest(&empty_b));
+        assert_ne!(
+            extras_digest(&first),
+            extras_digest(&empty_a),
+            "recorded unmodeled input must split the bucket from no recorded input"
+        );
+    }
+
+    #[test]
+    fn extras_digest_splits_on_any_metadata_difference() {
+        let base = raw(
+            &serde_json::json!({"llm_proxy_unmodeled_input": {"tool": [{"type": "web_search"}]}}),
+        );
+        let different_value = raw(
+            &serde_json::json!({"llm_proxy_unmodeled_input": {"tool": [{"type": "code_execution"}]}}),
+        );
+        let different_key = raw(
+            &serde_json::json!({"llm_proxy_unmodeled_input": {"thinkingConfig": [{"type": "web_search"}]}}),
+        );
+        let extra_entry = raw(
+            &serde_json::json!({"llm_proxy_unmodeled_input": {"tool": [{"type": "web_search"}, {"type": "code_execution"}]}}),
+        );
+        let digest = extras_digest(&base);
+        for (label, other) in [
+            ("a different recorded value", different_value),
+            ("a different recorded key", different_key),
+            ("an extra recorded entry", extra_entry),
+        ] {
+            assert_ne!(
+                digest,
+                extras_digest(&other),
+                "{label} must not share the bucket of the base metadata"
+            );
+        }
+    }
+
+    #[test]
+    fn extras_digest_reveals_no_raw_client_value() {
+        // Only the digest joins the bucket key: the client value it came
+        // from must not appear in it, and the digest is a fixed hex shape.
+        let secret = "hunter2-do-not-retain-this-value";
+        let digest = extras_digest(&raw(&serde_json::json!({"api_key_hint": secret})));
+        assert!(
+            !digest.contains(secret),
+            "the digest must not retain the raw client value: {digest}"
+        );
+        assert_eq!(digest.len(), 16, "a 64-bit hex digest: {digest}");
+        assert!(
+            digest.chars().all(|c| c.is_ascii_hexdigit()),
+            "the digest is hex, not client data: {digest}"
+        );
+    }
+}

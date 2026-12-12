@@ -2867,6 +2867,84 @@ mod tests {
         );
     }
 
+    fn bare_core_request() -> CoreRequest {
+        CoreRequest {
+            model: ModelRef {
+                requested: "gpt-4o".into(),
+                upstream: None,
+            },
+            system: vec![],
+            messages: vec![],
+            tools: vec![],
+            tool_choice: None,
+            sampling: SamplingOptions::default(),
+            stream: false,
+            metadata: RequestMetadata::default(),
+            provider_hints: ProviderHints::default(),
+        }
+    }
+
+    #[test]
+    fn record_unmodeled_tool_input_records_tool_and_function_extras() {
+        let body = serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "provider_extra": "kept",
+                "function": {
+                    "name": "get_weather",
+                    "description": "weather",
+                    "parameters": {"type": "object"},
+                    "strict": true,
+                },
+            }],
+        });
+        let mut core = bare_core_request();
+        record_unmodeled_tool_input(&body, &mut core);
+        let unmodeled = core
+            .metadata
+            .raw
+            .get("llm_proxy_unmodeled_input")
+            .expect("unmodeled tool input is recorded");
+        assert_eq!(
+            unmodeled,
+            &serde_json::json!({
+                "tool": [{"provider_extra": "kept"}],
+                "function": [{"strict": true}],
+            }),
+            "only the keys the typed decode drops are recorded, under their kind"
+        );
+    }
+
+    #[test]
+    fn record_unmodeled_tool_input_is_quiet_for_clean_tools_and_missing_tools() {
+        let clean = serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "weather",
+                    "parameters": {"type": "object"},
+                },
+            }],
+        });
+        let mut core = bare_core_request();
+        record_unmodeled_tool_input(&clean, &mut core);
+        assert!(
+            core.metadata.raw.is_empty(),
+            "a tool carrying only modeled keys records nothing: {:?}",
+            core.metadata.raw
+        );
+
+        let mut core = bare_core_request();
+        record_unmodeled_tool_input(&serde_json::json!({"model": "gpt-4o"}), &mut core);
+        record_unmodeled_tool_input(&serde_json::json!({"tools": "not-an-array"}), &mut core);
+        assert!(
+            core.metadata.raw.is_empty(),
+            "absent or non-array tools record nothing and do not panic: {:?}",
+            core.metadata.raw
+        );
+    }
+
     #[test]
     fn stop_array_with_non_string_items_is_rejected() {
         let mut req = make_openai_request();

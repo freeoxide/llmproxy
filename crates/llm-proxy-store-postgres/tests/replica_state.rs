@@ -987,6 +987,43 @@ async fn cooldowns_written_by_one_replica_are_seen_by_the_other() {
     );
 }
 
+/// `soonest_reset` skips a member with no cooldown row and answers with
+/// the cooling member's remaining time: the never-cooled member is
+/// simply absent from the table, not a reset at the epoch.
+#[tokio::test]
+#[ignore = "requires LLM_PROXY_TEST_POSTGRES"]
+async fn soonest_reset_skips_a_member_with_no_cooldown_row() {
+    let store = store().await;
+    let a = PostgresCooldowns::new(store.clone());
+    let b = PostgresCooldowns::new(store);
+    let now = OffsetDateTime::now_utc();
+    let stamp = now.unix_timestamp_nanos();
+    let never_cooled = format!("never-cooled-{stamp}");
+    let cooling = format!("cooling-{stamp}");
+    a.cooldown_provider(
+        &cooling,
+        now + Duration::from_secs(42),
+        CooldownReason::RateLimited,
+    )
+    .await;
+
+    assert_eq!(
+        b.soonest_reset(&[&never_cooled], now).await,
+        None,
+        "a member with no cooldown row has no reset"
+    );
+    let reset = b
+        .soonest_reset(&[&never_cooled, &cooling], now)
+        .await
+        .expect("the cooling member's reset is reported");
+    // The stored instant is truncated to microseconds on its way in,
+    // so the remaining time is 42 s up to that truncation.
+    assert!(
+        reset > Duration::from_secs(41) && reset <= Duration::from_secs(42),
+        "the reset is the cooling member's remaining time, got {reset:?}"
+    );
+}
+
 /// The instant as Postgres hands it back: a `TIMESTAMPTZ` keeps the whole
 /// microseconds of what was written.
 fn at_micros(at: OffsetDateTime) -> i128 {

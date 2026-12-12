@@ -1158,6 +1158,53 @@ mod tests {
         );
     }
 
+    /// Drives one tool call through the stream encoder and returns the
+    /// `functionCall` part emitted at `ToolCallStop`.
+    fn streamed_function_call_part(signature: Option<String>) -> serde_json::Value {
+        let mut encoder = StreamEncoder::new("gemini-2.5-pro".into());
+        let mut chunks = Vec::new();
+        for event in [
+            CoreEvent::ToolCallStart {
+                index: 0,
+                id: "call_1".into(),
+                name: "get_weather".into(),
+                signature,
+            },
+            CoreEvent::ToolCallDelta {
+                index: 0,
+                args_delta: "{\"city\": \"SF\"}".into(),
+            },
+            CoreEvent::ToolCallStop { index: 0 },
+        ] {
+            chunks.extend(encoder.encode_event(event).expect("encode"));
+        }
+        assert_eq!(chunks.len(), 1, "only the stop emits a chunk: {chunks:?}");
+        chunks[0]["candidates"][0]["content"]["parts"][0].clone()
+    }
+
+    #[test]
+    fn stream_signed_tool_call_carries_thought_signature() {
+        let part = streamed_function_call_part(Some("sig-1".to_owned()));
+        assert_eq!(part["functionCall"]["name"], "get_weather");
+        assert_eq!(part["functionCall"]["args"]["city"], "SF");
+        assert_eq!(
+            part["thoughtSignature"], "sig-1",
+            "the signature from ToolCallStart must ride the streamed part: {part}"
+        );
+    }
+
+    #[test]
+    fn stream_unsigned_tool_call_leaves_thought_signature_absent() {
+        let part = streamed_function_call_part(None);
+        assert_eq!(part["functionCall"]["name"], "get_weather");
+        assert_eq!(part["functionCall"]["args"]["city"], "SF");
+        assert!(
+            part.as_object()
+                .is_some_and(|obj| !obj.contains_key("thoughtSignature")),
+            "an unsigned call must not invent a thoughtSignature: {part}"
+        );
+    }
+
     #[test]
     fn error_payload_uses_google_status_codes() {
         let payload = error_payload(429, "slow down");

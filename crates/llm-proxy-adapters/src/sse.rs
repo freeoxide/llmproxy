@@ -626,8 +626,43 @@ mod tests {
     }
 
     #[test]
-    fn sse_framer_default_cap_is_one_mebibyte() {
-        assert_eq!(DEFAULT_MAX_BUFFER_BYTES, 1024 * 1024);
+    fn sse_framer_new_frames_at_the_default_cap_and_rejects_over_it() {
+        // Observable default-cap behaviour of SseFramer::new(): an event
+        // whose buffered bytes sit just under (and exactly at) the 1 MiB
+        // default frames cleanly, and one byte over it is refused with the
+        // cap-exceeded error naming the cap.
+        const CAP: usize = 1024 * 1024;
+        let overhead = "data: ".len() + "\n\n".len();
+
+        for payload_len in [CAP - overhead - 1, CAP - overhead] {
+            let mut framer = SseFramer::new();
+            let mut input = Vec::with_capacity(payload_len + overhead);
+            input.extend_from_slice(b"data: ");
+            input.extend(std::iter::repeat_n(b'a', payload_len));
+            input.extend_from_slice(b"\n\n");
+            assert_eq!(input.len(), payload_len + overhead);
+            let frames = framer
+                .push_chunk(&input)
+                .expect("an event within the default cap frames cleanly");
+            assert_eq!(frames.len(), 1, "payload_len={payload_len}");
+            assert_eq!(frames[0].data.len(), payload_len);
+            assert!(frames[0].data.bytes().all(|b| b == b'a'));
+        }
+
+        let mut framer = SseFramer::new();
+        let mut input = Vec::with_capacity(CAP + 1);
+        input.extend_from_slice(b"data: ");
+        input.extend(std::iter::repeat_n(b'a', CAP - overhead + 1));
+        input.extend_from_slice(b"\n\n");
+        assert_eq!(input.len(), CAP + 1);
+        let err = framer
+            .push_chunk(&input)
+            .expect_err("an event over the default cap must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("exceeded") && msg.contains("1048576"),
+            "expected the cap-exceeded error naming the default cap, got: {msg}"
+        );
     }
 
     #[test]

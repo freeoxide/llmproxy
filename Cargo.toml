@@ -50,17 +50,21 @@ categories = ["web-programming::http-server", "api-bindings"]
 # dependencies cannot be packaged) and must match each crate's version.
 # Defaults stay off so crates that only route and encode requests
 # (adapters, transport, protocol, api) never compile tiktoken-rs; BPE
-# counting is opt-in through llm-proxy-engine's `tiktoken` default feature.
+# counting is opt-in through each consumer's own `tiktoken` feature
+# (llm-proxy-engine defines `tiktoken` and enables it by default,
+# forwarding to llm-proxy-core's; llm-proxy-server, llm-proxy-app and
+# llm-proxy-sdk forward theirs to it, and llm-proxy-bridge enables it
+# for the bindings).
 llm-proxy-core = { path = "crates/llm-proxy-core", version = "0.1.0", default-features = false }
 llm-proxy-protocol = { path = "crates/llm-proxy-protocol", version = "0.1.0" }
 llm-proxy-adapters = { path = "crates/llm-proxy-adapters", version = "0.1.0" }
 llm-proxy-transport = { path = "crates/llm-proxy-transport", version = "0.1.0" }
 llm-proxy-storage = { path = "crates/llm-proxy-storage", version = "0.1.0", default-features = false }
-llm-proxy-engine = { path = "crates/llm-proxy-engine", version = "0.1.0" }
+llm-proxy-engine = { path = "crates/llm-proxy-engine", version = "0.1.0", default-features = false }
 # Not in [workspace.dependencies]: the bridge's consumers are the standalone
 # binding workspaces under bindings/, which reference it by path directly.
 llm-proxy-api = { path = "crates/llm-proxy-api", version = "0.1.0" }
-llm-proxy-server = { path = "crates/llm-proxy-server", version = "0.1.0" }
+llm-proxy-server = { path = "crates/llm-proxy-server", version = "0.1.0", default-features = false }
 llm-proxy-store-redis = { path = "crates/llm-proxy-store-redis", version = "0.1.0" }
 llm-proxy-store-postgres = { path = "crates/llm-proxy-store-postgres", version = "0.1.0" }
 llm-proxy-admin = { path = "crates/llm-proxy-admin", version = "0.1.0", default-features = false }

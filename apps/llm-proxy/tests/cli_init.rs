@@ -84,27 +84,33 @@ mod tests {
 
     #[test]
     fn init_writes_files_to_tempdir() {
+        // Run the real binary: `init` takes no directory flag, it writes
+        // under `$HOME/.config/llm-proxy`, so point HOME at the tempdir.
         let dir = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_llm-proxy"))
+            .arg("init")
+            .env("HOME", dir.path())
+            .output()
+            .expect("the init binary runs");
+        assert!(
+            output.status.success(),
+            "init must succeed on an empty HOME: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
 
-        let config_path = dir.path().join("config.toml");
-        let providers_dir = dir.path().join("providers");
-        fs::create_dir_all(&providers_dir).expect("providers dir");
-
-        fs::write(&config_path, DEFAULT_CONFIG_TOML.as_bytes()).expect("config");
-        fs::write(
-            providers_dir.join("opencode-go.toml"),
-            DEFAULT_PROVIDER_OPENCODE_GO.as_bytes(),
-        )
-        .expect("go");
-        fs::write(
-            providers_dir.join("opencode-zen.toml"),
-            DEFAULT_PROVIDER_OPENCODE_ZEN.as_bytes(),
-        )
-        .expect("zen");
-
-        assert!(config_path.exists());
-        assert!(providers_dir.join("opencode-go.toml").exists());
-        assert!(providers_dir.join("opencode-zen.toml").exists());
+        let base = dir.path().join(".config").join("llm-proxy");
+        let config_path = base.join("config.toml");
+        let providers_dir = base.join("providers");
+        assert!(config_path.exists(), "init created config.toml under HOME");
+        assert!(
+            providers_dir.join("opencode-go.toml").exists(),
+            "init created the opencode-go provider file"
+        );
+        assert!(
+            providers_dir.join("opencode-zen.toml").exists(),
+            "init created the opencode-zen provider file"
+        );
 
         let main: toml::Value = toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
         assert!(main.get("server").is_some());

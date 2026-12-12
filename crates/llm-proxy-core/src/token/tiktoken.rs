@@ -34,31 +34,41 @@ impl TiktokenTokenizer {
     }
 }
 
+/// Count tokens with `encode`, falling back to the heuristic when it
+/// panics.
+///
+/// tiktoken-rs 0.6 internally unwraps fancy-regex match results, so a
+/// pathological input can panic inside the BPE encode. Catching that panic
+/// here keeps the route from hard-failing: the heuristic count is the
+/// answer instead.
+fn count_with_fallback<F>(text: &str, encode: F) -> usize
+where
+    F: FnOnce(&str) -> Vec<u32>,
+{
+    if text.is_empty() {
+        return 0;
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || encode(text))) {
+        Ok(encoded) => encoded.len(),
+        Err(panic_payload) => {
+            let msg = panic_payload
+                .downcast_ref::<&'static str>()
+                .copied()
+                .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("<non-string panic>");
+            tracing::warn!(
+                error = %msg,
+                "tiktoken BPE encode panicked (likely catastrophic backtracking); \
+                 falling back to heuristic token counting"
+            );
+            heuristic_count(text)
+        }
+    }
+}
+
 impl Tokenizer for TiktokenTokenizer {
     fn count_tokens(&self, text: &str) -> usize {
-        if text.is_empty() {
-            return 0;
-        }
-        // tiktoken-rs 0.6 internally unwraps fancy-regex match results, so a
-        // pathological input can panic inside the BPE encode. Catch the panic
-        // and fall back to the heuristic so the route never hard-fails.
-        let bpe = std::panic::AssertUnwindSafe(&self.bpe);
-        match std::panic::catch_unwind(|| bpe.encode_with_special_tokens(text)) {
-            Ok(encoded) => encoded.len(),
-            Err(panic_payload) => {
-                let msg = panic_payload
-                    .downcast_ref::<&'static str>()
-                    .copied()
-                    .or_else(|| panic_payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("<non-string panic>");
-                tracing::warn!(
-                    error = %msg,
-                    "tiktoken BPE encode panicked (likely catastrophic backtracking); \
-                     falling back to heuristic token counting"
-                );
-                heuristic_count(text)
-            }
-        }
+        count_with_fallback(text, |input| self.bpe.encode_with_special_tokens(input))
     }
 }
 
@@ -252,16 +262,23 @@ mod tests {
     }
 
     #[test]
-    fn catch_unwind_returns_fallback_on_panic_shape() {
-        let payload = std::panic::catch_unwind(|| panic!("boom"));
-        assert!(payload.is_err(), "panic should be captured");
-        let err = payload.unwrap_err();
-        let msg_static = err
-            .downcast_ref::<&'static str>()
-            .copied()
-            .or_else(|| err.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("<non-string panic>");
-        assert_eq!(msg_static, "boom");
-        assert!(heuristic_count("hello") > 0);
+    fn a_panicking_encode_falls_back_to_the_heuristic_count() {
+        // The real fallback path `TiktokenTokenizer::count_tokens` runs:
+        // a panicking encode must yield the heuristic count, never a panic.
+        let text = "hello world, this is long enough to count";
+        assert_eq!(
+            count_with_fallback(text, |_| panic!("boom")),
+            heuristic_count(text)
+        );
+    }
+
+    #[test]
+    fn a_successful_encode_uses_its_own_length() {
+        assert_eq!(count_with_fallback("anything", |_| vec![7, 8, 9]), 3);
+        assert_eq!(
+            count_with_fallback("", |_| panic!("empty text never encodes")),
+            0,
+            "empty text short-circuits before the encode runs"
+        );
     }
 }
