@@ -482,6 +482,43 @@ pub trait AdmissionBackend: std::fmt::Debug + Send + Sync {
         new_estimate_usd: Option<MicroUsd>,
         budget_usd_per_day: Option<MicroUsd>,
     ) -> Result<(), EngineError>;
+
+    /// Re-price every budget-window hold the lease still carries
+    /// (failover): atomically, replace each hold's reserved amount with
+    /// the reserved amount of the entry in repriced with the same
+    /// (window, scope, metric). A grown hold that would take its
+    /// window's spent plus held past the entry's max refuses the whole
+    /// move with EngineError::BudgetExhausted, leaving every hold
+    /// unchanged; the lease record keeps the new amounts, so settlement
+    /// releases exactly them. Holds with no matching entry keep their
+    /// amount.
+    ///
+    /// The default fails closed: a backend that tracks budget windows
+    /// must implement this rather than silently leave the first member's
+    /// hold against a pricier (or unpriced) fallback.
+    ///
+    /// # Errors
+    ///
+    /// EngineError::BudgetExhausted when a grown hold would exceed its
+    /// window's cap, EngineError::Internal from the default
+    /// implementation.
+    async fn rekey_windows(
+        &self,
+        _lease: &LeaseId,
+        _repriced: &[WindowDemand],
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Internal(
+            "this admission backend cannot re-price budget-window holds on failover".to_owned(),
+        ))
+    }
+
+    /// Replace the clock this backend reads where a method takes no
+    /// instant of its own (the failover re-pricing's day boundary). The
+    /// admission wrapper forwards its policy clock here, so a rekey reads
+    /// the same instants reserve and settle were handed. The default
+    /// ignores it (backends handed every instant per call, or reading the
+    /// wall clock for a store shared across replicas, need no clock).
+    fn set_clock(&self, _clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>) {}
 }
 
 /// Per-minute counters for one caller.
@@ -688,10 +725,30 @@ struct State {
 /// windows are rebuilt from the usage ledger at startup by
 /// [`seed_windows`](crate::seed_windows), since a restart would otherwise
 /// start them empty.
-#[derive(Debug, Default)]
 pub struct MemoryAdmissionBackend {
     state: std::sync::Mutex<State>,
     next_lease: std::sync::atomic::AtomicU64,
+    clock: std::sync::Mutex<Arc<dyn Fn() -> OffsetDateTime + Send + Sync>>,
+}
+
+impl std::fmt::Debug for MemoryAdmissionBackend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MemoryAdmissionBackend")
+            .field("state", &self.state)
+            .field("next_lease", &self.next_lease)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for MemoryAdmissionBackend {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(State::default()),
+            next_lease: std::sync::atomic::AtomicU64::new(0),
+            clock: std::sync::Mutex::new(Arc::new(OffsetDateTime::now_utc)),
+        }
+    }
 }
 
 impl MemoryAdmissionBackend {
@@ -701,11 +758,33 @@ impl MemoryAdmissionBackend {
         Self::default()
     }
 
+    /// Replace the clock the failover re-pricing reads (tests drive it by
+    /// hand; the admission wrapper forwards its own clock here).
+    #[must_use]
+    pub fn with_clock(self, clock: impl Fn() -> OffsetDateTime + Send + Sync + 'static) -> Self {
+        *self.lock_clock() = Arc::new(clock);
+        self
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|poisoned| {
             tracing::warn!("admission backend state poisoned; recovering");
             poisoned.into_inner()
         })
+    }
+
+    fn lock_clock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Arc<dyn Fn() -> OffsetDateTime + Send + Sync>> {
+        self.clock.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("admission backend clock poisoned; recovering");
+            poisoned.into_inner()
+        })
+    }
+
+    fn now(&self) -> OffsetDateTime {
+        let clock = Arc::clone(&*self.lock_clock());
+        clock()
     }
 
     /// Seeds one caller's day window with counts read back from durable
@@ -1084,7 +1163,7 @@ impl AdmissionBackend for MemoryAdmissionBackend {
         // standing. The lease's reservation only counts against the day it
         // was made on (the same rule settlement releases it by).
         if let Some(new) = new_estimate_usd {
-            let now = OffsetDateTime::now_utc();
+            let now = self.now();
             if let Some(key) = state.keys.get_mut(&caller)
                 && key.day.day == lease_day
                 && lease_day == now.date()
@@ -1138,11 +1217,270 @@ impl AdmissionBackend for MemoryAdmissionBackend {
         }
         Ok(())
     }
+
+    fn set_clock(&self, clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>) {
+        *self.lock_clock() = clock;
+    }
+
+    async fn rekey_windows(
+        &self,
+        lease: &LeaseId,
+        repriced: &[WindowDemand],
+    ) -> Result<(), EngineError> {
+        let now_unix = self.now().unix_timestamp();
+        let mut state = self.lock();
+        let State { keys, leases, .. } = &mut *state;
+        let (caller, holds) = {
+            let Some(lease_record) = leases.get(lease.as_str()) else {
+                tracing::warn!(
+                    lease = lease.as_str(),
+                    "admission rekey_windows for an unknown lease; ignoring"
+                );
+                return Ok(());
+            };
+            let holds: Vec<(LimitWindow, Arc<str>, WindowBucket, WindowMetric, u64)> = lease_record
+                .window_holds
+                .iter()
+                .map(|hold| {
+                    (
+                        hold.window,
+                        Arc::clone(&hold.scope),
+                        hold.bucket,
+                        hold.metric,
+                        hold.reserved,
+                    )
+                })
+                .collect();
+            (lease_record.caller.clone(), holds)
+        };
+        let replacement = |window: LimitWindow,
+                           scope: &Arc<str>,
+                           metric: WindowMetric|
+         -> Option<&WindowDemand> {
+            repriced.iter().find(|entry| {
+                entry.window == window
+                    && entry.scope.as_ref() == scope.as_ref()
+                    && entry.metric == metric
+            })
+        };
+        // Check every growth before any counter moves, so a refusal
+        // leaves every hold unchanged.
+        for (window, scope, bucket, metric, old_reserved) in &holds {
+            let Some(entry) = replacement(*window, scope, *metric) else {
+                continue;
+            };
+            if entry.reserved <= *old_reserved {
+                continue;
+            }
+            let load = keys
+                .get(&caller)
+                .and_then(|key| key.windows.get(&(*window, Arc::clone(scope))))
+                .filter(|counters| counters.bucket == *bucket)
+                .map_or_else(WindowLoad::default, |counters| counters.load(*metric));
+            let growth = WindowDemand {
+                window: *window,
+                scope: Arc::clone(scope),
+                metric: *metric,
+                max: entry.max,
+                reserved: entry.reserved - *old_reserved,
+            };
+            if growth.is_exhausted_by(load) {
+                let adjusted = WindowLoad {
+                    used: load.used,
+                    reserved: load.reserved.saturating_sub(*old_reserved),
+                };
+                return Err(entry.exhausted(*bucket, now_unix, adjusted));
+            }
+        }
+        for (index, (window, scope, bucket, metric, old_reserved)) in holds.iter().enumerate() {
+            let Some(entry) = replacement(*window, scope, *metric) else {
+                continue;
+            };
+            let new_reserved = entry.reserved;
+            if new_reserved == *old_reserved {
+                continue;
+            }
+            if let Some(key) = keys.get_mut(&caller)
+                && let Some(counters) = key.windows.get_mut(&(*window, Arc::clone(scope)))
+                && counters.bucket == *bucket
+            {
+                match metric {
+                    WindowMetric::Tokens => {
+                        counters.tokens.reserved = counters
+                            .tokens
+                            .reserved
+                            .saturating_sub(*old_reserved)
+                            .saturating_add(new_reserved);
+                    }
+                    WindowMetric::Cost => {
+                        counters.money.reserved = counters
+                            .money
+                            .reserved
+                            .saturating_sub(*old_reserved)
+                            .saturating_add(new_reserved);
+                    }
+                    WindowMetric::Requests => {}
+                }
+            }
+            if let Some(lease_record) = leases.get_mut(lease.as_str())
+                && let Some(hold) = lease_record.window_holds.get_mut(index)
+            {
+                hold.reserved = new_reserved;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn demand_at<'a>(now: OffsetDateTime, windows: &'a [WindowDemand]) -> ReservationDemand<'a> {
+        ReservationDemand {
+            now,
+            caller: "key",
+            member: "a",
+            model: "m",
+            rpm: None,
+            tpm: None,
+            rpd: None,
+            budget_usd_per_day: None,
+            estimate_usd: None,
+            reserved_tokens: 0,
+            member_cap: None,
+            model_cap: None,
+            windows,
+        }
+    }
+
+    fn cost_demand(window: LimitWindow, max: u64, reserved: u64) -> WindowDemand {
+        WindowDemand {
+            window,
+            scope: Arc::from(""),
+            metric: WindowMetric::Cost,
+            max,
+            reserved,
+        }
+    }
+
+    fn settle_failed(backend: &MemoryAdmissionBackend, lease: &LeaseId, now: OffsetDateTime) {
+        backend.settle(
+            lease,
+            &Settlement {
+                now,
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn rekey_windows_growth_refusal_shrink_and_restore_are_atomic() {
+        let backend = MemoryAdmissionBackend::new();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("a fixed instant");
+        let held = cost_demand(LimitWindow::Day, 100_000, 10_000);
+        let lease = backend
+            .admit(&demand_at(now, std::slice::from_ref(&held)))
+            .await
+            .expect("the first hold fits");
+
+        // Growth past the cap is refused and changes nothing: a probe
+        // holding exactly the remaining 90_000 still fits beside the
+        // original 10_000 hold.
+        let refused = backend
+            .rekey_windows(&lease, &[cost_demand(LimitWindow::Day, 100_000, 200_000)])
+            .await
+            .expect_err("growth past the cap must refuse");
+        assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+        let probe = backend
+            .admit(&demand_at(
+                now,
+                &[cost_demand(LimitWindow::Day, 100_000, 90_000)],
+            ))
+            .await
+            .expect("the refused growth left the original hold unchanged");
+        settle_failed(&backend, &probe, now);
+
+        // Shrink, then restore the original amount: both always succeed,
+        // and the restored hold is what a probe measures against.
+        backend
+            .rekey_windows(&lease, &[cost_demand(LimitWindow::Day, 100_000, 5_000)])
+            .await
+            .expect("a shrink always succeeds");
+        let probe = backend
+            .admit(&demand_at(
+                now,
+                &[cost_demand(LimitWindow::Day, 100_000, 95_000)],
+            ))
+            .await
+            .expect("the shrunk hold leaves the full remainder");
+        settle_failed(&backend, &probe, now);
+        backend
+            .rekey_windows(&lease, std::slice::from_ref(&held))
+            .await
+            .expect("restoring the original hold succeeds");
+
+        // Grow within the cap, then settle: the lease record carries the
+        // new amount, so settlement releases all 30_000 of it and the
+        // whole window is free again.
+        backend
+            .rekey_windows(&lease, &[cost_demand(LimitWindow::Day, 100_000, 30_000)])
+            .await
+            .expect("growth within the cap succeeds");
+        settle_failed(&backend, &lease, now);
+        let probe = backend
+            .admit(&demand_at(
+                now,
+                &[cost_demand(LimitWindow::Day, 100_000, 100_000)],
+            ))
+            .await
+            .expect("settlement released the re-priced hold in full");
+        settle_failed(&backend, &probe, now);
+    }
+
+    #[tokio::test]
+    async fn rekey_windows_refuses_the_whole_move_when_any_window_would_overflow() {
+        let backend = MemoryAdmissionBackend::new();
+        let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("a fixed instant");
+        let day = cost_demand(LimitWindow::Day, 100_000, 10_000);
+        let week = cost_demand(LimitWindow::Week, 50_000, 10_000);
+        let lease = backend
+            .admit(&demand_at(now, &[day.clone(), week.clone()]))
+            .await
+            .expect("both holds fit");
+
+        // The day growth fits its own window but the week growth does
+        // not: the day hold must not move either.
+        let refused = backend
+            .rekey_windows(
+                &lease,
+                &[
+                    cost_demand(LimitWindow::Day, 100_000, 90_000),
+                    cost_demand(LimitWindow::Week, 50_000, 60_000),
+                ],
+            )
+            .await
+            .expect_err("the week window refuses the move");
+        assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+
+        // A probe day hold of 20_000 fits beside the untouched 10_000
+        // (it would not beside a moved 90_000), and a week probe of
+        // 40_000 fills its window exactly.
+        let probe = backend
+            .admit(&demand_at(
+                now,
+                &[
+                    cost_demand(LimitWindow::Day, 100_000, 20_000),
+                    cost_demand(LimitWindow::Week, 50_000, 40_000),
+                ],
+            ))
+            .await
+            .expect("no hold moved");
+        settle_failed(&backend, &probe, now);
+        settle_failed(&backend, &lease, now);
+    }
+
     #[test]
     fn micro_usd_conversion_round_trips_within_scale() {
         let amount = Decimal::new(1_234_567, 6); // 1.234567 USD

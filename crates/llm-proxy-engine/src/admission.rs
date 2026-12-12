@@ -49,7 +49,11 @@
 //!   ladders. The slot is held from admission to settlement, and moves
 //!   with the ladder: at each failover the slot is re-keyed to (and the
 //!   cap checked against) the member about to serve, so a capped member
-//!   is capped however the request reaches it.
+//!   is capped however the request reaches it. The same failover
+//!   re-checks the model allowlist against the new member's upstream
+//!   model and re-prices every cost-window hold at that member's rates
+//!   (402 when a grown hold no longer fits), so a pricier or unpriced
+//!   fallback is never served against the first member's reservation.
 //!
 //! Since plan 09 the counters live behind one
 //! [`AdmissionBackend`](crate::admission_backend::AdmissionBackend): the
@@ -175,7 +179,7 @@ struct MemberCaps {
     models: HashMap<String, u32>,
 }
 
-type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
+type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
 /// Output tokens assumed for a cost estimate when the request sets no
 /// `max_tokens` and the key has no budget block to say otherwise.
@@ -321,6 +325,8 @@ impl PolicyAdmission {
         caps: HashMap<String, (Option<u32>, HashMap<String, u32>)>,
         backend: Arc<dyn AdmissionBackend>,
     ) -> Self {
+        let clock: Clock = Arc::new(OffsetDateTime::now_utc);
+        backend.set_clock(Arc::clone(&clock));
         Self {
             keys,
             pricing,
@@ -328,7 +334,7 @@ impl PolicyAdmission {
                 .into_iter()
                 .map(|(member, (total, models))| (member, MemberCaps { total, models }))
                 .collect(),
-            clock: Box::new(OffsetDateTime::now_utc),
+            clock,
             backend,
         }
     }
@@ -346,7 +352,9 @@ impl PolicyAdmission {
         mut self,
         clock: impl Fn() -> OffsetDateTime + Send + Sync + 'static,
     ) -> Self {
-        self.clock = Box::new(clock);
+        let clock: Clock = Arc::new(clock);
+        self.backend.set_clock(Arc::clone(&clock));
+        self.clock = clock;
         self
     }
 
@@ -531,6 +539,10 @@ impl Admission for PolicyAdmission {
             reserved: Some(reserved_tokens),
             lease: Some(lease),
             caller: Some(claim.caller.to_owned()),
+            requested_model: Some(claim.requested_model.to_owned()),
+            provider: Some(claim.provider.to_owned()),
+            estimated_usd: estimate_usd,
+            window_demands: Arc::new(windows),
             estimated_input_tokens: claim.estimated_input_tokens,
             max_output_tokens: claim.max_output_tokens,
         })
@@ -571,14 +583,21 @@ impl Admission for PolicyAdmission {
         }
     }
 
-    /// Step 7 under failover: the in-flight slot moves to the member the
-    /// ladder is about to try, so a capped member is capped however the
-    /// request reached it, and the day reservation is re-priced at that
-    /// member's rates — the estimate `reserve` made was keyed to the first
-    /// candidate's prices, so a pricier member grows the reservation (402
-    /// when it no longer fits) instead of letting the final charge exceed
-    /// it (fix 05-7). The whole move — release, saturation and budget
-    /// checks, acquire — happens atomically in the backend, so counts never
+    /// Step 7 under failover: the model allowlist is re-checked against
+    /// the failover target's upstream model, the in-flight slot moves to
+    /// the member the ladder is about to try (so a capped member is
+    /// capped however the request reached it), and the reservation is
+    /// re-priced at that member's rates — the estimate reserve made was
+    /// keyed to the first candidate's prices, so a pricier member grows
+    /// the day reservation and every cost-window hold (402 when a grown
+    /// hold no longer fits, and the ladder skips the member) instead of
+    /// letting the final charge exceed what was reserved (fix 05-7). An
+    /// unpriced member under the key's rejecting unestimatable policy
+    /// refuses here, so the ladder skips it like a saturated cap. The
+    /// window holds move first; if the slot/day move then fails, the
+    /// previous holds are restored (a restore only shrinks or puts back
+    /// what was held, so it is not refused) and the caller sees the
+    /// original failure. Each backend move is atomic, so counts never
     /// drift.
     async fn rekey(
         &self,
@@ -589,49 +608,116 @@ impl Admission for PolicyAdmission {
         let Some(lease) = ticket.lease.as_ref() else {
             return Ok(());
         };
-        let (member_cap, model_cap) = self.caps_for(member, model);
-        // Re-price from the token inputs the reservation was made with. An
-        // unpriced member under the rejecting policy refuses here, so the
-        // ladder skips it like a saturated cap.
-        let (budget_usd_per_day, new_estimate_usd) = match ticket
+        let caller = ticket.caller.as_deref().unwrap_or_default();
+        let requested_model = ticket.requested_model.as_deref().unwrap_or_default();
+        let policy = ticket
             .caller
             .as_deref()
-            .and_then(|caller| self.keys.get(caller))
-            .and_then(|policy| policy.budget.as_ref())
+            .and_then(|caller| self.keys.get(caller));
+        // The allowlist verdict reserve made covered the first member:
+        // a failover target whose upstream model is outside the key's
+        // allowlist is refused here instead of being served unaudited.
+        if let Some(policy) = policy
+            && !allowed_by(&policy.allow_models, requested_model, model)
         {
-            Some(budget) => {
-                let claim = AdmissionClaim {
-                    caller: ticket.caller.as_deref().unwrap_or_default(),
-                    provider: member,
-                    member,
-                    model,
-                    requested_model: model,
-                    body_hash: "",
-                    estimated_input_tokens: ticket.estimated_input_tokens,
-                    max_output_tokens: ticket.max_output_tokens,
-                };
-                (
-                    Some(to_micro_usd(budget.usd_per_day)),
-                    Some(self.estimate_usd(
-                        &claim,
-                        &budget.unestimatable,
-                        budget.assumed_max_output_tokens,
-                    )?),
-                )
-            }
-            None => (None, None),
+            return Err(EngineError::Forbidden(format!(
+                "this key may not use model \"{}\"",
+                if requested_model.is_empty() {
+                    model
+                } else {
+                    requested_model
+                }
+            )));
+        }
+        let (member_cap, model_cap) = self.caps_for(member, model);
+        // Re-price from the token inputs the reservation was made with.
+        // A key with no budget block takes the default rejecting
+        // unestimatable policy, exactly as reserve does for a cost
+        // window.
+        let budget = policy.and_then(|policy| policy.budget.as_ref());
+        let reject = UnestimatableCostPolicy::Reject;
+        let (unestimatable, assumed_max_output_tokens) = match budget {
+            Some(budget) => (&budget.unestimatable, budget.assumed_max_output_tokens),
+            None => (&reject, DEFAULT_ASSUMED_MAX_OUTPUT_TOKENS),
         };
-        self.backend
+        let cost_window = policy.is_some_and(|policy| {
+            policy
+                .windows
+                .iter()
+                .any(|window| window.metric == WindowMetric::Cost && window.counts(requested_model))
+        });
+        let new_estimate_usd = if budget.is_some() || cost_window {
+            let claim = AdmissionClaim {
+                caller,
+                provider: member,
+                member,
+                model,
+                requested_model,
+                body_hash: "",
+                estimated_input_tokens: ticket.estimated_input_tokens,
+                max_output_tokens: ticket.max_output_tokens,
+            };
+            Some(self.estimate_usd(&claim, unestimatable, assumed_max_output_tokens)?)
+        } else {
+            None
+        };
+        let budget_usd_per_day = budget.map(|budget| to_micro_usd(budget.usd_per_day));
+        // Grow (or shrink) the cost-window holds before the slot moves;
+        // a refusal here leaves every hold and the slot untouched, so
+        // the ladder skips this member with the reservation standing.
+        let mut windows_repriced = false;
+        if cost_window
+            && let Some(new_estimate) = new_estimate_usd
+            && ticket.estimated_usd != Some(new_estimate)
+        {
+            let repriced: Vec<WindowDemand> = ticket
+                .window_demands
+                .iter()
+                .map(|demand| {
+                    let mut demand = demand.clone();
+                    if demand.metric == WindowMetric::Cost {
+                        demand.reserved = u64::try_from(new_estimate).unwrap_or(0);
+                    }
+                    demand
+                })
+                .collect();
+            self.backend.rekey_windows(lease, &repriced).await?;
+            windows_repriced = true;
+        }
+        // The backend's day re-pricing only tracks the legacy daily
+        // budget; a cost-window-only key has no day reservation to move
+        // (its windows already moved above).
+        let day_estimate_usd = if budget.is_some() {
+            new_estimate_usd
+        } else {
+            None
+        };
+        let result = self
+            .backend
             .rekey(
                 lease,
                 member,
                 model,
                 member_cap,
                 model_cap,
-                new_estimate_usd,
+                day_estimate_usd,
                 budget_usd_per_day,
             )
-            .await
+            .await;
+        if result.is_err()
+            && windows_repriced
+            && let Err(restore_error) = self
+                .backend
+                .rekey_windows(lease, &ticket.window_demands)
+                .await
+        {
+            tracing::warn!(
+                lease = lease.as_str(),
+                error = %restore_error,
+                "failover rekey: restoring the previous budget-window holds after the slot move failed also failed"
+            );
+        }
+        result
     }
 }
 
@@ -906,10 +992,6 @@ mod tests {
             self.inner.settle(lease, settlement);
         }
 
-        #[expect(
-            clippy::too_many_arguments,
-            reason = "mirrors the backend rekey signature it delegates to"
-        )]
         async fn rekey(
             &self,
             lease: &LeaseId,
@@ -1582,6 +1664,328 @@ mod tests {
                 cost: None,
             },
         );
+    }
+
+    #[tokio::test]
+    async fn rekey_repricing_reads_the_policy_clock_not_the_wall_clock() {
+        // The reservation is made on the policy clock's day (2026-01-01),
+        // which is not the wall clock's day: the re-pricing must move the
+        // reservation on that day, or the third request fits a budget the
+        // moved lease has already spent.
+        let (_now, clock) = ticking(at("2026-01-01T12:00:00Z"));
+        let admission = PolicyAdmission::new(
+            HashMap::from([("key".to_owned(), budgeted("0.011"))]),
+            HashMap::from([
+                (("a".to_owned(), "m".to_owned()), pricing("0", "0.000001")),
+                (("b".to_owned(), "m".to_owned()), pricing("0", "0.00001")),
+            ]),
+            HashMap::new(),
+        )
+        .with_clock(move || clock());
+        let first = admission
+            .reserve(&claim("key", "a", "m", 0, Some(1000)))
+            .await
+            .expect("first fits");
+        let second = admission
+            .reserve(&claim("key", "a", "m", 0, Some(1000)))
+            .await
+            .expect("second fits");
+        admission
+            .rekey(&first, "b", "m")
+            .await
+            .expect("the pricier estimate fits on the policy clock's day");
+        let refused = admission
+            .reserve(&claim("key", "a", "m", 0, Some(1000)))
+            .await;
+        assert!(
+            matches!(refused, Err(EngineError::BudgetExhausted { .. })),
+            "the moved reservation must count on the reservation's day: {refused:?}"
+        );
+        admission.settle(&first, &failed());
+        admission.settle(&second, &failed());
+    }
+
+    #[tokio::test]
+    async fn rekey_to_a_pricier_member_grows_the_cost_window_hold() {
+        // A cost-window-only key (no legacy budget block): a's estimate is
+        // 0.01 USD, b's is 0.10 USD, against a 0.15 USD day window.
+        let admission = PolicyAdmission::new(
+            HashMap::from([(
+                "key".to_owned(),
+                KeyPolicy {
+                    windows: vec![window(
+                        LimitWindow::Day,
+                        WindowMetric::Cost,
+                        micro_usd("0.15"),
+                    )],
+                    ..KeyPolicy::default()
+                },
+            )]),
+            HashMap::from([
+                (("a".to_owned(), "m".to_owned()), pricing("0", "0.000001")),
+                (("b".to_owned(), "m".to_owned()), pricing("0", "0.00001")),
+            ]),
+            HashMap::new(),
+        );
+        let first = admission
+            .reserve(&claim("key", "a", "m", 0, Some(10_000)))
+            .await
+            .expect("a's estimate fits the window");
+        admission
+            .rekey(&first, "b", "m")
+            .await
+            .expect("b's grown hold fits the window");
+
+        // A b-priced probe (6000 tokens = 0.06 USD) no longer fits beside
+        // the grown 0.10 USD hold: 0.10 + 0.06 > 0.15.
+        let probe = admission
+            .reserve(&claim("key", "b", "m", 0, Some(6_000)))
+            .await;
+        assert!(
+            matches!(probe, Err(EngineError::BudgetExhausted { .. })),
+            "the grown cost-window hold must count: {probe:?}"
+        );
+
+        // Settlement releases the grown hold, not the original estimate.
+        admission.settle(&first, &failed());
+        let probe = admission
+            .reserve(&claim("key", "b", "m", 0, Some(6_000)))
+            .await
+            .expect("settlement released the grown hold");
+        admission.settle(&probe, &failed());
+    }
+
+    #[tokio::test]
+    async fn rekey_past_the_cost_window_cap_is_refused_and_holds_nothing_new() {
+        let admission = PolicyAdmission::new(
+            HashMap::from([(
+                "key".to_owned(),
+                KeyPolicy {
+                    windows: vec![window(
+                        LimitWindow::Day,
+                        WindowMetric::Cost,
+                        micro_usd("0.05"),
+                    )],
+                    ..KeyPolicy::default()
+                },
+            )]),
+            HashMap::from([
+                (("a".to_owned(), "m".to_owned()), pricing("0", "0.000001")),
+                (("b".to_owned(), "m".to_owned()), pricing("0", "0.00001")),
+            ]),
+            HashMap::new(),
+        );
+        let first = admission
+            .reserve(&claim("key", "a", "m", 0, Some(10_000)))
+            .await
+            .expect("a's 0.01 USD estimate fits the 0.05 USD window");
+        let refused = admission
+            .rekey(&first, "b", "m")
+            .await
+            .expect_err("b's 0.10 USD estimate exceeds the window");
+        assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+
+        // Nothing moved: a b-priced probe of 0.04 USD still fits exactly
+        // beside a's untouched 0.01 USD hold.
+        let probe = admission
+            .reserve(&claim("key", "b", "m", 0, Some(4_000)))
+            .await
+            .expect("the refused rekey left the original hold standing");
+        admission.settle(&probe, &failed());
+        admission.settle(&first, &failed());
+    }
+
+    #[tokio::test]
+    async fn rekey_to_an_unpriced_member_is_refused_under_the_default_policy() {
+        // A cost-window-only key has no budget block, so the default
+        // unestimatable policy (reject) applies on failover too: the
+        // pricier fallback must not settle at zero against the window.
+        let admission = PolicyAdmission::new(
+            HashMap::from([(
+                "key".to_owned(),
+                KeyPolicy {
+                    windows: vec![window(LimitWindow::Day, WindowMetric::Cost, micro_usd("1"))],
+                    ..KeyPolicy::default()
+                },
+            )]),
+            HashMap::from([(("a".to_owned(), "m".to_owned()), pricing("0", "0.000001"))]),
+            HashMap::new(),
+        );
+        let ticket = admission
+            .reserve(&claim("key", "a", "m", 0, Some(10_000)))
+            .await
+            .expect("a's estimate fits");
+        let refused = admission
+            .rekey(&ticket, "b", "m")
+            .await
+            .expect_err("an unpriced failover cannot be estimated");
+        assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+        admission.settle(&ticket, &failed());
+    }
+
+    #[tokio::test]
+    async fn rekey_to_an_unpriced_member_serves_under_a_reserve_usd_policy() {
+        // The reserve-fixed-amount spelling of the unestimatable policy:
+        // the failover hold becomes that fixed amount (0.02 USD) against
+        // the cost window, instead of the first member's 0.01 USD estimate.
+        let policy = KeyPolicy {
+            budget: Some(KeyBudgetConfig {
+                usd_per_day: "10".parse().expect("decimal"),
+                unestimatable: UnestimatableCostPolicy::ReserveUsd {
+                    usd: "0.02".parse().expect("decimal"),
+                },
+                assumed_max_output_tokens: 10_000,
+            }),
+            windows: vec![window(
+                LimitWindow::Day,
+                WindowMetric::Cost,
+                micro_usd("0.025"),
+            )],
+            ..KeyPolicy::default()
+        };
+        let admission = PolicyAdmission::new(
+            HashMap::from([("key".to_owned(), policy)]),
+            HashMap::from([(("a".to_owned(), "m".to_owned()), pricing("0", "0.000001"))]),
+            HashMap::new(),
+        );
+        let ticket = admission
+            .reserve(&claim("key", "a", "m", 0, Some(10_000)))
+            .await
+            .expect("a's estimate fits");
+        admission
+            .rekey(&ticket, "b", "m")
+            .await
+            .expect("the reserve-usd policy prices the failover");
+
+        // The cost-window hold is now the fixed 0.02 USD: a further
+        // 0.006 USD probe would take it past the 0.025 USD window.
+        let probe = admission
+            .reserve(&claim("key", "a", "m", 0, Some(6_000)))
+            .await;
+        assert!(
+            matches!(probe, Err(EngineError::BudgetExhausted { .. })),
+            "the failover hold must be the reserve-usd amount: {probe:?}"
+        );
+        admission.settle(&ticket, &failed());
+        admission
+            .reserve(&claim("key", "a", "m", 0, Some(6_000)))
+            .await
+            .expect("settlement released the failover hold");
+    }
+
+    #[tokio::test]
+    async fn rekey_rechecks_the_model_allowlist_against_the_failover_target() {
+        let claim_fast = AdmissionClaim {
+            caller: "key",
+            provider: "fast",
+            member: "a",
+            model: "claude-sonnet-4-6",
+            requested_model: "fast",
+            body_hash: "h",
+            estimated_input_tokens: 0,
+            max_output_tokens: None,
+        };
+        let pricing_map = || {
+            HashMap::from([
+                (
+                    ("a".to_owned(), "claude-sonnet-4-6".to_owned()),
+                    pricing("0", "0.001"),
+                ),
+                (("b".to_owned(), "gpt-5".to_owned()), pricing("0", "0.001")),
+                (
+                    ("b".to_owned(), "claude-sonnet-4-6".to_owned()),
+                    pricing("0", "0.001"),
+                ),
+            ])
+        };
+        let admission = PolicyAdmission::new(
+            HashMap::from([(
+                "key".to_owned(),
+                KeyPolicy {
+                    allow_models: vec!["claude-*".to_owned()],
+                    ..KeyPolicy::default()
+                },
+            )]),
+            pricing_map(),
+            HashMap::new(),
+        );
+        let ticket = admission
+            .reserve(&claim_fast)
+            .await
+            .expect("the first member's upstream model is allowed");
+        let refused = admission
+            .rekey(&ticket, "b", "gpt-5")
+            .await
+            .expect_err("the failover target is outside the allowlist");
+        assert!(
+            matches!(refused, EngineError::Forbidden(_)),
+            "expected Forbidden, got {refused:?}"
+        );
+        assert_eq!(refused.status_code(), 403);
+        admission
+            .rekey(&ticket, "b", "claude-sonnet-4-6")
+            .await
+            .expect("an allowed failover target still serves");
+        admission.settle(&ticket, &failed());
+
+        let both = PolicyAdmission::new(
+            HashMap::from([(
+                "key".to_owned(),
+                KeyPolicy {
+                    allow_models: vec!["claude-*".to_owned(), "gpt-*".to_owned()],
+                    ..KeyPolicy::default()
+                },
+            )]),
+            pricing_map(),
+            HashMap::new(),
+        );
+        let ticket = both.reserve(&claim_fast).await.expect("reserve");
+        both.rekey(&ticket, "b", "gpt-5")
+            .await
+            .expect("a key allowing both models fails over to either");
+        both.settle(&ticket, &failed());
+    }
+
+    #[tokio::test]
+    async fn a_backend_without_window_repricing_fails_the_failover_closed() {
+        // RecordingBackend delegates admit/settle/rekey to the in-memory
+        // backend but does not override the window re-pricing method, so
+        // the trait default must refuse rather than under-reserve.
+        let backend = Arc::new(RecordingBackend::default());
+        let admission = PolicyAdmission::over_backend(
+            HashMap::from([(
+                "key".to_owned(),
+                KeyPolicy {
+                    windows: vec![window(LimitWindow::Day, WindowMetric::Cost, micro_usd("1"))],
+                    ..KeyPolicy::default()
+                },
+            )]),
+            HashMap::from([
+                (("a".to_owned(), "m".to_owned()), pricing("0", "0.000001")),
+                (("b".to_owned(), "m".to_owned()), pricing("0", "0.00001")),
+            ]),
+            HashMap::new(),
+            Arc::clone(&backend) as Arc<dyn AdmissionBackend>,
+        );
+        let ticket = admission
+            .reserve(&claim("key", "a", "m", 0, Some(10_000)))
+            .await
+            .expect("a's estimate fits");
+        let refused = admission
+            .rekey(&ticket, "b", "m")
+            .await
+            .expect_err("the default re-pricing must fail closed");
+        assert!(
+            matches!(refused, EngineError::Internal(_)),
+            "expected Internal, got {refused:?}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains("cannot re-price budget-window holds on failover"),
+            "got {refused}"
+        );
+        admission.settle(&ticket, &failed());
     }
 
     #[tokio::test]
