@@ -93,8 +93,13 @@ impl ProxyClient {
         })
     }
 
-    /// Override the per-chunk idle read timeout for streaming responses;
-    /// the default is [`DEFAULT_STREAM_IDLE_TIMEOUT`].
+    /// Override the per-chunk idle read timeout; the default is
+    /// [`DEFAULT_STREAM_IDLE_TIMEOUT`]. It bounds the gap between chunks
+    /// of a streaming response, the gap between chunks of a non-streaming
+    /// success body (`send` / `send_raw`), and, as the shorter of the
+    /// idle/headers pair, each chunk wait of an error-body read. It does
+    /// not bound a whole body: the response-body cap bounds its size and
+    /// the headers deadline bounds the whole error-body read.
     pub fn with_stream_idle_timeout(mut self, idle: Duration) -> Self {
         self.stream_idle_timeout = idle;
         self
@@ -102,8 +107,12 @@ impl ProxyClient {
 
     /// Override the time-to-first-byte deadline for upstream requests; the
     /// default is the `first_byte` phase of
-    /// [`llm_proxy_core::UpstreamTimeoutsConfig::default()`]. Does not cap
-    /// the body.
+    /// [`llm_proxy_core::UpstreamTimeoutsConfig::default()`]. It bounds
+    /// waiting for response headers, the whole read of an error body
+    /// however many chunks it arrives in, and, as the shorter of the
+    /// idle/headers pair, each error-body chunk wait. It does not cap a
+    /// success body by size (see `with_max_response_body_bytes`) or bound
+    /// a streaming body in total.
     pub fn with_upstream_headers_timeout(mut self, deadline: Duration) -> Self {
         self.upstream_headers_timeout = deadline;
         self
