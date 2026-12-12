@@ -547,7 +547,10 @@ impl StreamShares {
     }
 
     /// A fresh registry recording at most `max_bytes` of conservatively
-    /// estimated event size per share before the share exhausts.
+    /// estimated event size per share before the share exhausts. A zero
+    /// cap disables stream sharing entirely: no share is registered or
+    /// joined, nothing is recorded, and every acquirer leads its own
+    /// request.
     #[must_use]
     pub fn with_max_shared_stream_bytes(max_bytes: usize) -> Self {
         Self {
@@ -560,7 +563,8 @@ impl StreamShares {
     pub(crate) fn acquire(self: &Arc<Self>, key: &CacheKey<'_>) -> StreamAcquire {
         let identity = CacheIdentity::from_key(key);
         let mut shares = self.shares.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(share) = shares.get(&identity)
+        if self.max_bytes != 0
+            && let Some(share) = shares.get(&identity)
             && !share.exhausted()
         {
             return StreamAcquire::Join(Arc::clone(share));
@@ -573,12 +577,19 @@ impl StreamShares {
         let (tx, _rx) = watch::channel(None);
         let (commit, _commit_rx) = watch::channel(None);
         let share = Arc::new(StreamShare {
-            events: Mutex::new(ShareState::default()),
+            events: Mutex::new(ShareState {
+                exhausted: self.max_bytes == 0,
+                ..ShareState::default()
+            }),
             max_bytes: self.max_bytes,
             commit,
             tx,
         });
-        shares.insert(identity.clone(), Arc::clone(&share));
+        // A zero cap registers nothing: the lead above is unjoinable, so
+        // concurrent identical requests each run their own upstream call.
+        if self.max_bytes != 0 {
+            shares.insert(identity.clone(), Arc::clone(&share));
+        }
         StreamAcquire::Lead(StreamLead {
             registry: Arc::clone(self),
             identity,
@@ -1168,5 +1179,24 @@ mod tests {
             matches!(shares.acquire(&key), StreamAcquire::Join(_)),
             "an under-cap share is still joined"
         );
+    }
+    #[test]
+    fn a_zero_cap_share_is_never_joined() {
+        let shares = Arc::new(StreamShares::with_max_shared_stream_bytes(0));
+        let request = plain_request();
+        let key = cache_key("hash", &request);
+        let StreamAcquire::Lead(lead) = shares.acquire(&key) else {
+            panic!("first acquirer leads");
+        };
+        let share = lead.share();
+        assert!(
+            matches!(shares.acquire(&key), StreamAcquire::Lead(_)),
+            "a zero cap disables sharing even before the leader's first event"
+        );
+        share.record(&CoreEvent::TextDelta {
+            index: 0,
+            text: "0123456789".to_owned(),
+        });
+        assert!(share.collected().is_empty(), "a zero cap records nothing");
     }
 }

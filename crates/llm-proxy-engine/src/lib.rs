@@ -560,6 +560,8 @@ impl EngineBuilder {
     /// late joiner runs its own request instead of replaying it, while
     /// a joiner that already joined keeps the events recorded up to
     /// the leader's terminal. The leader's own stream is unaffected.
+    /// A zero cap disables stream sharing entirely: no share is taken
+    /// or joined and every request runs its own upstream call.
     #[must_use]
     pub fn max_shared_stream_bytes(mut self, bytes: usize) -> Self {
         self.max_shared_stream_bytes = Some(bytes);

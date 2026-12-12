@@ -4453,7 +4453,30 @@ async fn replay_next(mut state: StreamReplay) -> Option<(CoreEvent, StreamReplay
                 ),
             });
         }
-        // The leader ran to a clean terminal: the joiner's idempotency claim
+        if outcome.is_ok()
+            && share.exhausted()
+            && !events.iter().any(|event| {
+                matches!(
+                    event,
+                    CoreEvent::Error { .. } | CoreEvent::MessageStop { .. }
+                )
+            })
+        {
+            // The share exhausted mid-stream: the recorded prefix has no
+            // terminal. Close the replay with a truncation error and a
+            // synthetic terminal (the failure records on the replay's
+            // row) instead of a clean-looking truncated completion.
+            events.push(CoreEvent::Error {
+                error: llm_proxy_protocol::core::CoreStreamError::new(
+                    CoreStreamErrorKind::Upstream,
+                    "shared upstream stream ended before the response completed".to_owned(),
+                ),
+            });
+            events.push(CoreEvent::MessageStop {
+                stop_reason: StopReason::EndTurn,
+                stop_sequence: None,
+            });
+        } // The leader ran to a clean terminal: the joiner's idempotency claim
         // stores the very events this replay hands its caller, so a matching
         // retry replays them (a failed leader leaves the claim to drop,
         // releasing the key — failures are not stored). The leader has

@@ -3564,11 +3564,15 @@ async fn without_passthrough_auth_presented_credentials_do_not_change_sharing() 
     );
 }
 
-fn build_stream_cap_engine(endpoint: String, max_shared_stream_bytes: Option<usize>) -> Engine {
+fn build_stream_cap_engine(
+    endpoint: String,
+    max_shared_stream_bytes: Option<usize>,
+    bus: Arc<RecordingBus>,
+) -> Engine {
     let registry = ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
     let mut builder = EngineBuilder::new(test_config())
         .providers(Arc::new(registry))
-        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>);
+        .event_bus(bus as Arc<dyn EventBus>);
     if let Some(cap) = max_shared_stream_bytes {
         builder = builder.max_shared_stream_bytes(cap);
     }
@@ -3641,7 +3645,7 @@ async fn a_late_joiner_of_an_over_cap_stream_runs_its_own_request() {
     // the first five 10-byte deltas fit; the share exhausts well before
     // the tenth delta the test waits for.
     let (endpoint, calls) = spawn_gated_stream_upstream(12, Duration::from_millis(600)).await;
-    let engine = build_stream_cap_engine(endpoint, Some(512));
+    let engine = build_stream_cap_engine(endpoint, Some(512), Arc::new(RecordingBus::new()));
 
     let leader = engine
         .execute_stream(engine_request(true, "cap prompt", "caller-a", None))
@@ -3686,7 +3690,7 @@ async fn a_late_joiner_of_an_over_cap_stream_runs_its_own_request() {
 #[tokio::test]
 async fn a_joiner_of_an_under_cap_stream_still_replays_the_share() {
     let (endpoint, calls) = spawn_gated_stream_upstream(12, Duration::from_millis(600)).await;
-    let engine = build_stream_cap_engine(endpoint, None);
+    let engine = build_stream_cap_engine(endpoint, None, Arc::new(RecordingBus::new()));
 
     let leader = engine
         .execute_stream(engine_request(true, "roomy prompt", "caller-a", None))
@@ -3834,4 +3838,147 @@ async fn a_mixed_pool_scopes_sharing_by_credential_whichever_member_serves() {
             );
         }
     }
+}
+
+/// A counting SSE upstream like [`spawn_gated_stream_upstream`] but with a
+/// delay before every text delta, so a joiner can provably arrive after
+/// the leader's first deltas yet before a small share cap exhausts.
+async fn spawn_text_delayed_stream_upstream(
+    text_count: usize,
+    text_delay: Duration,
+    stop_delay: Duration,
+) -> (String, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/{*path}",
+        axum::routing::post(move || {
+            let calls = Arc::clone(&counted);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut chunks: Vec<(bytes::Bytes, Duration)> = vec![(
+                    bytes::Bytes::from_static(
+                        b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-6\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":0}}}\n\n",
+                    ),
+                    Duration::ZERO,
+                )];
+                for _ in 0..text_count {
+                    chunks.push((
+                        bytes::Bytes::from_static(
+                            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"0123456789\"}}\n\n",
+                        ),
+                        text_delay,
+                    ));
+                }
+                chunks.push((
+                    bytes::Bytes::from_static(
+                        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                    stop_delay,
+                ));
+                let body_stream = futures::stream::iter(chunks)
+                    .then(|(chunk, delay)| async move {
+                        tokio::time::sleep(delay).await;
+                        Ok::<_, std::convert::Infallible>(chunk)
+                    });
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(body_stream),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    (spawn_upstream(app).await, calls)
+}
+
+#[tokio::test]
+async fn a_zero_shared_stream_cap_disables_stream_sharing() {
+    let (endpoint, calls) = spawn_gated_stream_upstream(12, Duration::from_millis(600)).await;
+    let engine = build_stream_cap_engine(endpoint, Some(0), Arc::new(RecordingBus::new()));
+
+    let leader = engine.execute_stream(engine_request(true, "no-share prompt", "caller-a", None));
+    let joiner = engine.execute_stream(engine_request(true, "no-share prompt", "caller-a", None));
+    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let leader_events = collect_stream(leader.expect("leader streams")).await;
+    let joiner_events = collect_stream(joiner.expect("joiner streams separately")).await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "with a zero cap every request runs its own upstream call"
+    );
+    assert_eq!(count_text_deltas(&leader_events), 12);
+    assert_eq!(count_text_deltas(&joiner_events), 12);
+}
+
+#[tokio::test]
+async fn a_joiner_of_an_exhausted_share_gets_a_truncation_error_and_a_failed_row() {
+    let (endpoint, calls) = spawn_text_delayed_stream_upstream(
+        12,
+        Duration::from_millis(60),
+        Duration::from_millis(300),
+    )
+    .await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_stream_cap_engine(endpoint, Some(512), Arc::clone(&bus));
+
+    let leader = engine
+        .execute_stream(engine_request(true, "exhaust prompt", "caller-a", None))
+        .await
+        .expect("leader commits");
+    let mut leader_events = leader.head;
+    let mut leader_tail = leader.tail;
+    while count_text_deltas(&leader_events) < 2 {
+        let event = leader_tail.next().await.expect("leader delta arrives");
+        leader_events.push(event);
+    }
+
+    let joiner = engine
+        .execute_stream(
+            engine_request(true, "exhaust prompt", "caller-a", None)
+                .with_request_id("req-exhausted-joiner"),
+        )
+        .await
+        .expect("joiner joins before the cap exhausts");
+
+    while let Some(event) = leader_tail.next().await {
+        leader_events.push(event);
+    }
+    let joiner_events = collect_stream(joiner).await;
+
+    assert_eq!(
+        count_text_deltas(&leader_events),
+        12,
+        "the leader is unaffected"
+    );
+    let joiner_texts = count_text_deltas(&joiner_events);
+    assert!(
+        joiner_texts < 12,
+        "the joiner replay stops at the cap, got {joiner_texts} deltas: {joiner_events:?}"
+    );
+    assert!(
+        joiner_events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::Error { .. })),
+        "the truncated replay closes with an in-band error: {joiner_events:?}"
+    );
+    assert!(
+        matches!(joiner_events.last(), Some(CoreEvent::MessageStop { .. })),
+        "the truncated replay ends with a synthetic terminal: {joiner_events:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the joiner shared the leader's call"
+    );
+    assert_eq!(
+        failed_rows(&bus)
+            .iter()
+            .filter(|request_id| *request_id == "req-exhausted-joiner")
+            .count(),
+        1,
+        "the exhausted replay records a failed row for the joiner, not a completed copy"
+    );
 }
