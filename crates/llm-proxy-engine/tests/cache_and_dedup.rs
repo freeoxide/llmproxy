@@ -4103,11 +4103,39 @@ async fn streaming_idempotent_replay_survives_a_zero_or_exhausted_share_cap() {
             .execute_stream(request())
             .await
             .expect("leader streams");
-        let leader_events = collect_stream(leader).await;
+        // For the 512 cap, prove the share is exhausted before the retry:
+        // poll the leader to ten deltas (start 69 + 10 x 74 estimated
+        // bytes = 809 > 512), then a same-prompt probe must lead its own
+        // upstream call instead of joining the exhausted share.
+        let expected_calls = if cap == 0 { 1 } else { 2 };
+        let leader_events = if cap == 0 {
+            collect_stream(leader).await
+        } else {
+            let mut events = leader.head;
+            let mut tail = leader.tail;
+            while count_text_deltas(&events) < 10 {
+                let event = tail.next().await.expect("leader delta arrives");
+                events.push(event);
+            }
+            let probe = engine
+                .execute_stream(engine_request(true, "idem stream prompt", "caller-a", None))
+                .await
+                .expect("probe leads its own stream past the exhausted share");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                2,
+                "cap={cap}: the probe ran its own upstream call, proving the share was exhausted"
+            );
+            let _ = collect_stream(probe).await;
+            while let Some(event) = tail.next().await {
+                events.push(event);
+            }
+            events
+        };
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            1,
-            "cap={cap}: leader ran once"
+            expected_calls,
+            "cap={cap}: leader (and, at the 512 cap, the exhaustion probe) ran"
         );
 
         let retry = engine
@@ -4121,7 +4149,7 @@ async fn streaming_idempotent_replay_survives_a_zero_or_exhausted_share_cap() {
         );
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            1,
+            expected_calls,
             "cap={cap}: the retry did not re-execute upstream"
         );
     }
