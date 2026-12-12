@@ -1226,6 +1226,83 @@ async fn usage_events_append_to_the_shared_table() {
     );
 }
 
+/// Two concurrent `close` calls wait for the same drain: while the
+/// writer is blocked on the usage table, neither caller may return,
+/// because the queue is not yet flushed. The second caller used to
+/// find the done receiver already taken by the first and return at
+/// once, while events were still only in the channel.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn concurrent_close_calls_wait_for_the_same_drain_on_postgres() {
+    let store = store().await;
+    let bus = Arc::new(PostgresEventBus::new(store.clone()));
+    let marker = format!(
+        "req-concurrent-close-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+
+    // Hold the usage table so the writer cannot land its batch: any
+    // close returning now would be returning before the drain.
+    let url = test_url().expect("LLM_PROXY_TEST_POSTGRES must be set");
+    let mut holder = raw_client(&url).await;
+    let held = holder.transaction().await.expect("holder transaction");
+    held.execute("LOCK TABLE usage_events IN SHARE ROW EXCLUSIVE MODE", &[])
+        .await
+        .expect("lock the usage table");
+
+    let event = |index: usize| {
+        ProxyEvent::RequestReceived(RequestReceived {
+            request_id: format!("{marker}-{index}"),
+            timestamp: OffsetDateTime::now_utc(),
+            caller: marker.clone(),
+            provider: "p".to_owned(),
+            route_kind: "messages".to_owned(),
+            client_protocol: "anthropic".to_owned(),
+            model: ModelRef {
+                requested: "m".to_owned(),
+                upstream: None,
+            },
+            streaming: false,
+            body_hash: "abc".to_owned(),
+            session_id: None,
+        })
+    };
+    for index in 0..20 {
+        bus.emit(&event(index));
+    }
+
+    let observer = raw_client(&url).await;
+    let first = {
+        let closing = Arc::clone(&bus);
+        tokio::task::spawn_blocking(move || closing.close())
+    };
+    wait_for_blocked(&observer, 1).await;
+    let second = {
+        let closing = Arc::clone(&bus);
+        tokio::task::spawn_blocking(move || closing.close())
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !first.is_finished(),
+        "the first concurrent close returned before the queue drained"
+    );
+    assert!(
+        !second.is_finished(),
+        "the second concurrent close returned before the queue drained"
+    );
+
+    held.commit().await.expect("release the usage table");
+    finishes("first close", first).await;
+    finishes("second close", second).await;
+    assert_eq!(
+        store
+            .count_usage_events_where("caller", &marker)
+            .await
+            .expect("count the flushed events"),
+        20,
+        "both closes returned only after every queued event landed"
+    );
+}
 /// Per-member output prices in USD per token, for the rekey-repricing
 /// mirror of the in-process backend (fix 05-7).
 fn reprice_pricing(a_output: &str, b_output: &str) -> HashMap<(String, String), ModelPricing> {

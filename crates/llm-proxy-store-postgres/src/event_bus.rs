@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use llm_proxy_storage::{EventBus, ProxyEvent};
 use tokio::sync::mpsc;
@@ -20,12 +20,13 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// payload per row. `emit` never blocks — a full channel drops the event
 /// and counts it in [`PostgresEventBus::dropped_events`]. `close` drops
 /// the sender, waits (bounded by [`CLOSE_TIMEOUT`]) for the writer to
-/// drain what is queued, and is harmless to call again. Open inside a
-/// tokio runtime.
+/// drain what is queued, and is idempotent: concurrent and repeated
+/// calls all wait for the same completion. Open inside a tokio
+/// runtime.
 #[derive(Debug)]
 pub struct PostgresEventBus {
     tx: std::sync::Mutex<Option<mpsc::Sender<ProxyEvent>>>,
-    writer_done: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    writer_done: Arc<DoneSignal>,
     dropped: Arc<AtomicU64>,
 }
 
@@ -42,20 +43,16 @@ impl PostgresEventBus {
     pub fn with_capacity(store: crate::PostgresStore, capacity: usize) -> Self {
         let (tx, rx) = mpsc::channel(capacity.max(1));
         let dropped = Arc::new(AtomicU64::new(0));
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer_done = Arc::new(DoneSignal::new());
+        let done_signal = Arc::clone(&writer_done);
         let writer_dropped = Arc::clone(&dropped);
         tokio::spawn(async move {
             writer_task(store, rx, writer_dropped).await;
-            if let Err(error) = done_tx.send(()) {
-                tracing::debug!(
-                    %error,
-                    "usage-table writer finished after its close receiver went away"
-                );
-            }
+            done_signal.mark_done();
         });
         Self {
             tx: std::sync::Mutex::new(Some(tx)),
-            writer_done: std::sync::Mutex::new(Some(done_rx)),
+            writer_done,
             dropped,
         }
     }
@@ -68,6 +65,64 @@ impl PostgresEventBus {
     }
 }
 
+/// The writer's completion, shared by every `close` caller: the first
+/// caller cannot consume it on the others' behalf, so a concurrent or
+/// repeated `close` waits for the same drain instead of returning
+/// while the writer is still flushing. A plain mutex and condvar,
+/// because `close` is a synchronous, bounded wait (callers wrap it in
+/// `spawn_blocking`); no receiver is taken out from under a racer.
+#[derive(Debug)]
+struct DoneSignal {
+    done: std::sync::Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+impl DoneSignal {
+    fn new() -> Self {
+        Self {
+            done: std::sync::Mutex::new(false),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    fn mark_done(&self) {
+        let mut done = match self.done.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *done = true;
+        self.ready.notify_all();
+    }
+
+    /// Waits up to `timeout` for completion; `true` when the writer
+    /// finished. Every waiter wakes on the same `mark_done`.
+    fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut done = match self.done.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if *done {
+                return true;
+            }
+            let Some(deadline) = deadline else {
+                return *done;
+            };
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return *done;
+            };
+            if remaining.is_zero() {
+                return *done;
+            }
+            let (guard, _timed_out) = match self.ready.wait_timeout(done, remaining) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            done = guard;
+        }
+    }
+}
 async fn writer_task(
     store: crate::PostgresStore,
     mut rx: mpsc::Receiver<ProxyEvent>,
@@ -185,9 +240,11 @@ impl EventBus for PostgresEventBus {
 
     fn close(&self) {
         // Take and drop the sender so the writer drains the queued
-        // events and exits, then wait (bounded) for its done signal.
-        // Taking the receiver out first makes a second close a no-op.
-        // The guards drop before the wait, so neither lock is held
+        // events and exits, then wait (bounded) for the shared done
+        // signal. Nothing is taken out of the signal, so a concurrent
+        // or repeated close waits for the same completion instead of
+        // returning while the first caller is still flushing. The
+        // sender guard drops before the wait, so no lock is held
         // across it. Callers wrap close in spawn_blocking: it may block
         // the calling thread for up to CLOSE_TIMEOUT.
         let sender = match self.tx.lock() {
@@ -195,28 +252,12 @@ impl EventBus for PostgresEventBus {
             Err(poisoned) => poisoned.into_inner().take(),
         };
         drop(sender);
-        let receiver = match self.writer_done.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        };
-        let Some(receiver) = receiver else {
-            return;
-        };
-        match receiver.recv_timeout(CLOSE_TIMEOUT) {
-            Ok(()) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                tracing::warn!(
-                    timeout = ?CLOSE_TIMEOUT,
-                    dropped = self.dropped_events(),
-                    "usage-table writer did not drain within the close timeout; queued events may be lost"
-                );
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                tracing::warn!(
-                    dropped = self.dropped_events(),
-                    "usage-table writer exited without signalling completion during close"
-                );
-            }
+        if !self.writer_done.wait(CLOSE_TIMEOUT) {
+            tracing::warn!(
+                timeout = ?CLOSE_TIMEOUT,
+                dropped = self.dropped_events(),
+                "usage-table writer did not drain within the close timeout; queued events may be lost"
+            );
         }
     }
 }
@@ -251,5 +292,37 @@ mod tests {
         assert_eq!(uncounted_batch_events(3, 3), 0);
         assert_eq!(uncounted_batch_events(3, 4), 0);
         assert_eq!(uncounted_batch_events(0, 0), 0);
+    }
+
+    /// Every waiter on the shared completion signal observes the same
+    /// drain: none returns before it is marked, all return after it,
+    /// and a wait begun after completion returns at once. This is the
+    /// signal `close` waits on, so concurrent closers cannot race
+    /// ahead of the flush.
+    #[test]
+    fn concurrent_waiters_all_observe_the_same_completion() {
+        let signal = Arc::new(DoneSignal::new());
+        assert!(
+            !signal.wait(Duration::from_millis(10)),
+            "an unmarked completion times out instead of reporting done"
+        );
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let signal = Arc::clone(&signal);
+                std::thread::spawn(move || signal.wait(Duration::from_secs(5)))
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(50));
+        signal.mark_done();
+        for waiter in waiters {
+            assert!(
+                waiter.join().expect("waiter thread"),
+                "every concurrent waiter observes the completion"
+            );
+        }
+        assert!(
+            signal.wait(Duration::from_millis(10)),
+            "a wait after completion returns at once"
+        );
     }
 }
