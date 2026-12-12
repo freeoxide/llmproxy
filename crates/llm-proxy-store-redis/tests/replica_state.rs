@@ -3653,3 +3653,65 @@ async fn settlement_releases_never_drive_counters_below_zero() {
     );
     assert_eq!(server.get(slot_key).as_deref(), Some("0"), "slot clamped");
 }
+
+/// R6: reading an expired cooldown must not delete a fresh one another
+/// replica wrote after the read. The reader is paused deterministically
+/// just before its delete lands; the fresh cooldown is written inside
+/// the pause, and must still stand after the reader resumes.
+#[tokio::test]
+async fn reading_an_expired_cooldown_deletes_no_fresh_one() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "cd-race")
+        .await
+        .expect("connect");
+    let reader = RedisCooldowns::new(store.clone());
+    let writer = RedisCooldowns::new(store);
+    let now = OffsetDateTime::now_utc();
+    reader
+        .cooldown_provider(
+            "m",
+            now - Duration::from_secs(5),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    assert_eq!(
+        server.get("cd-race:cd:p:m").as_deref(),
+        Some(unix_ms_of(now - Duration::from_secs(5)).to_string()).as_deref(),
+        "the stored cooldown is already expired (and not yet lazily deleted)"
+    );
+
+    // Pause the reader at its delete (a DEL on the old code, the
+    // conditional-delete script on the fixed one), write a fresh
+    // cooldown inside the pause, then let the delete land.
+    let pause = server.pause_next(&["DEL", "EVAL"], ":cd:p:m");
+    let reader_task = {
+        let reader = RedisCooldowns::new(
+            RedisStore::connect(&server.url(), "cd-race")
+                .await
+                .expect("connect"),
+        );
+        tokio::spawn(async move { reader.provider_available("m", now).await })
+    };
+    let waiter = pause.clone();
+    let triggered = tokio::task::spawn_blocking(move || waiter.wait_triggered())
+        .await
+        .expect("join the pause waiter");
+    assert!(triggered, "the reader reached its delete");
+    writer
+        .cooldown_provider(
+            "m",
+            now + Duration::from_secs(60),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    pause.release();
+    let _read_available = reader_task.await.expect("reader task");
+    assert!(
+        !writer.provider_available("m", now).await,
+        "the fresh cooldown written during the reader's delete must still stand"
+    );
+    assert!(
+        server.get("cd-race:cd:p:m").is_some(),
+        "the fresh cooldown key was not deleted by the expired read"
+    );
+}

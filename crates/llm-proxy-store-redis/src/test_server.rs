@@ -55,6 +55,59 @@ struct Db {
     gate: Mutex<()>,
     /// The faults a test armed, in the order they fire.
     drops: Mutex<Vec<Dropped>>,
+    /// Pauses a test armed to interleave deterministically.
+    pauses: Mutex<Vec<ArmedPause>>,
+}
+
+/// A one-shot pause armed with [`TestRedis::pause_next`]: when the
+/// next matching command arrives, its connection thread signals the
+/// handle and waits until [`PauseHandle::release`] before handling
+/// the command, so a test can run another operation in between.
+pub struct PauseHandle {
+    triggered: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl Clone for PauseHandle {
+    fn clone(&self) -> Self {
+        Self {
+            triggered: Arc::clone(&self.triggered),
+            release: Arc::clone(&self.release),
+        }
+    }
+}
+
+impl std::fmt::Debug for PauseHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PauseHandle").finish_non_exhaustive()
+    }
+}
+
+impl PauseHandle {
+    /// Blocks (call from `spawn_blocking`) until the paused command
+    /// arrives; false if none arrives within ten seconds.
+    pub fn wait_triggered(&self) -> bool {
+        let receiver = self
+            .triggered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        receiver.recv_timeout(Duration::from_secs(10)).is_ok()
+    }
+
+    /// Lets the paused command proceed.
+    pub fn release(&self) {
+        let (lock, notified) = &*self.release;
+        let mut done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done = true;
+        notified.notify_all();
+    }
+}
+
+struct ArmedPause {
+    commands: Vec<String>,
+    key_suffix: String,
+    signal: std::sync::mpsc::Sender<()>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
 /// Close the connection instead of answering the `nth` `command` whose key
@@ -146,6 +199,35 @@ impl TestRedis {
             });
     }
 
+    /// Pause the connection thread that next sends one of `commands`
+    /// whose key ends with `key_suffix`, before that command is
+    /// handled: the returned handle signals when the pause lands and
+    /// [`PauseHandle::release`] lets the command proceed. This
+    /// interleaves two operations deterministically at exactly the
+    /// command the test names (command names may differ between
+    /// implementations of the same step, so several may be named).
+    pub fn pause_next(&self, commands: &[&str], key_suffix: &str) -> PauseHandle {
+        let (signal, triggered) = std::sync::mpsc::channel();
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        self.db
+            .pauses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(ArmedPause {
+                commands: commands
+                    .iter()
+                    .map(|name| name.to_ascii_uppercase())
+                    .collect(),
+                key_suffix: key_suffix.to_owned(),
+                signal,
+                release: Arc::clone(&release),
+            });
+        PauseHandle {
+            triggered: Arc::new(Mutex::new(triggered)),
+            release,
+        }
+    }
+
     /// Number of entries in a stream (XLEN equivalent).
     #[must_use]
     pub fn stream_len(&self, key: &str) -> usize {
@@ -228,6 +310,42 @@ impl TestRedis {
     }
 }
 
+/// Pauses this connection before handling `args` when a test armed a
+/// matching pause, signalling the test and waiting for its release.
+fn pause_if_armed(db: &Arc<Db>, args: &[String]) {
+    let armed = {
+        let mut pauses = db
+            .pauses
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let position = pauses.iter().position(|pause| {
+            args.first().is_some_and(|name| {
+                pause
+                    .commands
+                    .iter()
+                    .any(|c| c == &name.to_ascii_uppercase())
+            }) && keys_of(args)
+                .iter()
+                .any(|key| key.ends_with(pause.key_suffix.as_str()))
+        });
+        position.map(|at| pauses.swap_remove(at))
+    };
+    let Some(pause) = armed else {
+        return;
+    };
+    if pause.signal.send(()).is_err() {
+        // The test dropped its handle; the release below still lets
+        // this command proceed when its flag is set by release().
+    }
+    let (lock, notified) = &*pause.release;
+    let mut done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while !*done {
+        done = notified
+            .wait(done)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
 fn serve_connection(stream: TcpStream, db: &Arc<Db>) {
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(clone) => clone,
@@ -252,6 +370,7 @@ fn serve_connection(stream: TcpStream, db: &Arc<Db>) {
                 log.push(name.to_ascii_uppercase());
             }
         }
+        pause_if_armed(db, &args);
         if drops(db, &args) {
             return;
         }
@@ -870,12 +989,40 @@ fn handle_eval_incr_clamped_expire(db: &Arc<Db>, rest: &[String]) -> String {
     integer(next)
 }
 
+/// The conditional expired-cooldown delete, natively: drop both keys
+/// only when the stored reset is still at or before now. `rest` is
+/// script, count, reset key, reason key, now unix-ms.
+fn handle_eval_delete_expired_cooldown(db: &Arc<Db>, rest: &[String]) -> String {
+    let (Some(key), Some(why_key), Some(now)) = (rest.get(2), rest.get(3), rest.get(4)) else {
+        return error("EVAL needs two keys and one argument");
+    };
+    let Ok(now) = now.parse::<i64>() else {
+        return error("EVAL arguments are not numbers");
+    };
+    let mut map = db
+        .strings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let expired = live(&map, key)
+        .and_then(|value| value.parse::<i64>().ok())
+        .is_some_and(|current| current <= now);
+    if !expired {
+        return integer(0);
+    }
+    map.remove(key);
+    map.remove(why_key);
+    integer(1)
+}
+
 fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(script), Some(numkeys)) = (rest.first(), rest.get(1)) else {
         return error("EVAL needs a script and the number of keys");
     };
     if script == crate::cooldowns::SET_IF_GREATER && numkeys == "2" {
         return handle_eval_set_if_greater(db, rest);
+    }
+    if script == crate::cooldowns::DELETE_EXPIRED_COOLDOWN && numkeys == "2" {
+        return handle_eval_delete_expired_cooldown(db, rest);
     }
     if script == crate::INCR_AND_EXPIRE && numkeys == "1" {
         return handle_eval_incr_and_expire(db, rest);
