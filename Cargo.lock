@@ -2710,6 +2710,7 @@ dependencies = [
  "axum",
  "bytes",
  "futures",
+ "h2",
  "llm-proxy-adapters",
  "llm-proxy-api",
  "llm-proxy-core",

@@ -439,6 +439,13 @@ mod tests {
             .unwrap()
     }
 
+    // The synthetic HTTP/2 requests below (Version::HTTP_2 + absolute URI,
+    // no Host header) mirror h2's server-side conversion: hyper 1.x serves
+    // HTTP/2 through h2 0.4, whose server translation copies the
+    // :authority pseudo-header into req.uri() and sets Version::HTTP_2
+    // without synthesizing a Host header. The h2c prior-knowledge test
+    // below proves that conversion through the real server; the synthetic
+    // shape stays for cases a live connection cannot easily express.
     fn post_http2(uri: &str) -> Request<Body> {
         Request::builder()
             .method("POST")
@@ -454,6 +461,66 @@ mod tests {
                 .to_string(),
             ))
             .unwrap()
+    }
+
+    /// One real h2c prior-knowledge exchange against a served router:
+    /// connects to `addr` over TCP and sends `GET uri` as HTTP/2, so the
+    /// authority under test travels as the `:authority` pseudo-header.
+    async fn h2c_get_status(addr: std::net::SocketAddr, uri: &str) -> StatusCode {
+        let uri = uri.to_owned();
+        let exchange = async move {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (sender, connection) = h2::client::handshake(stream).await.unwrap();
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    eprintln!("h2 client connection ended: {error}");
+                }
+            });
+            let mut sender = sender.ready().await.unwrap();
+            let request = Request::builder()
+                .method("GET")
+                .uri(uri.as_str())
+                .body(())
+                .unwrap();
+            let (response, _stream) = sender.send_request(request, true).unwrap();
+            response.await.unwrap().status()
+        };
+        tokio::time::timeout(Duration::from_secs(10), exchange)
+            .await
+            .expect("the h2c exchange completes within 10s")
+    }
+
+    /// End to end over a real connection: `axum::serve` (hyper's auto
+    /// server) sniffs the h2 prior-knowledge preface, h2 puts the
+    /// `:authority` into the request URI, and the guard judges it -- a
+    /// loopback authority reaches `/version`, a rebound one is refused.
+    #[tokio::test]
+    async fn h2c_prior_knowledge_requests_are_judged_by_their_authority() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state(None, AuthConfig::default()));
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                eprintln!("host-guard test server stopped: {error}");
+            }
+        });
+
+        let admitted = h2c_get_status(addr, &format!("http://{addr}/version")).await;
+        assert_eq!(
+            admitted,
+            StatusCode::OK,
+            "an h2c request whose :authority names this listener must be admitted"
+        );
+        let refused = h2c_get_status(
+            addr,
+            &format!("http://rebind.attacker.example:{}/version", addr.port()),
+        )
+        .await;
+        assert_eq!(
+            refused,
+            StatusCode::FORBIDDEN,
+            "an h2c request whose :authority is a rebound name must be refused"
+        );
     }
 
     /// Under HTTP/2 the authority travels as `:authority`, which axum
