@@ -372,29 +372,24 @@ prefix = "llm-proxy"
     }
 
     /// The stream key the Redis usage bus writes to is the store-prefixed
-    /// `{prefix}:usage`: the argument passed here is empty so the bus derives
-    /// it from the store's `[replica] prefix`. Two deployments sharing one
-    /// Redis must never write into one unprefixed `usage` stream.
+    /// `{prefix}:usage`: with the argument `redis_replica` passes (empty)
+    /// the bus derives it from the store prefix, so two deployments
+    /// sharing one Redis never write into one unprefixed stream. With the
+    /// literal `"usage"` argument this fails (`"usage"`), which is what
+    /// the pre-fix call site passed.
     #[cfg(feature = "store-redis")]
-    #[test]
-    fn the_redis_usage_stream_argument_lets_the_bus_apply_the_prefix() {
-        let argument = redis_usage_stream_key_arg();
-        assert!(
-            argument.is_empty(),
-            "an empty stream-key argument is what makes RedisEventBus derive \
-             `{{prefix}}:usage`; a literal would bypass the [replica] prefix"
-        );
-        // The derivation the bus applies to an empty argument, per prefix:
-        // distinct deployments land in distinct streams.
-        let derived = |prefix: &str| {
-            if argument.is_empty() {
-                format!("{prefix}:usage")
-            } else {
-                argument.to_owned()
-            }
-        };
-        assert_eq!(derived("tenant-a"), "tenant-a:usage");
-        assert_eq!(derived("tenant-b"), "tenant-b:usage");
-        assert_ne!(derived("tenant-a"), derived("tenant-b"));
+    #[tokio::test]
+    async fn the_redis_usage_bus_derives_the_prefixed_stream_key() {
+        let server =
+            llm_proxy_store_redis::test_server::TestRedis::start().expect("bind the test Redis");
+        for prefix in ["tenant-a", "tenant-b"] {
+            let store = llm_proxy_store_redis::RedisStore::connect(&server.url(), prefix)
+                .await
+                .expect("connect the test store");
+            let bus =
+                llm_proxy_store_redis::RedisEventBus::new(store, redis_usage_stream_key_arg());
+            let expected = format!("{prefix}:usage");
+            assert_eq!(bus.stream_key(), expected.as_str());
+        }
     }
 }
