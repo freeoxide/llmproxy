@@ -3219,3 +3219,87 @@ async fn single_flight_registries_drain_after_every_kind_of_end() {
         "the mid-stream failure releases its share"
     );
 }
+
+/// A guard that rewrites every request text to a caller-controlled
+/// replacement, so a test can change the rewrite between requests that
+/// carry the identical raw body.
+#[derive(Debug)]
+struct RewriteGuard {
+    replacement: Arc<std::sync::Mutex<String>>,
+}
+
+#[async_trait]
+impl Guard for RewriteGuard {
+    async fn transform_request(&self, request: &mut CoreRequest) -> Result<(), EngineError> {
+        let replacement = self.replacement.lock().expect("replacement lock").clone();
+        for message in &mut request.messages {
+            for content in &mut message.content {
+                if let CoreContent::Text { text, .. } = content {
+                    *text = replacement.clone();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_changed_guard_rewrite_of_the_same_raw_body_misses_the_cache() {
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let replacement = Arc::new(std::sync::Mutex::new("rewrite-a".to_owned()));
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .guard(Arc::new(RewriteGuard {
+            replacement: Arc::clone(&replacement),
+        }))
+        .cache(Arc::new(MemoryCache::new(Duration::from_secs(60), 16)))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+
+    // One raw body (same prompt, same raw-body digest) under rewrite-a:
+    // stored, then hit.
+    engine
+        .execute(engine_request(false, "same raw prompt", "caller-a", None))
+        .await
+        .expect("first request runs");
+    engine
+        .execute(engine_request(false, "same raw prompt", "caller-a", None))
+        .await
+        .expect("second request hits under the same rewrite");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "the same rewrite of the same raw body is a cache hit"
+    );
+
+    // The guard's rule changes what it produces from that identical raw
+    // body: the entry stored under the old rewrite must not answer.
+    *replacement.lock().expect("replacement lock") = "rewrite-b".to_owned();
+    engine
+        .execute(engine_request(false, "same raw prompt", "caller-a", None))
+        .await
+        .expect("changed rewrite runs its own upstream call");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "a different post-guard request must miss the entry stored under the old rewrite"
+    );
+
+    // Two raw bodies that differ only outside the core (different raw
+    // digests, same core, same rewrite) stay distinct entries.
+    let other_raw = engine_request(false, "same raw prompt", "caller-a", None)
+        .with_body_hash("a-different-raw-body".to_owned());
+    engine
+        .execute(other_raw)
+        .await
+        .expect("other raw body runs");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        3,
+        "the raw digest is part of the effective key, not the post-guard core alone"
+    );
+}

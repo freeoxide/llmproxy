@@ -1368,6 +1368,53 @@ const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 /// silently truncated map keys.
 const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
 
+/// The identity one request may share cached, joined and replayed
+/// responses under: the caller its cache / single-flight / stream-share /
+/// idempotency / semantic keys are scoped by, the effective body digest
+/// those keys use, and whether sharing is allowed at all. Computed once
+/// per request attempt and threaded to every key-construction site in
+/// both pipelines; the ledger always keeps the real caller and the raw
+/// body digest, neither of which this replaces.
+#[derive(Debug, Clone)]
+struct SharingIdentity {
+    caller: String,
+    body_hash: String,
+    sharing_allowed: bool,
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Computes the sharing identity for `req` under `inner`'s guards: with
+/// no guard configured the raw body digest is the effective digest and
+/// nothing changes; with at least one request guard, the effective
+/// digest is SHA-256(raw body_hash || SHA-256(canonical JSON of the
+/// post-guard core)) in hex, so two raw bodies differing only in fields
+/// the core does not carry stay distinct while a changed guard rewrite
+/// of the same raw body keys differently.
+fn sharing_identity(inner: &EngineInner, req: &EngineRequest) -> SharingIdentity {
+    let body_hash = if inner.guards.is_empty() || req.body_hash.is_empty() {
+        req.body_hash.clone()
+    } else {
+        use sha2::{Digest as _, Sha256};
+        let canonical = serde_json::to_vec(&req.core).unwrap_or_default();
+        let core_digest = Sha256::digest(&canonical);
+        let mut hasher = Sha256::new();
+        hasher.update(req.body_hash.as_bytes());
+        hasher.update(core_digest);
+        hex_lower(&hasher.finalize())
+    };
+    SharingIdentity {
+        caller: req.caller.clone(),
+        body_hash,
+        sharing_allowed: true,
+    }
+}
 /// Slot 4's outcome for one request.
 enum IdempotencyStep {
     /// The opt-in is off or the request carried no key: nothing to do.
@@ -1386,7 +1433,11 @@ enum IdempotencyStep {
 fn idempotency_step(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
+    sharing: &SharingIdentity,
 ) -> Result<IdempotencyStep, EngineError> {
+    if !sharing.sharing_allowed {
+        return Ok(IdempotencyStep::Ignored);
+    }
     let Some(store) = &inner.idempotency else {
         return Ok(IdempotencyStep::Ignored);
     };
@@ -1401,11 +1452,15 @@ fn idempotency_step(
             "Idempotency-Key is longer than {MAX_IDEMPOTENCY_KEY_LEN} characters"
         )));
     }
-    // The match carries the provider route: body bytes alone do not say
-    // which provider served them, so a key reused across routes must not
-    // replay the first route's response under the second's name.
-    let matched = IdemMatch::new(&req.provider_name, req.route_kind, &req.body_hash);
-    match store.claim(&req.caller, key, &matched) {
+    // The match carries the provider route and the sharing (effective)
+    // digest: body bytes alone do not say which provider served them,
+    // so a key reused across routes must not replay the first route's
+    // response under the second's name, and a changed guard rewrite of
+    // the same raw body is a different effective request. Because the
+    // effective digest digests the raw body hash in, a re-sent identical
+    // body under the same guards still matches.
+    let matched = IdemMatch::new(&req.provider_name, req.route_kind, &sharing.body_hash);
+    match store.claim(&sharing.caller, key, &matched) {
         IdempotencyAcquire::Claim(claim) => Ok(IdempotencyStep::Claimed(claim)),
         IdempotencyAcquire::InFlight => Err(EngineError::IdempotencyInFlight),
         IdempotencyAcquire::Replay(outcome) => Ok(IdempotencyStep::Replay(outcome)),
@@ -1498,7 +1553,8 @@ async fn run_once_attempt(
 
     // Slot 4: claim the idempotency key — before the cache, single-flight
     // and budget checks (plan 06 step 3).
-    let idempotency = idempotency_step(inner, req)?;
+    let sharing = sharing_identity(inner, req);
+    let idempotency = idempotency_step(inner, req, &sharing)?;
     if let IdempotencyStep::Replay(outcome) = &idempotency {
         // A stored outcome answers immediately — unless the first request
         // ran in the other mode, whose outcome this mode cannot render.
@@ -1523,19 +1579,20 @@ async fn run_once_attempt(
     // 06 step 4). Only complete non-streaming responses are served from the
     // cache.
     let cache_key = CacheKey {
-        caller: &req.caller,
+        caller: &sharing.caller,
         provider: &req.provider_name,
         route_kind: req.route_kind,
         model: &first_model,
         request: &req.core,
-        body_hash: &req.body_hash,
+        body_hash: &sharing.body_hash,
         streaming: false,
     };
-    if let Some(entry) = inner
-        .cache
-        .lookup(&cache_key)
-        .await
-        .map_err(|error| EngineError::Internal(format!("cache lookup: {error}")))?
+    if sharing.sharing_allowed
+        && let Some(entry) = inner
+            .cache
+            .lookup(&cache_key)
+            .await
+            .map_err(|error| EngineError::Internal(format!("cache lookup: {error}")))?
         && entry.events.is_empty()
     {
         tracing::debug!(
@@ -1566,7 +1623,7 @@ async fn run_once_attempt(
     // digest there is no safe identity, so identical requests cannot be
     // merged.
     let mut lead = None;
-    if !req.body_hash.is_empty() {
+    if sharing.sharing_allowed && !req.body_hash.is_empty() {
         match inner.singleflight.acquire(&cache_key) {
             FlightAcquire::Join(follower) => {
                 // Identical request from this caller already in flight:
@@ -1642,7 +1699,17 @@ async fn run_once_attempt(
     // below, which settle explicitly.
     let mut settle_guard = UnsettledLeaseGuard::new(Arc::clone(&inner.admission), &ticket);
 
-    match run_ladder_once(inner, req, plan, order, &ticket, &cache_key).await {
+    match run_ladder_once(
+        inner,
+        req,
+        plan,
+        order,
+        &ticket,
+        &cache_key,
+        sharing.sharing_allowed,
+    )
+    .await
+    {
         Ok(response) => {
             // run_ladder_once settled on success (slot 13) before
             // returning; dropping here must not settle twice.
@@ -1682,6 +1749,10 @@ async fn run_once_attempt(
               classification, cooldowns and the deadline read as a unit; \
               splitting the arms would scatter the ladder state they mutate"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one ladder run: the reserved request, its plan and order, the ticket and the sharing key it stores under"
+)]
 async fn run_ladder_once(
     inner: &Arc<EngineInner>,
     req: &EngineRequest,
@@ -1689,6 +1760,7 @@ async fn run_ladder_once(
     order: Vec<usize>,
     ticket: &AdmissionTicket,
     cache_key: &CacheKey<'_>,
+    sharing_allowed: bool,
 ) -> Result<EngineResponse, LadderFailure> {
     let mut ladder = Ladder {
         session_id: session_id_of(req),
@@ -1960,7 +2032,9 @@ async fn run_ladder_once(
                 response: core_resp.clone(),
                 events: Vec::new(),
             };
-            inner.cache.store(cache_key, &entry).await;
+            if sharing_allowed {
+                inner.cache.store(cache_key, &entry).await;
+            }
 
             pin_served(
                 inner,
@@ -2168,7 +2242,8 @@ async fn execute_stream_attempt(
 
     // Slot 4: claim the idempotency key (plan 06 step 3), before
     // single-flight and budget checks.
-    let idempotency = match idempotency_step(&inner, &req) {
+    let sharing = sharing_identity(&inner, &req);
+    let idempotency = match idempotency_step(&inner, &req, &sharing) {
         Ok(step) => step,
         Err(error) => {
             emit_response_failed(
@@ -2209,14 +2284,14 @@ async fn execute_stream_attempt(
 
     // Slot 5: join or lead per-caller stream single-flight (plan 06 step 2).
     let mut stream_lead = None;
-    if !req.body_hash.is_empty() {
+    if sharing.sharing_allowed && !req.body_hash.is_empty() {
         let stream_key = CacheKey {
-            caller: &req.caller,
+            caller: &sharing.caller,
             provider: &req.provider_name,
             route_kind: req.route_kind,
             model: &first_model,
             request: &req.core,
-            body_hash: &req.body_hash,
+            body_hash: &sharing.body_hash,
             streaming: true,
         };
         match inner.stream_shares.acquire(&stream_key) {
