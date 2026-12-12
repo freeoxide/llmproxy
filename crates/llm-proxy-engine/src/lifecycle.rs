@@ -1478,8 +1478,6 @@ fn sharing_identity(
     }
 }
 
-/// Whether the plan's first member forwards the client's own credential
-/// (the same flag credential picking reads per attempt).
 /// Whether any candidate in the plan forwards the client's own
 /// credential. Decided over the whole plan, not the first configured
 /// candidate: candidate order is settled later (cooldowns, strategy,
