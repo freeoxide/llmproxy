@@ -883,6 +883,29 @@ enum UndoStep {
     },
 }
 
+/// Pops the park step an earlier-day rekey just took back off
+/// today's counter by hand, verifying it is the step that was
+/// pushed for that park (same key, same amount): anything else (or
+/// nothing) means the log no longer matches the counters a later
+/// drain must undo, so it is logged and put back where it was.
+fn pop_day_park_step(undo: &mut Vec<UndoStep>, resv: &str, grow: i64) {
+    match undo.pop() {
+        Some(UndoStep::DecrClamped {
+            key: popped_key,
+            amount: popped_amount,
+        }) if popped_key == resv && popped_amount == grow => {}
+        other => {
+            tracing::warn!(
+                "day reservation park undo step missing or out of order; \
+                 the undo log may no longer match the counters it must undo"
+            );
+            if let Some(step) = other {
+                undo.push(step);
+            }
+        }
+    }
+}
+
 /// Seconds a window's counters are kept: the bucket's length, then the
 /// same grace day counters get for late settlements.
 fn window_ttl(bucket: WindowBucket) -> i64 {
@@ -1796,7 +1819,7 @@ impl RedisAdmissionBackend {
                 // the growth's undo step goes with it, the park already
                 // undone by the clamped decrement itself.
                 let _: i64 = decr_clamped(conn, &resv, grow).await?;
-                let _ = undo.pop();
+                pop_day_park_step(undo, &resv, grow);
                 return self.move_day_reservation(conn, record, new, undo).await;
             }
             // The increment above is the move: the lease's own day is
