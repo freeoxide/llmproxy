@@ -24,7 +24,7 @@ use llm_proxy_core::{
 };
 use llm_proxy_engine::{
     Admission, AdmissionBackend, AdmissionClaim, AdmissionOutcome, CooldownReason, Cooldowns,
-    EngineError, KeyPolicy, LimitWindow, Settlement, WindowRule,
+    EngineError, KeyPolicy, LeaseId, LimitWindow, Settlement, WindowDemand, WindowRule,
 };
 use llm_proxy_protocol::core::ModelRef;
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived};
@@ -915,6 +915,308 @@ async fn expired_cooldowns_delete_conditionally_on_the_real_server() {
             .is_some_and(|value| value.parse::<i64>().is_ok()),
         "the stored reset is numeric again, got {stored:?}"
     );
+}
+fn rw_live_demand(metric: WindowMetric, max: u64, reserved: u64) -> WindowDemand {
+    WindowDemand {
+        window: LimitWindow::Week,
+        scope: Arc::from(""),
+        metric,
+        max,
+        reserved,
+    }
+}
+
+async fn live_counter_key(
+    raw: &mut redis::aio::ConnectionManager,
+    prefix: &str,
+    caller: &str,
+    suffix: &str,
+) -> Option<String> {
+    use redis::AsyncCommands;
+    let keys: Vec<String> = raw
+        .keys(format!("{prefix}:ad:win:{caller}:*"))
+        .await
+        .expect("scan window counters");
+    for key in keys {
+        if key.ends_with(suffix) {
+            return Some(key);
+        }
+    }
+    None
+}
+
+async fn live_counter_value(
+    raw: &mut redis::aio::ConnectionManager,
+    prefix: &str,
+    caller: &str,
+    suffix: &str,
+) -> Option<String> {
+    use redis::AsyncCommands;
+    let key = live_counter_key(raw, prefix, caller, suffix).await?;
+    raw.get(&key).await.expect("read window counter")
+}
+
+async fn live_rw_settle_failed(backend: &RedisAdmissionBackend, lease: &LeaseId) {
+    backend
+        .settle_async(
+            lease,
+            &Settlement {
+                now: OffsetDateTime::now_utc(),
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle");
+}
+
+fn live_rw_keys(caller: &str) -> HashMap<String, KeyPolicy> {
+    HashMap::from([(
+        caller.to_owned(),
+        KeyPolicy {
+            windows: vec![
+                WindowRule::new(LimitWindow::Week, WindowMetric::Tokens, 100_000, Vec::new()),
+                WindowRule::new(LimitWindow::Week, WindowMetric::Cost, 2_500_000, Vec::new()),
+            ],
+            ..KeyPolicy::default()
+        },
+    )])
+}
+
+/// Follow-up R Step 1 live, shared by both servers: growth within the
+/// caps moves the tokens and cost holds, and settlement releases the
+/// new amounts.
+async fn live_rekey_windows_growth(store: RedisStore, url: &str, prefix: &str) {
+    let caller = fresh_caller("rwlive");
+    let admission = replica_admission(
+        live_rw_keys(&caller),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    );
+    let ticket = admission
+        .reserve(&claim(&caller))
+        .await
+        .expect("reserve on the real server");
+    let lease = ticket.lease.clone().expect("a lease");
+    let mut raw = conn_of_url(url).await;
+    assert_eq!(
+        live_counter_value(&mut raw, prefix, &caller, ":tok")
+            .await
+            .as_deref(),
+        Some("1000")
+    );
+    assert_eq!(
+        live_counter_value(&mut raw, prefix, &caller, ":resv")
+            .await
+            .as_deref(),
+        Some("1000000")
+    );
+
+    let backend = RedisAdmissionBackend::new(store);
+    backend
+        .rekey_windows(
+            &lease,
+            &[
+                rw_live_demand(WindowMetric::Tokens, 100_000, 1_600),
+                rw_live_demand(WindowMetric::Cost, 2_500_000, 1_600_000),
+            ],
+        )
+        .await
+        .expect("growth within both caps succeeds on the real server");
+    assert_eq!(
+        live_counter_value(&mut raw, prefix, &caller, ":tok")
+            .await
+            .as_deref(),
+        Some("1600")
+    );
+    assert_eq!(
+        live_counter_value(&mut raw, prefix, &caller, ":resv")
+            .await
+            .as_deref(),
+        Some("1600000")
+    );
+
+    live_rw_settle_failed(&backend, &lease).await;
+    assert!(matches!(
+        live_counter_value(&mut raw, prefix, &caller, ":tok")
+            .await
+            .as_deref(),
+        None | Some("0")
+    ));
+    assert!(matches!(
+        live_counter_value(&mut raw, prefix, &caller, ":resv")
+            .await
+            .as_deref(),
+        None | Some("0")
+    ));
+}
+
+/// Follow-up R Step 1 live, shared by both servers: an overflowing
+/// multi-window move moves nothing, shrink/restore succeed, and a
+/// wrong-typed counter aborts before any mutation with the record
+/// intact.
+async fn live_rekey_windows_refusals(store: RedisStore, url: &str, prefix: &str) {
+    live_rekey_windows_overflow(store.clone(), url, prefix).await;
+    live_rekey_windows_shrink_and_wrongtype(store, url, prefix).await;
+}
+
+async fn live_rekey_windows_overflow(store: RedisStore, url: &str, prefix: &str) {
+    let backend = RedisAdmissionBackend::new(store.clone());
+    let mut raw = conn_of_url(url).await;
+
+    let caller = fresh_caller("rwrefuse");
+    let admission = replica_admission(
+        live_rw_keys(&caller),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    );
+    let ticket = admission
+        .reserve(&claim(&caller))
+        .await
+        .expect("reserve for the refusal scenario");
+    let lease = ticket.lease.clone().expect("a lease");
+    let refused = backend
+        .rekey_windows(
+            &lease,
+            &[
+                rw_live_demand(WindowMetric::Tokens, 100_000, 5_000),
+                rw_live_demand(WindowMetric::Cost, 2_500_000, 3_000_000),
+            ],
+        )
+        .await
+        .expect_err("the cost overflow refuses the whole move");
+    assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+    assert_eq!(
+        live_counter_value(&mut raw, prefix, &caller, ":tok")
+            .await
+            .as_deref(),
+        Some("1000"),
+        "tokens unmoved after the refusal"
+    );
+    assert_eq!(
+        live_counter_value(&mut raw, prefix, &caller, ":resv")
+            .await
+            .as_deref(),
+        Some("1000000"),
+        "cost unmoved after the refusal"
+    );
+    live_rw_settle_failed(&backend, &lease).await;
+}
+
+/// Shrink/restore and wrong-type scenarios of the live re-price checks.
+async fn live_rekey_windows_shrink_and_wrongtype(store: RedisStore, url: &str, prefix: &str) {
+    use redis::AsyncCommands;
+    let backend = RedisAdmissionBackend::new(store.clone());
+    let mut raw = conn_of_url(url).await;
+
+    let caller = fresh_caller("rwshrink");
+    let admission = replica_admission(
+        live_rw_keys(&caller),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    );
+    let ticket = admission
+        .reserve(&claim(&caller))
+        .await
+        .expect("reserve for the shrink scenario");
+    let lease = ticket.lease.clone().expect("a lease");
+    backend
+        .rekey_windows(
+            &lease,
+            &[rw_live_demand(WindowMetric::Cost, 2_500_000, 400_000)],
+        )
+        .await
+        .expect("a shrink succeeds on the real server");
+    assert_eq!(
+        live_counter_value(&mut raw, prefix, &caller, ":resv")
+            .await
+            .as_deref(),
+        Some("400000")
+    );
+    backend
+        .rekey_windows(
+            &lease,
+            &[rw_live_demand(WindowMetric::Cost, 2_500_000, 1_000_000)],
+        )
+        .await
+        .expect("restoring the original amount succeeds on the real server");
+    assert_eq!(
+        live_counter_value(&mut raw, prefix, &caller, ":resv")
+            .await
+            .as_deref(),
+        Some("1000000")
+    );
+    live_rw_settle_failed(&backend, &lease).await;
+
+    let caller = fresh_caller("rwwrong");
+    let admission = replica_admission(live_rw_keys(&caller), pricing(), HashMap::new(), store);
+    let ticket = admission
+        .reserve(&claim(&caller))
+        .await
+        .expect("reserve for the wrong-type scenario");
+    let lease = ticket.lease.clone().expect("a lease");
+    let cost_key = live_counter_key(&mut raw, prefix, &caller, ":resv")
+        .await
+        .expect("the cost counter key");
+    let lease_key = format!("{prefix}:lease:{}", lease.as_str());
+    let record_before: Option<String> = raw.get(&lease_key).await.expect("read record");
+    let _: i64 = raw.del(&cost_key).await.expect("clear the counter");
+    let _: usize = raw.hset(&cost_key, "seed", "1").await.expect("seed a hash");
+    let error = backend
+        .rekey_windows(
+            &lease,
+            &[
+                rw_live_demand(WindowMetric::Tokens, 100_000, 1_600),
+                rw_live_demand(WindowMetric::Cost, 2_500_000, 1_600_000),
+            ],
+        )
+        .await
+        .expect_err("a wrong-typed counter aborts the move");
+    assert!(
+        matches!(error, EngineError::Internal(_)) && error.to_string().contains(&cost_key),
+        "the error names the offending key, got {error:?}"
+    );
+    assert_eq!(
+        live_counter_value(&mut raw, prefix, &caller, ":tok")
+            .await
+            .as_deref(),
+        Some("1000"),
+        "tokens unmoved after the abort"
+    );
+    let record_after: Option<String> = raw.get(&lease_key).await.expect("read record");
+    assert_eq!(record_after, record_before, "the record is untouched");
+    let _: i64 = raw.del(&cost_key).await.expect("remove the seed");
+    live_rw_settle_failed(&backend, &lease).await;
+}
+
+/// Follow-up R Step 1 on the real single-node server.
+#[tokio::test]
+#[ignore = "needs a live Redis; set LLM_PROXY_TEST_REDIS"]
+async fn rekey_windows_on_the_real_server() {
+    let url = live_url().expect("LLM_PROXY_TEST_REDIS must be set");
+    let store = store().await;
+    live_rekey_windows_growth(store.clone(), &url, "livesrv").await;
+    live_rekey_windows_refusals(store, &url, "livesrv").await;
+}
+
+/// Follow-up R Step 1 on the real cluster: the tagged prefix puts
+/// every key the script declares in the one slot, so the same
+/// scenarios pass with no CROSSSLOT.
+#[tokio::test]
+#[ignore = "needs a live Redis cluster; set LLM_PROXY_TEST_REDIS_CLUSTER"]
+async fn rekey_windows_on_the_real_cluster() {
+    let Some(url) = cluster_url() else {
+        return;
+    };
+    let store = RedisStore::connect(&url, "{llm-proxy-test}")
+        .await
+        .expect("a tagged prefix connects on the cluster");
+    live_rekey_windows_growth(store.clone(), &url, "{llm-proxy-test}").await;
+    live_rekey_windows_refusals(store, &url, "{llm-proxy-test}").await;
 }
 fn cluster_url() -> Option<String> {
     std::env::var("LLM_PROXY_TEST_REDIS_CLUSTER").ok()

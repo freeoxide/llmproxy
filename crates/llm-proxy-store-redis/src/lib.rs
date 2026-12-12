@@ -573,6 +573,88 @@ end
 return 1
 "#;
 
+/// Re-price a lease's budget-window holds on failover as one atomic
+/// script: claim the lease in KEYS[1] by comparing it with ARGV[1]
+/// (0 when the record changed or is gone), type-check every key the
+/// script will write before touching anything (-1 with the offending
+/// KEYS index when a key has the wrong type), validate every growth
+/// against its cap before moving any hold (2 with the hold index, the
+/// spent counter and the clamped held-minus-old amount when a growth
+/// would overflow), then store ARGV[2] with KEEPTTL and move each
+/// changed hold: HSET the new amount on its listing and adjust the
+/// taken counter by new-old clamped at zero. Per hold, in record
+/// order, KEYS carries the taken counter, its held hash and — for a
+/// cost hold — the bucket's spent counter; ARGV carries the expected
+/// record, the new record, the lease id, the hold count and per hold
+/// old amount, new amount, cap, is-cost flag and taken-counter TTL.
+/// Returns {1, 0, 0, 0} when the holds moved (or needed no move).
+pub(crate) const REKEY_WINDOWS: &str = r#"
+if redis.replicate_commands then redis.replicate_commands() end
+local function type_name(key)
+  local t = redis.call('TYPE', key)
+  if type(t) == 'table' then return t.ok end
+  return t
+end
+local function is_type(key, expected)
+  local name = type_name(key)
+  return name == 'none' or name == expected
+end
+local lease_type = type_name(KEYS[1])
+if lease_type ~= 'none' and lease_type ~= 'string' then return {-1, 1, 0, 0} end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {0, 0, 0, 0} end
+local num_holds = tonumber(ARGV[4]) or 0
+local key_index = 2
+for i = 1, num_holds do
+  local arg_base = 5 + (i - 1) * 5
+  local is_cost = tonumber(ARGV[arg_base + 3]) == 1
+  if not is_type(KEYS[key_index], 'string') then return {-1, key_index, 0, 0} end
+  if not is_type(KEYS[key_index + 1], 'hash') then return {-1, key_index + 1, 0, 0} end
+  if is_cost and not is_type(KEYS[key_index + 2], 'string') then
+    return {-1, key_index + 2, 0, 0}
+  end
+  key_index = key_index + (is_cost and 3 or 2)
+end
+key_index = 2
+for i = 1, num_holds do
+  local arg_base = 5 + (i - 1) * 5
+  local old = tonumber(ARGV[arg_base]) or 0
+  local new = tonumber(ARGV[arg_base + 1]) or 0
+  local max_value = tonumber(ARGV[arg_base + 2]) or 0
+  local is_cost = tonumber(ARGV[arg_base + 3]) == 1
+  if new > old then
+    local held = tonumber(redis.call('GET', KEYS[key_index]) or "0") or 0
+    local adjusted = held - old
+    if adjusted < 0 then adjusted = 0 end
+    local spent = 0
+    local projected = adjusted + new
+    if is_cost then
+      spent = tonumber(redis.call('GET', KEYS[key_index + 2]) or "0") or 0
+      projected = spent + projected
+    end
+    if projected > max_value then return {2, i, spent, adjusted} end
+  end
+  key_index = key_index + (is_cost and 3 or 2)
+end
+key_index = 2
+for i = 1, num_holds do
+  local arg_base = 5 + (i - 1) * 5
+  local old = tonumber(ARGV[arg_base]) or 0
+  local new = tonumber(ARGV[arg_base + 1]) or 0
+  local taken_ttl = ARGV[arg_base + 4]
+  local is_cost = tonumber(ARGV[arg_base + 3]) == 1
+  if new ~= old then
+    local taken = KEYS[key_index]
+    local listed = KEYS[key_index + 1]
+    redis.call('HSET', listed, ARGV[3], ARGV[arg_base + 1])
+    local v = redis.call('INCRBY', taken, new - old)
+    if v < 0 then redis.call('SET', taken, 0, 'KEEPTTL') end
+    redis.call('EXPIRE', taken, taken_ttl)
+  end
+  key_index = key_index + (is_cost and 3 or 2)
+end
+redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+return {1, 0, 0, 0}
+"#;
 fn day_stamp(now: OffsetDateTime) -> String {
     format!(
         "{:04}{:02}{:02}",
@@ -735,6 +817,20 @@ struct WindowSettlePlan {
     taken_ttl: i64,
     charge_ttl: i64,
     mode: i64,
+}
+
+/// One budget-window hold a re-price will move, as planned by
+/// [`RedisAdmissionBackend::build_window_reprice`]: the amounts before
+/// and after, whether its bucket also carries a spent counter, the
+/// taken counter's TTL, its bucket and the repriced demand it matched
+/// (None when no entry matched, keeping the hold's amount).
+struct WindowRepricePlan {
+    old: u64,
+    new: u64,
+    is_cost: bool,
+    taken_ttl: i64,
+    bucket: WindowBucket,
+    entry: Option<WindowDemand>,
 }
 
 /// The Redis-backed [`AdmissionBackend`]: windows, budgets, concurrency
@@ -973,6 +1069,173 @@ impl RedisAdmissionBackend {
             );
         }
         Ok(claimed != 0)
+    }
+
+    /// Builds the REKEY_WINDOWS key list, per-hold plans and arguments
+    /// from the record read: per hold, in record order, the taken
+    /// counter, its held hash and, for a cost hold, the bucket's spent
+    /// counter; each plan's new amount comes from the repriced entry
+    /// matching (window, scope, metric), or keeps the hold's amount.
+    /// The record's holds are updated to the new amounts so the
+    /// serialized new record the script stores carries them.
+    fn build_window_reprice(
+        &self,
+        lease: &LeaseId,
+        raw: &str,
+        record: &mut LeaseRecord,
+        repriced: &[WindowDemand],
+    ) -> Result<(Vec<String>, Vec<WindowRepricePlan>, Vec<String>), EngineError> {
+        let mut keys: Vec<String> = vec![self.lease_key(lease)];
+        let mut plans: Vec<WindowRepricePlan> = Vec::new();
+        for hold in &mut record.windows {
+            let entry = repriced.iter().find(|candidate| {
+                candidate.window == hold.window
+                    && candidate.scope.as_ref() == hold.scope
+                    && candidate.metric == hold.metric
+            });
+            let new_reserved = entry.map_or(hold.reserved, |found| found.reserved);
+            let bucket = hold
+                .window
+                .bucket_containing(hold.bucket_start)
+                .ok_or_else(|| {
+                    EngineError::Internal(format!(
+                        "admission store: window {} bucket starting {} cannot be placed",
+                        hold.window, hold.bucket_start
+                    ))
+                })?;
+            let name = hold.window.to_string();
+            let taken = self.window_key(
+                &record.caller,
+                &name,
+                &hold.scope,
+                hold.bucket_start,
+                held_in(hold.metric),
+            );
+            let is_cost = hold.metric == WindowMetric::Cost;
+            keys.push(taken.clone());
+            keys.push(holds_key(&taken));
+            if is_cost {
+                keys.push(self.window_key(
+                    &record.caller,
+                    &name,
+                    &hold.scope,
+                    hold.bucket_start,
+                    "spent",
+                ));
+            }
+            plans.push(WindowRepricePlan {
+                old: hold.reserved,
+                new: new_reserved,
+                is_cost,
+                taken_ttl: window_ttl(bucket),
+                bucket,
+                entry: entry.cloned(),
+            });
+            hold.reserved = new_reserved;
+        }
+        let new_raw = serde_json::to_string(record).map_err(|error| {
+            EngineError::Internal(format!("serializing admission lease: {error}"))
+        })?;
+        let mut args: Vec<String> = vec![
+            raw.to_owned(),
+            new_raw,
+            lease.as_str().to_owned(),
+            plans.len().to_string(),
+        ];
+        for plan in &plans {
+            args.push(reserved_i64(plan.old).to_string());
+            args.push(reserved_i64(plan.new).to_string());
+            args.push(plan.entry.as_ref().map_or_else(
+                || i64::MAX.to_string(),
+                |found| reserved_i64(found.max).to_string(),
+            ));
+            args.push(i64::from(plan.is_cost).to_string());
+            args.push(plan.taken_ttl.to_string());
+        }
+        Ok((keys, plans, args))
+    }
+
+    /// Maps the REKEY_WINDOWS reply `{code, detail, spent, adjusted}`
+    /// to the outcome: 1 moved, 0 claim lost (Ok only when the lease
+    /// is gone), 2 refused through the matched demand's `exhausted`
+    /// error, -1 a wrong-typed key named from the KEYS list.
+    async fn finish_window_reprice(
+        &self,
+        conn: &mut ConnectionManager,
+        lease: &LeaseId,
+        keys: &[String],
+        plans: &[WindowRepricePlan],
+        reply: &[i64],
+    ) -> Result<(), EngineError> {
+        if reply.len() != 4 {
+            return Err(EngineError::Internal(format!(
+                "admission store: rekey_windows script answered {reply:?}"
+            )));
+        }
+        let (code, detail, spent, adjusted) = (
+            reply.first().copied().unwrap_or(0),
+            reply.get(1).copied().unwrap_or(0),
+            reply.get(2).copied().unwrap_or(0),
+            reply.get(3).copied().unwrap_or(0),
+        );
+        match code {
+            1 => Ok(()),
+            0 => {
+                let record_key = self.lease_key(lease);
+                let gone: Option<String> = conn
+                    .get(&record_key)
+                    .await
+                    .map_err(|error| store_error(&error))?;
+                if gone.is_none() {
+                    tracing::warn!(
+                        lease = lease.as_str(),
+                        "admission rekey_windows for an unknown lease; ignoring"
+                    );
+                    Ok(())
+                } else {
+                    Err(EngineError::Internal(format!(
+                        "admission lease {} changed while it was re-priced; the window re-price was aborted",
+                        lease.as_str()
+                    )))
+                }
+            }
+            2 => {
+                let index = usize::try_from(detail).unwrap_or(0);
+                let plan = index.checked_sub(1).and_then(|at| plans.get(at));
+                let (Some(plan), Some(entry)) = (plan, plan.and_then(|found| found.entry.as_ref()))
+                else {
+                    return Err(EngineError::Internal(format!(
+                        "admission store: rekey_windows script answered {reply:?}"
+                    )));
+                };
+                let load = if plan.is_cost {
+                    WindowLoad::money(spent.max(0), adjusted.max(0))
+                } else {
+                    WindowLoad {
+                        used: u64::try_from(adjusted.max(0)).unwrap_or(0),
+                        reserved: 0,
+                    }
+                };
+                Err(entry.exhausted(
+                    plan.bucket,
+                    OffsetDateTime::now_utc().unix_timestamp(),
+                    load,
+                ))
+            }
+            -1 => {
+                let index = usize::try_from(detail).unwrap_or(0);
+                let key = index
+                    .checked_sub(1)
+                    .and_then(|at| keys.get(at))
+                    .map_or("?", |found| found.as_str());
+                Err(EngineError::Internal(format!(
+                    "admission store: window re-price aborted; key {key} has the wrong type"
+                )))
+            }
+            _ => Err(EngineError::Internal(format!(
+                "admission store: rekey_windows script answered {reply:?}"
+            ))),
+        }
     }
 
     /// Releases every lease whose deadline has passed: the reservation a
@@ -1933,6 +2196,54 @@ impl AdmissionBackend for RedisAdmissionBackend {
         // rekey half-moved — record, index and slots agree from here.
         self.release_slots(&mut conn, &old_record).await;
         Ok(())
+    }
+    /// Re-prices every budget-window hold the lease still carries
+    /// (failover) in the one [`REKEY_WINDOWS`] script: the script
+    /// claims the record by byte equality, type-checks every counter
+    /// and listing key before touching anything, validates every
+    /// growth against its cap, and only then moves the changed holds
+    /// and stores the record with the new amounts. A lost claim to a
+    /// gone lease is Ok (the lease is unknown); a claim lost to a
+    /// changed record is an error, like `rekey`'s. A growth past a cap
+    /// refuses through the matched demand's `exhausted` error, the
+    /// same shape `admit` returns.
+    async fn rekey_windows(
+        &self,
+        lease: &LeaseId,
+        repriced: &[WindowDemand],
+    ) -> Result<(), EngineError> {
+        let mut conn = self.store.conn.clone();
+        let record_key = self.lease_key(lease);
+        let raw: Option<String> = conn
+            .get(&record_key)
+            .await
+            .map_err(|error| store_error(&error))?;
+        let Some(raw) = raw else {
+            tracing::warn!(
+                lease = lease.as_str(),
+                "admission rekey_windows for an unknown lease; ignoring"
+            );
+            return Ok(());
+        };
+        let mut record: LeaseRecord = serde_json::from_str(&raw).map_err(|error| {
+            EngineError::Internal(format!("deserializing admission lease: {error}"))
+        })?;
+        let (keys, plans, args) = self.build_window_reprice(lease, &raw, &mut record, repriced)?;
+
+        let mut command = redis::cmd("EVAL");
+        command.arg(REKEY_WINDOWS).arg(keys.len());
+        for key in &keys {
+            command.arg(key);
+        }
+        for arg in &args {
+            command.arg(arg);
+        }
+        let reply: Vec<i64> = command
+            .query_async(&mut conn)
+            .await
+            .map_err(|error| store_error(&error))?;
+        self.finish_window_reprice(&mut conn, lease, &keys, &plans, &reply)
+            .await
     }
 }
 

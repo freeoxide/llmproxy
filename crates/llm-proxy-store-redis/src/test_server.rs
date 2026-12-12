@@ -289,6 +289,19 @@ impl TestRedis {
             .and_then(|(_, expiry)| *expiry)
     }
 
+    /// Raw hash field value, honoring expiry like the server does.
+    #[must_use]
+    pub fn hash_get(&self, key: &str, field: &str) -> Option<String> {
+        let map = self
+            .db
+            .hashes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(key)
+            .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+            .and_then(|(fields, _)| fields.iter().find(|(name, _)| name == field))
+            .map(|(_, value)| value.clone())
+    }
     /// Begin recording a snapshot of the live string keyspace after every
     /// mutating command (`SET SETEX DEL EXPIRE INCR DECR INCRBY DECRBY
     /// EVAL ZADD ZREM`): every state a concurrent reader of the store
@@ -1074,6 +1087,266 @@ fn script_digest(script: &str) -> u64 {
     }
     hash
 }
+/// The Redis TYPE name of a key in the mirror's keyspace.
+fn key_type_name(db: &Arc<Db>, key: &str) -> String {
+    if live_string_value(db, key).is_some() {
+        return "string".to_owned();
+    }
+    {
+        let map = db
+            .hashes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if hash_live(&map, key) {
+            return "hash".to_owned();
+        }
+    }
+    {
+        let sets = db
+            .sets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if sets.get(key).is_some_and(|members| !members.is_empty()) {
+            return "set".to_owned();
+        }
+    }
+    {
+        let zsets = db
+            .zsets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if zsets.get(key).is_some_and(|members| !members.is_empty()) {
+            return "zset".to_owned();
+        }
+    }
+    {
+        let streams = db
+            .streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if streams.get(key).is_some_and(|entries| !entries.is_empty()) {
+            return "stream".to_owned();
+        }
+    }
+    "none".to_owned()
+}
+
+fn reply4(code: i64, a: i64, b: i64, c: i64) -> String {
+    format!(
+        "*4\r\n{}{}{}{}",
+        integer(code),
+        integer(a),
+        integer(b),
+        integer(c)
+    )
+}
+
+/// Whether hold `index` of a REKEY_WINDOWS call is a cost hold (its
+/// spent counter key follows its taken and listing keys).
+fn rekey_windows_is_cost(argv: &[String], index: usize) -> bool {
+    arg_i64(
+        argv,
+        4usize
+            .saturating_add(index.saturating_mul(5))
+            .saturating_add(3),
+    ) == 1
+}
+
+/// The type pre-check pass of the window re-price script: every taken
+/// and spent counter must be a string (or absent), every listing a
+/// hash (or absent). Answers the abort reply when a key has the wrong
+/// type, or an error when the declared keys run out.
+fn rekey_windows_type_reply(
+    db: &Arc<Db>,
+    keys: &[String],
+    argv: &[String],
+    num_holds: usize,
+) -> Option<String> {
+    let mut key_pos = 1_usize;
+    for index in 0..num_holds {
+        let (Some(taken), Some(listed)) = (keys.get(key_pos), keys.get(key_pos + 1)) else {
+            return Some(error("EVAL needs its declared keys"));
+        };
+        if !matches!(key_type_name(db, taken).as_str(), "none" | "string") {
+            return Some(reply4(
+                -1,
+                i64::try_from(key_pos + 1).unwrap_or(i64::MAX),
+                0,
+                0,
+            ));
+        }
+        if !matches!(key_type_name(db, listed).as_str(), "none" | "hash") {
+            return Some(reply4(
+                -1,
+                i64::try_from(key_pos + 2).unwrap_or(i64::MAX),
+                0,
+                0,
+            ));
+        }
+        if rekey_windows_is_cost(argv, index) {
+            let Some(spent_key) = keys.get(key_pos + 2) else {
+                return Some(error("EVAL needs its declared keys"));
+            };
+            if !matches!(key_type_name(db, spent_key).as_str(), "none" | "string") {
+                return Some(reply4(
+                    -1,
+                    i64::try_from(key_pos + 3).unwrap_or(i64::MAX),
+                    0,
+                    0,
+                ));
+            }
+        }
+        key_pos += if rekey_windows_is_cost(argv, index) {
+            3
+        } else {
+            2
+        };
+    }
+    None
+}
+
+/// The growth-validation pass of the window re-price script: every
+/// growth is checked against its cap (spent plus clamped
+/// held-minus-old plus new for cost, clamped held-minus-old plus new
+/// otherwise) before any hold moves. Answers the refusal reply for
+/// the first overflowing hold.
+fn rekey_windows_validate_reply(
+    db: &Arc<Db>,
+    keys: &[String],
+    argv: &[String],
+    num_holds: usize,
+) -> Option<String> {
+    let mut key_pos = 1_usize;
+    for index in 0..num_holds {
+        let arg_base = 4usize.saturating_add(index.saturating_mul(5));
+        let (old, new, max) = (
+            arg_i64(argv, arg_base),
+            arg_i64(argv, arg_base + 1),
+            arg_i64(argv, arg_base + 2),
+        );
+        if new > old {
+            let taken = keys.get(key_pos).map_or("", String::as_str);
+            let held: i64 = live_string_value(db, taken)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0);
+            let adjusted = (held - old).max(0);
+            let mut spent: i64 = 0;
+            let mut projected = adjusted.saturating_add(new);
+            if rekey_windows_is_cost(argv, index) {
+                let spent_key = keys.get(key_pos + 2).map_or("", String::as_str);
+                spent = live_string_value(db, spent_key)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                projected = projected.saturating_add(spent);
+            }
+            if projected > max {
+                return Some(reply4(
+                    2,
+                    i64::try_from(index + 1).unwrap_or(i64::MAX),
+                    spent,
+                    adjusted,
+                ));
+            }
+        }
+        key_pos += if rekey_windows_is_cost(argv, index) {
+            3
+        } else {
+            2
+        };
+    }
+    None
+}
+
+/// The window re-price script, natively, mirroring the Lua exactly:
+/// claim by record equality, type-check every written key before any
+/// mutation, validate every growth before moving any hold, then HSET
+/// each moved hold's new amount, adjust its counter clamped at zero
+/// with its TTL, and store the new record keeping its expiry. `rest`
+/// follows the script and its key count: lease key, then per hold the
+/// taken counter, its held hash and, for a cost hold, the spent
+/// counter; ARGV is expected record, new record, lease id, hold
+/// count, then per hold old, new, max, is-cost and taken TTL.
+/// Pinned FNV-1a digest of crate::REKEY_WINDOWS: repin only together with the handler below.
+#[cfg(test)]
+const REKEY_WINDOWS_DIGEST: u64 = 0x336b_4e20_08f9_4a17;
+
+fn handle_eval_rekey_windows(db: &Arc<Db>, rest: &[String]) -> String {
+    let Some(numkeys) = rest.get(1).and_then(|value| value.parse::<usize>().ok()) else {
+        return error("EVAL arguments are not numbers");
+    };
+    let Some(keys) = rest.get(2..2usize.saturating_add(numkeys)) else {
+        return error("EVAL needs its declared keys");
+    };
+    let argv = rest.get(2usize.saturating_add(numkeys)..).unwrap_or(&[]);
+    let Some(lease_key) = keys.first() else {
+        return error("EVAL needs the lease key");
+    };
+    let lease_type = key_type_name(db, lease_key);
+    if lease_type != "none" && lease_type != "string" {
+        return reply4(-1, 1, 0, 0);
+    }
+    if live_string_value(db, lease_key).as_deref() != argv.first().map(String::as_str) {
+        return reply4(0, 0, 0, 0);
+    }
+    let num_holds = usize::try_from(arg_i64(argv, 3).max(0)).unwrap_or(0);
+    if let Some(reply) = rekey_windows_type_reply(db, keys, argv, num_holds) {
+        return reply;
+    }
+    if let Some(reply) = rekey_windows_validate_reply(db, keys, argv, num_holds) {
+        return reply;
+    }
+    let lease_field = argv.get(2).map_or("", String::as_str).to_owned();
+    let mut key_pos = 1_usize;
+    for index in 0..num_holds {
+        let arg_base = 4usize.saturating_add(index.saturating_mul(5));
+        let (old, new) = (arg_i64(argv, arg_base), arg_i64(argv, arg_base + 1));
+        if new != old {
+            let (Some(taken), Some(listed)) = (keys.get(key_pos), keys.get(key_pos + 1)) else {
+                return error("EVAL needs its declared keys");
+            };
+            let amount = argv.get(arg_base + 1).cloned().unwrap_or_default();
+            {
+                let mut map = db
+                    .hashes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !hash_live(&map, listed) {
+                    map.remove(listed);
+                }
+                let entry = map.entry(listed.clone()).or_default();
+                match entry.0.iter_mut().find(|(name, _)| name == &lease_field) {
+                    Some((_, stored)) => *stored = amount,
+                    None => entry.0.push((lease_field.clone(), amount)),
+                }
+            }
+            let _ = incrby_string_value(db, taken, new - old);
+            clamp_string_at_zero(db, taken);
+            expire_string_value(
+                db,
+                taken,
+                u64::try_from(arg_i64(argv, arg_base + 4).max(0)).unwrap_or(0),
+            );
+        }
+        key_pos += if rekey_windows_is_cost(argv, index) {
+            3
+        } else {
+            2
+        };
+    }
+    {
+        let mut map = db
+            .strings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let expiry = map.get(lease_key).and_then(|(_, at)| *at);
+        map.insert(
+            lease_key.clone(),
+            (argv.get(1).cloned().unwrap_or_default(), expiry),
+        );
+    }
+    reply4(1, 0, 0, 0)
+}
+
 fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(script), Some(numkeys)) = (rest.first(), rest.get(1)) else {
         return error("EVAL needs a script and the number of keys");
@@ -1092,6 +1365,9 @@ fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     }
     if script == crate::SETTLE_LEASE {
         return handle_eval_settle_lease(db, rest);
+    }
+    if script == crate::REKEY_WINDOWS {
+        return handle_eval_rekey_windows(db, rest);
     }
     if script == crate::DECR_CLAMPED && numkeys == "1" {
         return handle_eval_decr_clamped(db, rest);
@@ -1785,6 +2061,11 @@ mod tests {
                 "DELETE_EXPIRED_COOLDOWN",
                 script_digest(crate::cooldowns::DELETE_EXPIRED_COOLDOWN),
                 DELETE_EXPIRED_COOLDOWN_DIGEST,
+            ),
+            (
+                "REKEY_WINDOWS",
+                script_digest(crate::REKEY_WINDOWS),
+                REKEY_WINDOWS_DIGEST,
             ),
         ] {
             assert_eq!(

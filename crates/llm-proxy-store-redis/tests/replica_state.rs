@@ -23,7 +23,7 @@ use llm_proxy_core::{
 use llm_proxy_engine::{
     Admission, AdmissionBackend, AdmissionClaim, AdmissionOutcome, Affinity, CooldownReason,
     Cooldowns, EngineError, KeyPolicy, LeaseId, LimitWindow, PolicyAdmission, RestingCooldown,
-    Settlement, WindowRule,
+    Settlement, WindowDemand, WindowRule,
 };
 use llm_proxy_storage::{EventBus, ProxyEvent};
 use llm_proxy_store_redis::{
@@ -3927,4 +3927,514 @@ async fn a_cooldown_write_over_a_non_numeric_stored_value_lands() {
         Some(true),
         "the stored reset is numeric again"
     );
+}
+/// One repriced window hold for the rekey_windows tests.
+fn rw_demand(metric: WindowMetric, max: u64, reserved: u64) -> WindowDemand {
+    WindowDemand {
+        window: LimitWindow::Week,
+        scope: Arc::from(""),
+        metric,
+        max,
+        reserved,
+    }
+}
+
+/// Reserves one lease over the given week windows on the sunday clock.
+async fn reserve_rw_lease(
+    store: &RedisStore,
+    clock: Arc<dyn Fn() -> OffsetDateTime + Send + Sync>,
+    windows: Vec<WindowRule>,
+) -> (PolicyAdmission, llm_proxy_engine::AdmissionTicket) {
+    let admission = replica_admission(
+        with_windows(windows),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    )
+    .with_clock({
+        let c = Arc::clone(&clock);
+        move || c()
+    });
+    let ticket = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("reserve the lease to re-price");
+    (admission, ticket)
+}
+
+fn rw_sunday() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(at("2026-11-22T12:00:00Z")).expect("sunday")
+}
+
+async fn rw_settle_failed(backend: &RedisAdmissionBackend, lease: &LeaseId, now: OffsetDateTime) {
+    backend
+        .settle_async(
+            lease,
+            &Settlement {
+                now,
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle");
+}
+
+/// Follow-up R Step 1: growth within the cap moves every hold
+/// (tokens and cost), the record carries the new amounts, and a later
+/// settlement releases exactly the new amounts.
+#[tokio::test]
+async fn rekey_windows_growth_within_cap_moves_holds_and_settle_releases_them() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = rw_sunday();
+    let store = RedisStore::connect(&server.url(), "rw")
+        .await
+        .expect("connect");
+    let (_admission, ticket) = reserve_rw_lease(
+        &store,
+        clock,
+        vec![
+            window(LimitWindow::Week, WindowMetric::Tokens, 100_000),
+            window(LimitWindow::Week, WindowMetric::Cost, 2_500_000),
+        ],
+    )
+    .await;
+    let lease = ticket.lease.clone().expect("a lease");
+    let week = at("2026-11-16T00:00:00Z");
+    let tok_key = format!("rw:ad:win:key:week::{week}:tok");
+    let cost_key = format!("rw:ad:win:key:week::{week}:resv");
+    assert_eq!(server.get(&tok_key).as_deref(), Some("1000"));
+    assert_eq!(server.get(&cost_key).as_deref(), Some("1000000"));
+
+    let backend = RedisAdmissionBackend::new(store);
+    backend
+        .rekey_windows(
+            &lease,
+            &[
+                rw_demand(WindowMetric::Tokens, 100_000, 1_600),
+                rw_demand(WindowMetric::Cost, 2_500_000, 1_600_000),
+            ],
+        )
+        .await
+        .expect("growth within both caps succeeds");
+
+    assert_eq!(server.get(&tok_key).as_deref(), Some("1600"));
+    assert_eq!(server.get(&cost_key).as_deref(), Some("1600000"));
+    assert_eq!(
+        server
+            .hash_get(&format!("{tok_key}:held"), lease.as_str())
+            .as_deref(),
+        Some("1600")
+    );
+    assert_eq!(
+        server
+            .hash_get(&format!("{cost_key}:held"), lease.as_str())
+            .as_deref(),
+        Some("1600000")
+    );
+    let record = server
+        .get(&format!("rw:lease:{}", lease.as_str()))
+        .expect("the record stands");
+    assert!(
+        record.contains("\"reserved\":1600") && record.contains("\"reserved\":1600000"),
+        "the record carries the new amounts: {record}"
+    );
+
+    rw_settle_failed(&backend, &lease, sunday).await;
+    assert!(
+        matches!(server.get(&tok_key).as_deref(), None | Some("0")),
+        "settlement released the grown tokens hold"
+    );
+    assert!(
+        matches!(server.get(&cost_key).as_deref(), None | Some("0")),
+        "settlement released the grown cost hold"
+    );
+}
+
+/// Follow-up R Step 1: growth past the cap is refused as
+/// BudgetExhausted and leaves counter, listing and record untouched.
+#[tokio::test]
+async fn rekey_windows_growth_past_cap_refuses_and_moves_nothing() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let store = RedisStore::connect(&server.url(), "rw")
+        .await
+        .expect("connect");
+    let (_admission, ticket) = reserve_rw_lease(
+        &store,
+        clock,
+        vec![window(LimitWindow::Week, WindowMetric::Cost, 2_500_000)],
+    )
+    .await;
+    let lease = ticket.lease.clone().expect("a lease");
+    let week = at("2026-11-16T00:00:00Z");
+    let cost_key = format!("rw:ad:win:key:week::{week}:resv");
+    let record_before = server.get(&format!("rw:lease:{}", lease.as_str()));
+
+    let backend = RedisAdmissionBackend::new(store);
+    let refused = backend
+        .rekey_windows(
+            &lease,
+            &[rw_demand(WindowMetric::Cost, 2_500_000, 3_000_000)],
+        )
+        .await
+        .expect_err("growth past the cap refuses");
+    assert!(
+        matches!(refused, EngineError::BudgetExhausted { .. }),
+        "got {refused:?}"
+    );
+    assert_eq!(server.get(&cost_key).as_deref(), Some("1000000"));
+    assert_eq!(
+        server
+            .hash_get(&format!("{cost_key}:held"), lease.as_str())
+            .as_deref(),
+        Some("1000000")
+    );
+    assert_eq!(
+        server.get(&format!("rw:lease:{}", lease.as_str())),
+        record_before,
+        "the record is byte-identical after the refusal"
+    );
+}
+
+/// Follow-up R Step 1: a multi-window move where one window overflows
+/// moves no hold at all, including the window that would have fit.
+#[tokio::test]
+async fn rekey_windows_one_overflow_moves_no_hold() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let store = RedisStore::connect(&server.url(), "rw")
+        .await
+        .expect("connect");
+    let (_admission, ticket) = reserve_rw_lease(
+        &store,
+        clock,
+        vec![
+            window(LimitWindow::Week, WindowMetric::Tokens, 100_000),
+            window(LimitWindow::Week, WindowMetric::Cost, 2_500_000),
+        ],
+    )
+    .await;
+    let lease = ticket.lease.clone().expect("a lease");
+    let week = at("2026-11-16T00:00:00Z");
+    let tok_key = format!("rw:ad:win:key:week::{week}:tok");
+    let cost_key = format!("rw:ad:win:key:week::{week}:resv");
+
+    let backend = RedisAdmissionBackend::new(store);
+    let refused = backend
+        .rekey_windows(
+            &lease,
+            &[
+                rw_demand(WindowMetric::Tokens, 100_000, 5_000),
+                rw_demand(WindowMetric::Cost, 2_500_000, 3_000_000),
+            ],
+        )
+        .await
+        .expect_err("the cost overflow refuses the whole move");
+    assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+    assert_eq!(
+        server.get(&tok_key).as_deref(),
+        Some("1000"),
+        "tokens unmoved"
+    );
+    assert_eq!(
+        server.get(&cost_key).as_deref(),
+        Some("1000000"),
+        "cost unmoved"
+    );
+}
+
+/// Follow-up R Step 1: shrinking a hold and restoring it afterwards
+/// both succeed (the compensation restore path), ending at the
+/// original amount everywhere.
+#[tokio::test]
+async fn rekey_windows_shrink_then_restore_succeeds() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let store = RedisStore::connect(&server.url(), "rw")
+        .await
+        .expect("connect");
+    let (_admission, ticket) = reserve_rw_lease(
+        &store,
+        clock,
+        vec![window(LimitWindow::Week, WindowMetric::Cost, 2_500_000)],
+    )
+    .await;
+    let lease = ticket.lease.clone().expect("a lease");
+    let week = at("2026-11-16T00:00:00Z");
+    let cost_key = format!("rw:ad:win:key:week::{week}:resv");
+    let backend = RedisAdmissionBackend::new(store);
+
+    backend
+        .rekey_windows(&lease, &[rw_demand(WindowMetric::Cost, 2_500_000, 400_000)])
+        .await
+        .expect("a shrink always succeeds");
+    assert_eq!(server.get(&cost_key).as_deref(), Some("400000"));
+    backend
+        .rekey_windows(
+            &lease,
+            &[rw_demand(WindowMetric::Cost, 2_500_000, 1_000_000)],
+        )
+        .await
+        .expect("restoring the original amount succeeds");
+    assert_eq!(server.get(&cost_key).as_deref(), Some("1000000"));
+    assert_eq!(
+        server
+            .hash_get(&format!("{cost_key}:held"), lease.as_str())
+            .as_deref(),
+        Some("1000000")
+    );
+}
+
+/// Follow-up R Step 1: a rekey landing between rekey_windows's read
+/// and its script loses the claim: the loser returns Internal, moves
+/// nothing, and the winning rekey's record stands.
+#[tokio::test]
+async fn rekey_windows_claim_lost_to_a_rekey_returns_err_and_moves_nothing() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let store = RedisStore::connect(&server.url(), "rw")
+        .await
+        .expect("connect");
+    let (_admission, ticket) = reserve_rw_lease(
+        &store,
+        clock,
+        vec![window(LimitWindow::Week, WindowMetric::Cost, 2_500_000)],
+    )
+    .await;
+    let lease = ticket.lease.clone().expect("a lease");
+    let week = at("2026-11-16T00:00:00Z");
+    let cost_key = format!("rw:ad:win:key:week::{week}:resv");
+    let backend = Arc::new(RedisAdmissionBackend::new(store.clone()));
+
+    let pause = server.pause_next(&["EVAL"], &format!(":lease:{}", lease.as_str()));
+    let task = {
+        let backend = Arc::clone(&backend);
+        let lease = lease.clone();
+        tokio::spawn(async move {
+            backend
+                .rekey_windows(
+                    &lease,
+                    &[rw_demand(WindowMetric::Cost, 2_500_000, 1_600_000)],
+                )
+                .await
+        })
+    };
+    let waiter = pause.clone();
+    let triggered = tokio::task::spawn_blocking(move || waiter.wait_triggered())
+        .await
+        .expect("join the pause waiter");
+    assert!(triggered, "rekey_windows reached its script");
+    let intervening = RedisAdmissionBackend::new(
+        RedisStore::connect(&server.url(), "rw")
+            .await
+            .expect("connect"),
+    );
+    intervening
+        .rekey(&lease, "b", "m", Some(2), Some(2), None, None)
+        .await
+        .expect("the intervening rekey lands");
+    pause.release();
+    let outcome = task.await.expect("rekey_windows task");
+    assert!(
+        matches!(outcome, Err(EngineError::Internal(_))),
+        "a claim lost to a changed record is an error, got {outcome:?}"
+    );
+    assert_eq!(
+        server.get(&cost_key).as_deref(),
+        Some("1000000"),
+        "nothing moved"
+    );
+    let record = server
+        .get(&format!("rw:lease:{}", lease.as_str()))
+        .expect("record");
+    assert!(
+        record.contains("\"member\":\"b\""),
+        "the winner stands: {record}"
+    );
+}
+
+/// Follow-up R Step 1: a settlement landing between rekey_windows's
+/// read and its script loses the claim to a gone lease: Ok, and the
+/// settlement's release stands.
+#[tokio::test]
+async fn rekey_windows_claim_lost_to_a_settle_returns_ok() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = rw_sunday();
+    let store = RedisStore::connect(&server.url(), "rw")
+        .await
+        .expect("connect");
+    let (_admission, ticket) = reserve_rw_lease(
+        &store,
+        clock,
+        vec![window(LimitWindow::Week, WindowMetric::Cost, 2_500_000)],
+    )
+    .await;
+    let lease = ticket.lease.clone().expect("a lease");
+    let week = at("2026-11-16T00:00:00Z");
+    let cost_key = format!("rw:ad:win:key:week::{week}:resv");
+    let backend = Arc::new(RedisAdmissionBackend::new(store.clone()));
+
+    let pause = server.pause_next(&["EVAL"], &format!(":lease:{}", lease.as_str()));
+    let task = {
+        let backend = Arc::clone(&backend);
+        let lease = lease.clone();
+        tokio::spawn(async move {
+            backend
+                .rekey_windows(
+                    &lease,
+                    &[rw_demand(WindowMetric::Cost, 2_500_000, 1_600_000)],
+                )
+                .await
+        })
+    };
+    let waiter = pause.clone();
+    let triggered = tokio::task::spawn_blocking(move || waiter.wait_triggered())
+        .await
+        .expect("join the pause waiter");
+    assert!(triggered, "rekey_windows reached its script");
+    let intervening = RedisAdmissionBackend::new(
+        RedisStore::connect(&server.url(), "rw")
+            .await
+            .expect("connect"),
+    );
+    rw_settle_failed(&intervening, &lease, sunday).await;
+    pause.release();
+    let outcome = task.await.expect("rekey_windows task");
+    assert!(
+        outcome.is_ok(),
+        "a gone lease re-prices as Ok, got {outcome:?}"
+    );
+    assert_eq!(server.get(&format!("rw:lease:{}", lease.as_str())), None);
+    assert!(matches!(server.get(&cost_key).as_deref(), None | Some("0")));
+}
+
+/// Follow-up R Step 1: a wrong-typed counter key aborts the move
+/// before anything is touched: the error names the key, the tokens
+/// hold that would have moved first is unmoved, and the record is
+/// byte-identical.
+#[tokio::test]
+async fn rekey_windows_wrong_type_key_aborts_before_any_mutation() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let store = RedisStore::connect(&server.url(), "rw")
+        .await
+        .expect("connect");
+    let (_admission, ticket) = reserve_rw_lease(
+        &store,
+        clock,
+        vec![
+            window(LimitWindow::Week, WindowMetric::Tokens, 100_000),
+            window(LimitWindow::Week, WindowMetric::Cost, 2_500_000),
+        ],
+    )
+    .await;
+    let lease = ticket.lease.clone().expect("a lease");
+    let week = at("2026-11-16T00:00:00Z");
+    let tok_key = format!("rw:ad:win:key:week::{week}:tok");
+    let cost_key = format!("rw:ad:win:key:week::{week}:resv");
+    let record_before = server.get(&format!("rw:lease:{}", lease.as_str()));
+
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: i64 = raw.del(&cost_key).await.expect("clear the counter");
+    let _: usize = raw.hset(&cost_key, "seed", "1").await.expect("seed a hash");
+
+    let backend = RedisAdmissionBackend::new(store);
+    let error = backend
+        .rekey_windows(
+            &lease,
+            &[
+                rw_demand(WindowMetric::Tokens, 100_000, 1_600),
+                rw_demand(WindowMetric::Cost, 2_500_000, 1_600_000),
+            ],
+        )
+        .await
+        .expect_err("a wrong-typed counter aborts the move");
+    assert!(
+        matches!(error, EngineError::Internal(_)) && error.to_string().contains(&cost_key),
+        "the error names the offending key, got {error:?}"
+    );
+    assert_eq!(
+        server.get(&tok_key).as_deref(),
+        Some("1000"),
+        "tokens unmoved"
+    );
+    assert_eq!(
+        server
+            .hash_get(&format!("{tok_key}:held"), lease.as_str())
+            .as_deref(),
+        Some("1000")
+    );
+    assert_eq!(
+        server.get(&format!("rw:lease:{}", lease.as_str())),
+        record_before,
+        "the record is untouched"
+    );
+}
+
+/// Follow-up R Step 1 end-to-end: a failover through PolicyAdmission
+/// to a pricier member re-prices the cost-window hold on Redis
+/// instead of refusing with the backend default's Internal error.
+#[tokio::test]
+async fn failover_to_a_pricier_member_reprices_the_cost_hold_on_redis() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = rw_sunday();
+    let store = RedisStore::connect(&server.url(), "rw")
+        .await
+        .expect("connect");
+    let price = |rate: &str| ModelPricing {
+        input: rate.parse().expect("decimal"),
+        output: rate.parse().expect("decimal"),
+        ..ModelPricing::default()
+    };
+    let pricing_map = HashMap::from([
+        (("p".to_owned(), "m".to_owned()), price("0.001")),
+        (("b".to_owned(), "m".to_owned()), price("0.002")),
+    ]);
+    let admission = replica_admission(
+        with_windows(vec![window(
+            LimitWindow::Week,
+            WindowMetric::Cost,
+            2_500_000,
+        )]),
+        pricing_map,
+        HashMap::new(),
+        store.clone(),
+    )
+    .with_clock({
+        let c = Arc::clone(&clock);
+        move || c()
+    });
+    let ticket = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("reserve at the first member's price");
+    let lease = ticket.lease.clone().expect("a lease");
+    let week = at("2026-11-16T00:00:00Z");
+    let cost_key = format!("rw:ad:win:key:week::{week}:resv");
+    assert_eq!(server.get(&cost_key).as_deref(), Some("1000000"));
+
+    admission
+        .rekey(&ticket, "b", "m")
+        .await
+        .expect("failover to the pricier member re-prices instead of refusing");
+
+    assert_eq!(server.get(&cost_key).as_deref(), Some("2000000"));
+    assert_eq!(
+        server
+            .hash_get(&format!("{cost_key}:held"), lease.as_str())
+            .as_deref(),
+        Some("2000000")
+    );
+    let backend = RedisAdmissionBackend::new(store);
+    rw_settle_failed(&backend, &lease, sunday).await;
+    assert!(matches!(server.get(&cost_key).as_deref(), None | Some("0")));
 }
