@@ -543,10 +543,10 @@ pub(crate) fn validate_egress_proxy_url(proxy_url: &str) -> Result<(), ProviderE
 fn header_value_case_insensitive<'a>(
     headers: &'a HashMap<String, String>,
     name: &str,
-) -> Option<&'a String> {
+) -> Option<&'a str> {
     headers
         .iter()
-        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value.as_str()))
 }
 
 fn apply_auth(mut builder: reqwest::RequestBuilder, auth: &AuthHeaders) -> reqwest::RequestBuilder {
