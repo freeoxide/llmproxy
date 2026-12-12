@@ -3441,3 +3441,80 @@ async fn a_settle_racing_a_rekey_never_resurrects_the_lease() {
         }
     }
 }
+
+/// R4: settlement never increments-then-expires as two commands, so a
+/// connection drop cannot leave a recreated spent or token key with
+/// no TTL. Arming a drop on the next EXPIRE command changes nothing:
+/// the settlement is one script, and every counter it recreates
+/// carries an expiry afterwards.
+#[tokio::test]
+async fn settlement_recreates_counters_with_ttls_in_one_step() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = OffsetDateTime::from_unix_timestamp(at("2026-11-22T12:00:00Z")).expect("sunday");
+    let store = RedisStore::connect(&server.url(), "settle-ttl")
+        .await
+        .expect("connect");
+    let keys = with_windows(vec![
+        window(LimitWindow::Week, WindowMetric::Tokens, 1_000),
+        window(LimitWindow::Week, WindowMetric::Cost, 2_500_000),
+    ]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store.clone()).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let ticket = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the claim holds both windows");
+    let lease = ticket
+        .lease
+        .clone()
+        .expect("the redis backend issues a lease");
+    let backend = RedisAdmissionBackend::new(store);
+
+    let week = at("2026-11-16T00:00:00Z");
+    let day = day_stamp(sunday);
+    let minute = sunday.unix_timestamp().div_euclid(60);
+    let keys_to_check = [
+        format!("settle-ttl:ad:spent:key:{day}"),
+        format!("settle-ttl:ad:tok:key:{minute}"),
+        format!("settle-ttl:ad:win:key:week::{week}:tok"),
+        format!("settle-ttl:ad:win:key:week::{week}:spent"),
+    ];
+    // Expire the counters out from under the lease, so settlement must
+    // recreate the charged ones.
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    for key in &keys_to_check {
+        let _: i64 = raw.del(key).await.expect("expire the counter");
+    }
+
+    server.drop_next("EXPIRE", "");
+    backend
+        .settle_async(
+            &lease,
+            &Settlement {
+                now: clock(),
+                succeeded: true,
+                usage_tokens: Some(400),
+                charged_usd: Some(600_000),
+            },
+        )
+        .await
+        .expect("settlement is one script; no EXPIRE round trip can be dropped");
+
+    for key in &keys_to_check {
+        assert!(
+            server.get(key).is_some(),
+            "settlement recreated the charged counter at {key}"
+        );
+        assert!(
+            server.expiry_ms(key).is_some(),
+            "the recreated counter at {key} carries a TTL, never a bare increment"
+        );
+    }
+}
