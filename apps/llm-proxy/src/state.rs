@@ -170,7 +170,7 @@ pub async fn load_toml_state_from_config(
     let state = match managed {
         Some(source) => managed_key_state(&app_config, &registry, base, source).await?,
         None => {
-            let base = seeded_single_node_admission(&app_config, &registry, base).await;
+            let base = seeded_single_node_admission(&app_config, &registry, base).await?;
             crate::replica::apply_replica(&app_config, &registry, base, None)
                 .await?
                 .0
@@ -178,7 +178,7 @@ pub async fn load_toml_state_from_config(
     };
     #[cfg(not(feature = "admin-ui"))]
     let state = {
-        let base = seeded_single_node_admission(&app_config, &registry, base).await;
+        let base = seeded_single_node_admission(&app_config, &registry, base).await?;
         crate::replica::apply_replica(&app_config, &registry, base, None)
             .await?
             .0
@@ -218,6 +218,27 @@ fn refuse_semantic_cache_without_the_feature(app_config: &AppConfig) -> Result<(
     Ok(())
 }
 
+/// Whether any configured key's policy is enforced from counters seeded
+/// from the usage ledger at startup: a daily spend budget, a requests-per-
+/// day limit, or any budget window. Minute windows (rpm/tpm) restart empty
+/// by design and do not count. When this is false the ledger is reporting
+/// only, so a seeding failure only warns.
+fn depends_on_seeded_counters(auth: &llm_proxy_core::AuthConfig) -> bool {
+    auth.clients.values().any(|spec| {
+        matches!(
+            spec,
+            llm_proxy_core::ClientKeySpec::Policy {
+                limits,
+                budget,
+                windows,
+                ..
+            } if budget.is_some()
+                || limits.as_ref().is_some_and(|limits| limits.rpd.is_some())
+                || !windows.is_empty()
+        )
+    })
+}
+
 /// Whether any configured key carries a budget window.
 fn carries_windows(auth: &llm_proxy_core::AuthConfig) -> bool {
     auth.clients.values().any(|spec| {
@@ -233,18 +254,18 @@ fn carries_windows(auth: &llm_proxy_core::AuthConfig) -> bool {
 /// outlives a restart and a shorter one beside it is not filled with the
 /// longer one's rows. Only the in-process backend needs it (a replica store
 /// keeps its own counters) and only `[storage]` has a ledger to read;
-/// without one the windows start empty. So do all of them when the ledger
-/// cannot be read: that is logged, and is not a reason to refuse to start.
+/// without one the windows start empty. A ledger read failure is returned
+/// (the caller refuses to start when a key depends on seeded counters).
 async fn rebuild_budget_windows(
     backend: &llm_proxy_engine::MemoryAdmissionBackend,
     config: &AppConfig,
     now: time::OffsetDateTime,
-) {
+) -> Result<usize, String> {
     let Some(storage) = config.storage.as_ref() else {
-        return;
+        return Ok(0);
     };
     if !carries_windows(&config.auth) {
-        return;
+        return Ok(0);
     }
     let rebuilt = async {
         let starts = llm_proxy_engine::window_starts(&config.auth, now)
@@ -275,16 +296,56 @@ async fn rebuild_budget_windows(
             .map_err(|error| error.to_string())
     }
     .await;
-    match rebuilt {
-        Ok(0) => {}
-        Ok(windows) => {
-            tracing::info!(windows, "budget windows rebuilt from the usage ledger")
-        }
-        Err(error) => tracing::warn!(
-            %error,
-            "budget windows could not be rebuilt from the usage ledger; they start empty"
-        ),
+    let windows = rebuilt?;
+    if windows > 0 {
+        tracing::info!(windows, "budget windows rebuilt from the usage ledger");
     }
+    Ok(windows)
+}
+
+/// Seeds `backend` from the ledger at `ledger`: the day counters and the
+/// budget windows, both read against the one captured `now`. Fail-closed
+/// when any key depends on seeded counters — a seeding error refuses to
+/// start, naming the ledger — and a warning when none does (the ledger is
+/// then reporting only).
+async fn seed_admission_from_ledger(
+    backend: &llm_proxy_engine::MemoryAdmissionBackend,
+    config: &AppConfig,
+    ledger: &Path,
+    now: time::OffsetDateTime,
+) -> Result<()> {
+    let depends = depends_on_seeded_counters(&config.auth);
+    if let Err(error) = seed_day_budgets(backend, ledger, now).await {
+        if depends {
+            anyhow::bail!(
+                "seeding daily budgets from the usage ledger at {} failed; refusing to \
+                 start with a day budget or rpd counter reset to zero: {error}",
+                ledger.display()
+            );
+        }
+        tracing::warn!(
+            %error,
+            ledger = %ledger.display(),
+            "seeding daily budgets from the usage ledger failed; day budgets start at \
+             zero (no configured key depends on seeded counters)"
+        );
+    }
+    if let Err(error) = rebuild_budget_windows(backend, config, now).await {
+        if depends {
+            anyhow::bail!(
+                "rebuilding budget windows from the usage ledger at {} failed; refusing \
+                 to start with a budget window reset to zero: {error}",
+                ledger.display()
+            );
+        }
+        tracing::warn!(
+            %error,
+            ledger = %ledger.display(),
+            "budget windows could not be rebuilt from the usage ledger; they start empty \
+             (no configured key depends on seeded counters)"
+        );
+    }
+    Ok(())
 }
 
 /// The managed-key arm of [`load_toml_state_from_config`]: one swappable
@@ -302,13 +363,13 @@ async fn managed_key_state(
 ) -> Result<AppState> {
     let memory_backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
     if let (Some(storage), None) = (&app_config.storage, &app_config.replica) {
-        seed_day_budgets(&memory_backend, &storage.path).await;
-        rebuild_budget_windows(
+        seed_admission_from_ledger(
             memory_backend.as_ref(),
             app_config,
+            &storage.path,
             time::OffsetDateTime::now_utc(),
         )
-        .await;
+        .await?;
     }
     let backend = memory_backend as std::sync::Arc<dyn llm_proxy_engine::AdmissionBackend>;
     // The same merged `[auth]` the state itself validated above; re-parsed
@@ -861,68 +922,84 @@ pub(crate) fn build_egress_clients(
 }
 
 /// The usage-ledger bus: SQLite when `[storage]` is configured, the no-op
-/// bus otherwise.
+/// bus otherwise. A ledger that cannot be opened refuses startup when a
+/// key depends on seeded counters (the same fail-closed rule as seeding);
+/// otherwise the ledger is reporting only and the proxy serves without it,
+/// loudly.
 fn build_event_bus(
     app_config: &AppConfig,
 ) -> Result<std::sync::Arc<dyn llm_proxy_storage::EventBus>> {
     match &app_config.storage {
         Some(storage) => {
-            let bus = llm_proxy_storage::SqliteEventBus::open(
+            let opened = llm_proxy_storage::SqliteEventBus::open(
                 &storage.path,
                 llm_proxy_storage::RetentionPolicy {
                     max_age: storage.max_age,
                     max_rows: storage.max_rows,
                     prune_every: storage.prune_interval,
                 },
-            )
-            .with_context(|| format!("opening usage ledger at {}", storage.path.display()))?;
-            info!(
-                path = %storage.path.display(),
-                "persisting usage events to the SQLite ledger"
             );
-            Ok(std::sync::Arc::new(bus))
+            match opened {
+                Ok(bus) => {
+                    info!(
+                        path = %storage.path.display(),
+                        "persisting usage events to the SQLite ledger"
+                    );
+                    Ok(std::sync::Arc::new(bus))
+                }
+                Err(error)
+                    if app_config.replica.is_some()
+                        || !depends_on_seeded_counters(&app_config.auth) =>
+                {
+                    tracing::warn!(
+                        %error,
+                        path = %storage.path.display(),
+                        "usage ledger could not be opened; continuing without it because \
+                         no configured key depends on seeded counters"
+                    );
+                    Ok(std::sync::Arc::new(llm_proxy_storage::NoopBus))
+                }
+                Err(error) => Err(error)
+                    .with_context(|| format!("opening usage ledger at {}", storage.path.display())),
+            }
         }
         None => Ok(std::sync::Arc::new(llm_proxy_storage::NoopBus)),
     }
 }
 
-/// Seeds the in-process admission backend's day windows from the usage
-/// ledger (plan 05 step 5): today's spend and rpd counts per caller, read
-/// from `requests` rows since 00:00 UTC, so a restart cannot reset a
-/// `usd_per_day` budget or an rpd counter. Only the day window is seeded —
-/// minute windows cover 60 seconds, shorter than any restart gap, so
-/// rpm/tpm restart empty. A failed read only warns: the ledger is also what
-/// `/usage` reads, so a broken store must not keep the proxy from serving.
-/// Replica stores are durable already and skip this (their admission is
-/// swapped in over a shared backend, which discards these counters).
-async fn seed_day_budgets(backend: &llm_proxy_engine::MemoryAdmissionBackend, ledger: &Path) {
-    let since_ms = time::OffsetDateTime::now_utc()
+/// The day window a seeding read at `now` covers: the unix-millisecond
+/// start of `now`'s UTC day, paired with `now` itself — the instant the
+/// seeded counts are applied to. One captured instant for both, so a read
+/// spanning midnight cannot apply yesterday's rows to the new day.
+fn ledger_day_window(now: time::OffsetDateTime) -> (i64, time::OffsetDateTime) {
+    let since_ms = now
         .replace_time(time::Time::MIDNIGHT)
         .unix_timestamp()
         .saturating_mul(1000);
+    (since_ms, now)
+}
+
+/// Seeds the in-process admission backend's day windows from the usage
+/// ledger (plan 05 step 5): today's spend and rpd counts per caller, read
+/// from `requests` rows since 00:00 UTC of the captured `now`, so a restart
+/// cannot reset a `usd_per_day` budget or an rpd counter. Only the day
+/// window is seeded — minute windows cover 60 seconds, shorter than any
+/// restart gap, so rpm/tpm restart empty. A failed read is returned;
+/// [`seed_admission_from_ledger`] decides whether it refuses startup.
+/// Replica stores are durable already and skip this (their admission is
+/// swapped in over a shared backend, which discards these counters).
+async fn seed_day_budgets(
+    backend: &llm_proxy_engine::MemoryAdmissionBackend,
+    ledger: &Path,
+    now: time::OffsetDateTime,
+) -> Result<usize, String> {
+    let (since_ms, now) = ledger_day_window(now);
     let path = ledger.to_owned();
-    let rows =
-        match tokio::task::spawn_blocking(move || llm_proxy_storage::spend_since(&path, since_ms))
-            .await
-        {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    %error,
-                    "seeding daily budgets from the usage ledger failed; day budgets start at zero"
-                );
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "seeding daily budgets task failed; day budgets start at zero"
-                );
-                return;
-            }
-        };
+    let rows = tokio::task::spawn_blocking(move || llm_proxy_storage::spend_since(&path, since_ms))
+        .await
+        .map_err(|error| format!("the seeding task failed: {error}"))?
+        .map_err(|error| error.to_string())?;
     let callers = rows.len();
-    let now = time::OffsetDateTime::now_utc();
     for row in &rows {
         let Some(caller) = row.caller.as_deref() else {
             continue;
@@ -935,6 +1012,7 @@ async fn seed_day_budgets(backend: &llm_proxy_engine::MemoryAdmissionBackend, le
         );
     }
     info!(callers, "seeded daily budgets from the usage ledger");
+    Ok(callers)
 }
 
 /// Single-node admission over an app-owned backend so the day windows and
@@ -950,9 +1028,9 @@ async fn seeded_single_node_admission(
     app_config: &AppConfig,
     registry: &ProviderRegistry,
     base: AppState,
-) -> AppState {
+) -> Result<AppState> {
     let (Some(storage), None) = (&app_config.storage, &app_config.replica) else {
-        return base;
+        return Ok(base);
     };
     let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
     // The engine keeps its allow-all default over a policy set that
@@ -964,16 +1042,16 @@ async fn seeded_single_node_admission(
     )
     .is_noop()
     {
-        return base;
+        return Ok(base);
     }
-    seed_day_budgets(&backend, &storage.path).await;
-    rebuild_budget_windows(
+    seed_admission_from_ledger(
         backend.as_ref(),
         app_config,
+        &storage.path,
         time::OffsetDateTime::now_utc(),
     )
-    .await;
-    base.with_admission_backend(backend)
+    .await?;
+    Ok(base.with_admission_backend(backend))
 }
 
 /// Emit the startup warnings naming the admin `/usage` mount posture.
@@ -2088,6 +2166,163 @@ verifier = "{phc}"
         );
     }
 
+    /// A garbage ledger with a budgeted key refuses to start, naming the
+    /// ledger: serving would restart the day budget at zero.
+    #[tokio::test]
+    async fn a_broken_ledger_refuses_startup_when_a_key_has_a_day_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("usage.db");
+        std::fs::write(&ledger, b"not a sqlite ledger").expect("garbage ledger");
+        let budget = "\n[auth.clients.laptop.budget]\nusd_per_day = \"1.00\"\n";
+        let path = windowed_config(dir.path(), Some(&ledger), budget);
+        let error = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect_err("a budgeted key must not start over an unreadable ledger");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(&ledger.display().to_string()),
+            "the refusal names the ledger path: {message}"
+        );
+    }
+
+    /// The same broken ledger with no key depending on seeded counters is
+    /// reporting only: startup continues (with a warning) instead of
+    /// refusing to serve.
+    #[tokio::test]
+    async fn a_broken_ledger_only_warns_when_no_key_depends_on_seeded_counters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("usage.db");
+        std::fs::write(&ledger, b"not a sqlite ledger").expect("garbage ledger");
+        let path = windowed_config(dir.path(), Some(&ledger), "");
+        let state = load_toml_state(
+            &path,
+            llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
+            None,
+        )
+        .await
+        .expect("no seeded-counter key means a broken reporting ledger only warns");
+        state.engine().expect("engine builds");
+    }
+
+    /// Seeding itself (not just the ledger open) failures on an unreadable
+    /// ledger: the error surfaces to the caller instead of an empty seed.
+    #[tokio::test]
+    async fn seeding_day_budgets_surfaces_an_unreadable_ledger() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("usage.db");
+        std::fs::write(&ledger, b"not a sqlite ledger").expect("garbage ledger");
+        let backend = llm_proxy_engine::MemoryAdmissionBackend::new();
+        let result = seed_day_budgets(&backend, &ledger, time::OffsetDateTime::now_utc()).await;
+        let error = result.expect_err("an unreadable ledger must surface, not seed zero");
+        assert!(
+            error.contains("database"),
+            "the error carries the underlying cause: {error}"
+        );
+    }
+
+    /// The day window pairs one captured instant with its own day's start:
+    /// a read begun just before midnight seeds that same day, and the next
+    /// instant seeds the next day — never yesterday's rows into the new day.
+    #[test]
+    fn ledger_day_window_pairs_one_instant_with_its_own_day() {
+        use time::format_description::well_known::Rfc3339;
+        let at = |iso: &str| time::OffsetDateTime::parse(iso, &Rfc3339).expect("instant");
+        let before_midnight = at("2026-11-25T23:59:59Z");
+        let (since_ms, seed_now) = ledger_day_window(before_midnight);
+        assert_eq!(seed_now, before_midnight);
+        assert_eq!(
+            since_ms,
+            at("2026-11-25T00:00:00Z").unix_timestamp() * 1000,
+            "rows from before midnight belong to the day the read started in"
+        );
+        let after_midnight = at("2026-11-26T00:00:00Z");
+        let (since_ms, seed_now) = ledger_day_window(after_midnight);
+        assert_eq!(seed_now, after_midnight);
+        assert_eq!(
+            since_ms,
+            at("2026-11-26T00:00:00Z").unix_timestamp() * 1000,
+            "the new day seeds from its own midnight"
+        );
+    }
+
+    /// Which keys make a ledger failure fatal: a day budget, an rpd limit
+    /// or a budget window — not minute windows, not a bare verifier.
+    #[test]
+    fn seeded_counter_dependence_covers_budget_rpd_and_windows_only() {
+        use llm_proxy_core::{
+            BudgetWindow, ClientKeySpec, KeyBudgetConfig, KeyWindowLimits, WindowMetric,
+            WindowPeriod,
+        };
+        let spec = |limits: Option<KeyWindowLimits>,
+                    budget: Option<KeyBudgetConfig>,
+                    windows: Vec<BudgetWindow>| ClientKeySpec::Policy {
+            verifier: secrecy::SecretString::from(TEST_PHC),
+            allow_models: Vec::new(),
+            allow_providers: Vec::new(),
+            limits,
+            budget,
+            windows,
+        };
+        let auth_with = |spec: ClientKeySpec| {
+            let mut auth = llm_proxy_core::AuthConfig::default();
+            auth.clients.insert("laptop".to_owned(), spec);
+            auth
+        };
+        assert!(
+            !depends_on_seeded_counters(&auth_with(spec(
+                Some(KeyWindowLimits {
+                    rpm: Some(60),
+                    ..KeyWindowLimits::default()
+                }),
+                None,
+                Vec::new(),
+            ))),
+            "rpm restarts empty by design"
+        );
+        assert!(
+            depends_on_seeded_counters(&auth_with(spec(
+                Some(KeyWindowLimits {
+                    rpd: Some(10),
+                    ..KeyWindowLimits::default()
+                }),
+                None,
+                Vec::new(),
+            ))),
+            "rpd is a seeded day counter"
+        );
+        let budget = KeyBudgetConfig {
+            usd_per_day: rust_decimal::Decimal::new(1, 0),
+            unestimatable: Default::default(),
+            assumed_max_output_tokens: 4096,
+        };
+        assert!(
+            depends_on_seeded_counters(&auth_with(spec(None, Some(budget), Vec::new()))),
+            "usd_per_day is a seeded day counter"
+        );
+        let window = BudgetWindow {
+            period: WindowPeriod::Week,
+            days: None,
+            hours: None,
+            metric: WindowMetric::Requests,
+            max: rust_decimal::Decimal::from(5_u32),
+            models: Vec::new(),
+        };
+        assert!(
+            depends_on_seeded_counters(&auth_with(spec(None, None, vec![window]))),
+            "a budget window is rebuilt from the ledger"
+        );
+        assert!(
+            !depends_on_seeded_counters(&auth_with(ClientKeySpec::Verifier(
+                secrecy::SecretString::from(TEST_PHC)
+            ))),
+            "a bare verifier carries no seeded counter"
+        );
+    }
+
     /// How many plain requests `laptop` is admitted after a restart at `now`
     /// over the ledger an earlier run left, and the refusal that follows:
     /// the config loaded from disk, its windows rebuilt, and the policy
@@ -2108,7 +2343,9 @@ verifier = "{phc}"
         )
         .expect("providers");
         let backend = std::sync::Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
-        rebuild_budget_windows(backend.as_ref(), &config, now).await;
+        rebuild_budget_windows(backend.as_ref(), &config, now)
+            .await
+            .expect("the seeded ledger rebuilds");
         let admission = llm_proxy_engine::PolicyAdmission::over_config_backend(
             &config.auth,
             &registry,

@@ -431,7 +431,7 @@ pub fn spend_since(
     // Exact decimal sums happen in Rust over the stored strings (the same
     // discipline as `sum_costs_by_group`).
     let mut stmt = conn.prepare(&format!(
-        "SELECT caller, cost_total FROM requests \
+        "SELECT caller, cost_total, request_id FROM requests \
          WHERE {admitted} AND cost_total IS NOT NULL",
     ))?;
     let mut spends: HashMap<Option<String>, rust_decimal::Decimal> = HashMap::new();
@@ -439,12 +439,13 @@ pub fn spend_since(
         Ok((
             row.get::<_, Option<String>>(0)?,
             row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
         ))
     })?;
     for row in mapped {
-        let (caller, cost_total) = row?;
+        let (caller, cost_total, request_id) = row?;
         let entry = spends.entry(caller).or_insert(rust_decimal::Decimal::ZERO);
-        *entry += parse_cost(cost_total)?;
+        *entry += parse_cost(cost_total, request_id.as_deref())?;
     }
     for row in &mut rows {
         if let Some(total) = spends.get(&row.caller) {
@@ -554,11 +555,21 @@ where
         .map_err(|error| UsageQueryError::Task(error.to_string()))?
 }
 
-fn parse_cost(value: Option<String>) -> Result<rust_decimal::Decimal, UsageQueryError> {
+/// Parses one stored cost value. A malformed value names its row
+/// (`request_id`, when the row had one) so the operator can repair that
+/// row instead of hunting the ledger for a bad decimal.
+fn parse_cost(
+    value: Option<String>,
+    request_id: Option<&str>,
+) -> Result<rust_decimal::Decimal, UsageQueryError> {
     match value {
         None => Ok(rust_decimal::Decimal::ZERO),
-        Some(text) => rust_decimal::Decimal::from_str_exact(&text)
-            .map_err(|_parse_error| UsageQueryError::Cost(text)),
+        Some(text) => rust_decimal::Decimal::from_str_exact(&text).map_err(|_parse_error| {
+            UsageQueryError::Cost(match request_id {
+                Some(request_id) => format!("request {request_id} cost {text:?}"),
+                None => text.clone(),
+            })
+        }),
     }
 }
 
@@ -651,7 +662,7 @@ fn sum_costs_by_group(
     let scope = scope_sql(source);
     let sql = format!(
         "SELECT {key} AS k, cost_input, cost_output, cost_cache_read, \
-         cost_cache_creation, cost_reasoning, cost_total \
+         cost_cache_creation, cost_reasoning, cost_total, request_id \
          FROM requests \
          WHERE COALESCE(received_at, completed_at) >= ?1{scope} AND cost_total IS NOT NULL"
     );
@@ -666,18 +677,19 @@ fn sum_costs_by_group(
             row.get::<_, Option<String>>(4)?,
             row.get::<_, Option<String>>(5)?,
             row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
         ))
     })?;
     for row in rows {
-        let (key, input, output, cache_read, cache_creation, reasoning, total) = row?;
+        let (key, input, output, cache_read, cache_creation, reasoning, total, request_id) = row?;
         let entry = sums.entry(key).or_insert([rust_decimal::Decimal::ZERO; 6]);
         let parts = [
-            parse_cost(input)?,
-            parse_cost(output)?,
-            parse_cost(cache_read)?,
-            parse_cost(cache_creation)?,
-            parse_cost(reasoning)?,
-            parse_cost(total)?,
+            parse_cost(input, request_id.as_deref())?,
+            parse_cost(output, request_id.as_deref())?,
+            parse_cost(cache_read, request_id.as_deref())?,
+            parse_cost(cache_creation, request_id.as_deref())?,
+            parse_cost(reasoning, request_id.as_deref())?,
+            parse_cost(total, request_id.as_deref())?,
         ];
         for (slot, part) in entry.iter_mut().zip(parts) {
             *slot += part;
@@ -922,7 +934,7 @@ fn spend_since_sync(path: &Path, since_ms: i64) -> Result<Vec<CallerModelUsage>,
     // Costs are summed as exact decimals in Rust, never as SQL floats.
     {
         let sql = format!(
-            "SELECT caller, model_requested, cost_total FROM requests \
+            "SELECT caller, model_requested, cost_total, request_id FROM requests \
              WHERE {admitted} AND cost_total IS NOT NULL"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -931,12 +943,13 @@ fn spend_since_sync(path: &Path, since_ms: i64) -> Result<Vec<CallerModelUsage>,
                 row.get::<_, Option<String>>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?;
         for row in rows {
-            let (caller, model, cost) = row?;
+            let (caller, model, cost, request_id) = row?;
             if let Some(usage) = caller.and_then(|caller| usage.get_mut(&(caller, model))) {
-                usage.cost += parse_cost(cost)?;
+                usage.cost += parse_cost(cost, request_id.as_deref())?;
             }
         }
     }
@@ -1076,6 +1089,54 @@ mod tests {
         assert_eq!(
             rows[0].spend, priced,
             "the cost sum must keep full decimal precision and exclude the cache hit"
+        );
+    }
+
+    /// A malformed stored cost poisons the whole sum, so the error must
+    /// name the offending row (its request id) for the operator to repair.
+    #[tokio::test]
+    async fn a_malformed_cost_error_names_the_offending_request_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(
+            &db,
+            RetentionPolicy {
+                max_age: None,
+                max_rows: None,
+                prune_every: std::time::Duration::from_secs(3600),
+            },
+        )
+        .expect("open ledger");
+        seed_day_row(
+            &bus,
+            "bad-row-1",
+            "key-a",
+            Some(Decimal::from_str_exact("1.00").expect("decimal")),
+            false,
+        );
+        tokio::task::spawn_blocking(move || EventBus::close(&bus))
+            .await
+            .expect("flush the ledger");
+        Connection::open(&db)
+            .expect("reopen ledger")
+            .execute(
+                "UPDATE requests SET cost_total = 'garbage' WHERE request_id = 'bad-row-1'",
+                [],
+            )
+            .expect("corrupt the stored cost");
+
+        let day_error = spend_since(&db, 0).expect_err("a malformed cost fails the day sum");
+        assert!(
+            day_error.to_string().contains("bad-row-1"),
+            "the error names the offending request: {day_error}"
+        );
+        let window_error = UsageReader::new(&db)
+            .spend_since(0)
+            .await
+            .expect_err("a malformed cost fails the window rebuild");
+        assert!(
+            window_error.to_string().contains("bad-row-1"),
+            "the window error names the offending request: {window_error}"
         );
     }
 
