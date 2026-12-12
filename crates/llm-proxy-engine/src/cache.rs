@@ -767,14 +767,37 @@ impl IdempotencyStore {
         };
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         self.sweep_expired(&mut table);
-        match table.entries.get_mut(&key) {
-            Some(IdemEntry::InFlight) => IdempotencyAcquire::InFlight,
+        // The exact (effective-scoped) key first.
+        enum Exact {
+            InFlight,
+            Completed {
+                stored: IdemMatch,
+                outcome: Box<StoredOutcome>,
+                completed_at: Instant,
+            },
+            Missing,
+        }
+        let exact = match table.entries.get(&key) {
+            Some(IdemEntry::InFlight) => Exact::InFlight,
             Some(IdemEntry::Completed {
                 matched: stored,
                 outcome,
                 completed_at,
                 ..
-            }) => {
+            }) => Exact::Completed {
+                stored: stored.clone(),
+                outcome: outcome.clone(),
+                completed_at: *completed_at,
+            },
+            None => Exact::Missing,
+        };
+        match exact {
+            Exact::InFlight => IdempotencyAcquire::InFlight,
+            Exact::Completed {
+                stored,
+                outcome,
+                completed_at,
+            } => {
                 if completed_at.elapsed() >= self.ttl {
                     // The replay window passed: the key is claimable again.
                     table.entries.insert(key.clone(), IdemEntry::InFlight);
@@ -789,12 +812,52 @@ impl IdempotencyStore {
                     && stored.provider == matched.provider
                     && stored.route_kind == matched.route_kind
                 {
-                    IdempotencyAcquire::Replay(outcome.clone())
+                    IdempotencyAcquire::Replay(outcome)
                 } else {
                     IdempotencyAcquire::BodyMismatch
                 }
             }
-            None => {
+            Exact::Missing => {
+                // No entry under this effective digest. Fall back to the
+                // raw-body match under the same caller + key: an identical
+                // re-sent raw body replays even if a guard rewrite changed
+                // the effective digest since, while a completed entry for
+                // this caller + key whose raw body (or route) differs is
+                // still a body mismatch, never a fresh claim.
+                let mut fallback_replay = None;
+                let mut fallback_exists = false;
+                for (stored_key, entry) in &table.entries {
+                    if stored_key.caller != caller || stored_key.idempotency_key != idempotency_key
+                    {
+                        continue;
+                    }
+                    let IdemEntry::Completed {
+                        matched: stored,
+                        outcome,
+                        completed_at,
+                        ..
+                    } = entry
+                    else {
+                        continue;
+                    };
+                    if completed_at.elapsed() >= self.ttl {
+                        continue;
+                    }
+                    fallback_exists = true;
+                    if stored.body_hash == matched.body_hash
+                        && stored.provider == matched.provider
+                        && stored.route_kind == matched.route_kind
+                    {
+                        fallback_replay = Some(outcome.clone());
+                        break;
+                    }
+                }
+                if let Some(outcome) = fallback_replay {
+                    return IdempotencyAcquire::Replay(outcome);
+                }
+                if fallback_exists {
+                    return IdempotencyAcquire::BodyMismatch;
+                }
                 table.entries.insert(key.clone(), IdemEntry::InFlight);
                 IdempotencyAcquire::Claim(IdempotencyClaim {
                     store: Arc::clone(self),
@@ -805,7 +868,6 @@ impl IdempotencyStore {
             }
         }
     }
-
     fn complete(&self, key: &IdemKey, matched: &IdemMatch, outcome: StoredOutcome) {
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         let generation = table.next_generation;
@@ -1237,14 +1299,29 @@ mod tests {
         );
 
         // Same raw body under a different effective digest (a changed
-        // guard rewrite): a fresh claim under the new key, not a mismatch
-        // and not a replay.
+        // guard rewrite): the raw-body fallback replays the stored
+        // outcome - neither a mismatch nor a fresh execution.
         assert!(
             matches!(
                 store.claim("caller-a", "key-1", "effective-b", &raw_a),
-                IdempotencyAcquire::Claim(_)
+                IdempotencyAcquire::Replay(_)
             ),
-            "a changed effective digest rekeys instead of mismatching"
+            "an identical raw body replays across a changed guard rewrite"
+        );
+
+        // Different raw body under a different effective digest: still a
+        // body mismatch, via the raw fallback under the same caller + key.
+        assert!(
+            matches!(
+                store.claim(
+                    "caller-a",
+                    "key-1",
+                    "effective-c",
+                    &matched("prov-a", messages, "raw-b")
+                ),
+                IdempotencyAcquire::BodyMismatch
+            ),
+            "a different raw body under the same key mismatches whatever the effective digest"
         );
 
         // Same effective scope and same raw body: replay.

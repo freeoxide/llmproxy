@@ -1537,11 +1537,11 @@ fn idempotency_step(
     // body bytes alone do not say which provider served them, so a key
     // reused across routes must not replay the first route's response
     // under the second's name, and the body-mismatch check compares raw
-    // digests. The claim key above is scoped by the effective
-    // (post-guard) digest instead, so a changed guard rewrite of the
-    // same raw body claims separately - neither a mismatch nor a replay
-    // of the old rewrite's outcome - while an identical re-sent body
-    // under the same guards replays.
+    // digests. The claim key is scoped by the effective (post-guard)
+    // digest, and the store falls back to the raw-body match under the
+    // same caller + key, so an identical re-sent raw body replays even
+    // if a guard rewrite changed since - while a different raw body
+    // under the same key is still a mismatch.
     let matched = IdemMatch::new(&req.provider_name, req.route_kind, &req.body_hash);
     match store.claim(&sharing.caller, key, &sharing.body_hash, &matched) {
         IdempotencyAcquire::Claim(claim) => Ok(IdempotencyStep::Claimed(claim)),

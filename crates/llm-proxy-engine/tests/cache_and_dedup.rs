@@ -3984,7 +3984,7 @@ async fn a_joiner_of_an_exhausted_share_gets_a_truncation_error_and_a_failed_row
 }
 
 #[tokio::test]
-async fn a_changed_guard_rewrite_rekeys_idempotency_without_a_raw_body_mismatch() {
+async fn an_identical_raw_body_replays_even_when_the_guard_rewrite_changed() {
     let upstream = CountingUpstream::new(Duration::ZERO);
     let endpoint = spawn_upstream(upstream.router()).await;
     let bus = Arc::new(RecordingBus::new());
@@ -4012,28 +4012,28 @@ async fn a_changed_guard_rewrite_rekeys_idempotency_without_a_raw_body_mismatch(
         .expect("first outcome stored");
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
 
-    // The identical raw body and key under a changed rewrite: not a body
-    // mismatch (the raw digest still matches) and not a replay of the old
-    // rewrite's outcome (the key is scoped by the effective digest), so it
-    // executes fresh under the new effective key.
+    // The identical raw body and key under a changed rewrite: the claim
+    // key is scoped by the effective digest, but the stored mismatch
+    // comparison is on the raw digest, so the re-sent body replays the
+    // stored outcome instead of mismatching or re-executing.
     *replacement.lock().expect("replacement lock") = "rewrite-b".to_owned();
     engine
         .execute(request())
         .await
-        .expect("changed rewrite is a fresh claim, not a mismatch");
+        .expect("changed rewrite replays on the raw match, not a mismatch");
     assert_eq!(
         upstream.calls.load(Ordering::SeqCst),
-        2,
-        "the effective digest rekeys the idempotency claim"
+        1,
+        "the identical raw body replays even though the effective digest changed"
     );
 
     engine
         .execute(request())
         .await
-        .expect("same rewrite replays its own outcome");
+        .expect("same rewrite replays the stored outcome");
     assert_eq!(
         upstream.calls.load(Ordering::SeqCst),
-        2,
+        1,
         "an identical body under the same rewrite replays"
     );
 }
