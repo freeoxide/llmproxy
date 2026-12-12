@@ -245,8 +245,9 @@ a vendor into the ledger, beside the proxy's own rows and marked reported.
   carries `source`. `/usage/keys` takes no parameter and lists the proxy's
   callers: a reported caller is a label an app chose, not a key. The
   `admin-ui` surface's `/usage/requests` and `/usage/summary` take the same
-  `source`. The MCP tool `usage_summary` has no argument for it and stays
-  observed-only.
+  `source`, and `/usage/requests` on both surfaces takes the same
+  `cursor`/`since`/`until` paging with the same validation. The MCP tool
+  `usage_summary` has no argument for it and stays observed-only.
 - The two routers are two constructors at each level, each reachable once:
   `UsageApi::read_only_router` and `UsageApi::router_with_ingest` in the api
   crate, and `read_only_admin_router` and `admin_router_with_ingest` in the
