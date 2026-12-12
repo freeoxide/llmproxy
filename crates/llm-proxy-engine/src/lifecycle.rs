@@ -1518,6 +1518,7 @@ fn process_sharing_key() -> &'static [u8; 32] {
         key
     })
 }
+
 /// Slot 4's outcome for one request.
 enum IdempotencyStep {
     /// The opt-in is off or the request carried no key: nothing to do.
