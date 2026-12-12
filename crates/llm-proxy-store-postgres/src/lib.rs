@@ -43,7 +43,7 @@ use async_trait::async_trait;
 use llm_proxy_core::WindowMetric;
 use llm_proxy_engine::{
     AdmissionBackend, EngineError, KeyPolicy, LeaseId, LimitWindow, MicroUsd, PolicyAdmission,
-    ReservationDemand, Settlement, WindowLoad,
+    ReservationDemand, Settlement, WindowBucket, WindowDemand, WindowLoad,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -1001,6 +1001,156 @@ impl PostgresAdmissionBackend {
         Ok(())
     }
 
+    /// Matches the lease's window holds against `repriced` and locks
+    /// each matched bucket's counter row, in (window_name, scope,
+    /// bucket_start) order, before anything is checked or moved, so
+    /// a refusal is judged (and a move lands) against the counters
+    /// as they stand, never a concurrent purge's or settlement's.
+    async fn lock_reprice_plans(
+        tx: &tokio_postgres::Transaction<'_>,
+        caller: &str,
+        lease_id: &Uuid,
+        repriced: &[WindowDemand],
+    ) -> Result<Vec<WindowHoldReprice>, EngineError> {
+        let caller = caller.to_owned();
+        // The lease's window holds in the order every other path takes
+        // window rows: (window_name, scope, bucket_start).
+        let hold_rows = tx
+            .query(
+                "SELECT window_name, scope, bucket_start, metric, reserved \
+                 FROM admission_lease_windows WHERE lease_id = $1 \
+                 ORDER BY window_name COLLATE \"C\", scope COLLATE \"C\", \
+                          bucket_start, metric COLLATE \"C\"",
+                &[lease_id],
+            )
+            .await
+            .map_err(|error| store_error(&error))?;
+
+        // Match every hold, then lock each matched bucket's counter row
+        // in that same order before anything is checked or moved, so a
+        // refusal is judged (and a move lands) against the counters as
+        // they stand, never a concurrent purge's or settlement's.
+        let mut plans: Vec<WindowHoldReprice> = Vec::new();
+        for hold in hold_rows {
+            let window_name: String = hold.get(0);
+            let scope: String = hold.get(1);
+            let bucket_start: i64 = hold.get(2);
+            let metric: String = hold.get(3);
+            let old_reserved: i64 = hold.get(4);
+            let Some(entry) = repriced
+                .iter()
+                .find(|entry| {
+                    entry.window.to_string() == window_name
+                        && entry.scope.as_ref() == scope
+                        && entry.metric.to_string() == metric
+                })
+                .cloned()
+            else {
+                continue;
+            };
+            if entry.reserved == u64::try_from(old_reserved.max(0)).unwrap_or(0) {
+                continue;
+            }
+            let counters = tx
+                .query_opt(
+                    "SELECT tokens, spent_usd, reserved_usd, requests, bucket_end \
+                     FROM admission_windows \
+                     WHERE caller = $1 AND window_name = $2 AND scope = $3 \
+                       AND bucket_start = $4 FOR UPDATE",
+                    &[&caller, &window_name, &scope, &bucket_start],
+                )
+                .await
+                .map_err(|error| store_error(&error))?
+                .map(|row| WindowRow {
+                    tokens: row.get(0),
+                    spent_usd: row.get(1),
+                    reserved_usd: row.get(2),
+                    requests: row.get(3),
+                    bucket_end: row.get(4),
+                });
+            plans.push(WindowHoldReprice {
+                window_name,
+                scope,
+                bucket_start,
+                metric,
+                old_reserved,
+                entry,
+                counters,
+            });
+        }
+
+        Ok(plans)
+    }
+
+    /// Moves one matched hold to its new amount inside `tx`: the bucket
+    /// counter by the same release-and-retake clamping settlement uses,
+    /// and the lease's stored row, so settlement and the purge release
+    /// exactly the new amount. A requests hold has no counter to move
+    /// (its count was final at admission), matching the in-memory
+    /// backend.
+    async fn move_repriced_hold(
+        tx: &tokio_postgres::Transaction<'_>,
+        caller: &str,
+        lease_id: &Uuid,
+        plan: &WindowHoldReprice,
+    ) -> Result<(), EngineError> {
+        let new_reserved = i64::try_from(plan.entry.reserved).unwrap_or(i64::MAX);
+        match plan.metric.as_str() {
+            METRIC_TOKENS => {
+                tx.execute(
+                    "UPDATE admission_windows \
+                     SET tokens = GREATEST(tokens - $1, 0) + $2 \
+                     WHERE caller = $3 AND window_name = $4 AND scope = $5 \
+                       AND bucket_start = $6",
+                    &[
+                        &plan.old_reserved,
+                        &new_reserved,
+                        &caller,
+                        &plan.window_name,
+                        &plan.scope,
+                        &plan.bucket_start,
+                    ],
+                )
+                .await
+                .map_err(|error| store_error(&error))?;
+            }
+            METRIC_COST => {
+                tx.execute(
+                    "UPDATE admission_windows \
+                     SET reserved_usd = GREATEST(reserved_usd - $1, 0) + $2 \
+                     WHERE caller = $3 AND window_name = $4 AND scope = $5 \
+                       AND bucket_start = $6",
+                    &[
+                        &plan.old_reserved,
+                        &new_reserved,
+                        &caller,
+                        &plan.window_name,
+                        &plan.scope,
+                        &plan.bucket_start,
+                    ],
+                )
+                .await
+                .map_err(|error| store_error(&error))?;
+            }
+            _ => {}
+        }
+        tx.execute(
+            "UPDATE admission_lease_windows SET reserved = $1 \
+             WHERE lease_id = $2 AND window_name = $3 AND scope = $4 \
+               AND bucket_start = $5 AND metric = $6",
+            &[
+                &new_reserved,
+                lease_id,
+                &plan.window_name,
+                &plan.scope,
+                &plan.bucket_start,
+                &plan.metric,
+            ],
+        )
+        .await
+        .map_err(|error| store_error(&error))?;
+        Ok(())
+    }
     /// Inserts the lease row for an admission that passed every check;
     /// the purge drops it after the TTL even if the owning replica
     /// crashes mid-request.
@@ -1079,6 +1229,111 @@ impl PostgresAdmissionBackend {
             }
         }
         Ok(LeaseId::new(id.to_string()))
+    }
+}
+
+/// One `admission_windows` counter row, as locked for a re-price.
+#[derive(Clone, Copy)]
+struct WindowRow {
+    tokens: i64,
+    spent_usd: i64,
+    reserved_usd: i64,
+    requests: i64,
+    bucket_end: i64,
+}
+
+/// One lease window hold matched by a re-pricing entry, with the
+/// counter row it was locked under (`None` when the bucket's row is
+/// already gone, as the in-memory backend treats a rolled-over bucket).
+struct WindowHoldReprice {
+    window_name: String,
+    scope: String,
+    bucket_start: i64,
+    metric: String,
+    old_reserved: i64,
+    entry: WindowDemand,
+    counters: Option<WindowRow>,
+}
+
+impl WindowHoldReprice {
+    /// The bucket the hold was taken in: its row's end when the row is
+    /// there, otherwise the end its window computes from its start.
+    fn bucket(&self) -> WindowBucket {
+        match self.counters {
+            Some(row) => WindowBucket {
+                start: self.bucket_start,
+                end: row.bucket_end,
+            },
+            None => self
+                .entry
+                .window
+                .bucket_containing(self.bucket_start)
+                .unwrap_or(WindowBucket {
+                    start: self.bucket_start,
+                    end: self.bucket_start,
+                }),
+        }
+    }
+
+    /// The refusal of a growth that would take this window past the
+    /// repricing entry's cap, in the shape `admit` returns for the
+    /// window: spent plus held, less the hold being replaced, plus the
+    /// new amount, clamped at zero, against the cap. A shrink (or a
+    /// hold no counter backs) never refuses.
+    fn growth_refusal(&self, now: i64) -> Option<EngineError> {
+        fn clamped(value: i64) -> u64 {
+            u64::try_from(value.max(0)).unwrap_or(0)
+        }
+        let counters = self.counters?;
+        let old = clamped(self.old_reserved);
+        if self.entry.reserved <= old {
+            return None;
+        }
+        let (projected, adjusted) = match self.metric.as_str() {
+            METRIC_TOKENS => {
+                // The tokens column carries used and held in one
+                // counter, so the adjusted load reports what remains
+                // once this hold is taken out of it.
+                let total = clamped(counters.tokens);
+                (
+                    total
+                        .saturating_sub(old)
+                        .saturating_add(self.entry.reserved),
+                    WindowLoad {
+                        used: total.saturating_sub(old),
+                        reserved: 0,
+                    },
+                )
+            }
+            METRIC_COST => {
+                let spent = clamped(counters.spent_usd);
+                let held = clamped(counters.reserved_usd);
+                (
+                    spent
+                        .saturating_add(held)
+                        .saturating_sub(old)
+                        .saturating_add(self.entry.reserved),
+                    WindowLoad {
+                        used: spent,
+                        reserved: held.saturating_sub(old),
+                    },
+                )
+            }
+            "requests" => {
+                let total = clamped(counters.requests);
+                (
+                    total
+                        .saturating_sub(old)
+                        .saturating_add(self.entry.reserved),
+                    WindowLoad {
+                        used: total.saturating_sub(old),
+                        reserved: 0,
+                    },
+                )
+            }
+            _ => return None,
+        };
+        (projected > self.entry.max).then(|| self.entry.exhausted(self.bucket(), now, adjusted))
     }
 }
 
@@ -1570,6 +1825,66 @@ impl AdmissionBackend for PostgresAdmissionBackend {
         )
         .await
         .map_err(|error| store_error(&error))?;
+        tx.commit().await.map_err(|error| store_error(&error))?;
+        Ok(())
+    }
+
+    async fn rekey_windows(
+        &self,
+        lease: &LeaseId,
+        repriced: &[WindowDemand],
+    ) -> Result<(), EngineError> {
+        let id = parse_lease_id(lease).map_err(|error| EngineError::Internal(error.to_string()))?;
+        let mut conn = self
+            .store
+            .connection()
+            .await
+            .map_err(|error| postgres_store_error(&error))?;
+        let tx = conn
+            .transaction()
+            .await
+            .map_err(|error| store_error(&error))?;
+        let row = tx
+            .query_opt(
+                "SELECT caller FROM admission_leases WHERE id = $1 FOR UPDATE",
+                &[&id],
+            )
+            .await
+            .map_err(|error| store_error(&error))?;
+        let Some(row) = row else {
+            tracing::warn!(
+                lease = lease.as_str(),
+                "admission rekey_windows for an unknown or purged lease; ignoring"
+            );
+            tx.rollback().await.map_err(|error| store_error(&error))?;
+            return Ok(());
+        };
+        let caller: String = row.get(0);
+        // Take the caller lock before any window row, as rekey and the
+        // settlement write do, so same-caller transactions queue here
+        // instead of interleaving counter checks and moves.
+        caller_xact_lock(&tx, &caller)
+            .await
+            .map_err(|error| store_error(&error))?;
+
+        let plans = Self::lock_reprice_plans(&tx, &caller, &id, repriced).await?;
+
+        // Check every growth before any counter moves, so a refusal
+        // leaves every hold (and therefore every later settlement and
+        // purge release) unchanged. Returning the refusal rolls the
+        // transaction back, dropping the counter locks taken above.
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        for plan in &plans {
+            if let Some(error) = plan.growth_refusal(now) {
+                return Err(error);
+            }
+        }
+
+        // Move every matched hold to its new amount (the counter
+        // and the lease's stored row; see move_repriced_hold).
+        for plan in &plans {
+            Self::move_repriced_hold(&tx, &caller, &id, plan).await?;
+        }
         tx.commit().await.map_err(|error| store_error(&error))?;
         Ok(())
     }

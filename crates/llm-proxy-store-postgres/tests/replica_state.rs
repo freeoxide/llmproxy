@@ -25,8 +25,9 @@ use llm_proxy_core::{
     WindowMetric,
 };
 use llm_proxy_engine::{
-    Admission, AdmissionClaim, AdmissionOutcome, Affinity, CooldownReason, Cooldowns, EngineError,
-    KeyPolicy, LimitWindow, RestingCooldown, Settlement, WindowRule,
+    Admission, AdmissionBackend, AdmissionClaim, AdmissionOutcome, Affinity, CooldownReason,
+    Cooldowns, EngineError, KeyPolicy, LeaseId, LimitWindow, ReservationDemand, RestingCooldown,
+    Settlement, WindowDemand, WindowRule,
 };
 use llm_proxy_protocol::core::ModelRef;
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived};
@@ -1644,4 +1645,335 @@ async fn settling_with_an_unplaceable_bucket_releases_the_hold_it_took() {
         0,
         "the hold is released into its own bucket and the unplaceable usage is not charged"
     );
+}
+/// One budget-window demand over the whole key, in the backend's units.
+fn window_demand(
+    window: LimitWindow,
+    metric: WindowMetric,
+    max: u64,
+    reserved: u64,
+) -> WindowDemand {
+    WindowDemand {
+        window,
+        scope: Arc::from(""),
+        metric,
+        max,
+        reserved,
+    }
+}
+
+fn cost_day(max: u64, reserved: u64) -> WindowDemand {
+    window_demand(LimitWindow::Day, WindowMetric::Cost, max, reserved)
+}
+
+fn cost_week(max: u64, reserved: u64) -> WindowDemand {
+    window_demand(LimitWindow::Week, WindowMetric::Cost, max, reserved)
+}
+
+fn tokens_day(max: u64, reserved: u64) -> WindowDemand {
+    window_demand(LimitWindow::Day, WindowMetric::Tokens, max, reserved)
+}
+
+/// One backend reservation on the given member and model "m", carrying
+/// only the given budget windows.
+fn backend_demand<'a>(
+    now: OffsetDateTime,
+    caller: &'a str,
+    member: &'a str,
+    windows: &'a [WindowDemand],
+) -> ReservationDemand<'a> {
+    ReservationDemand {
+        now,
+        caller,
+        member,
+        model: "m",
+        rpm: None,
+        tpm: None,
+        rpd: None,
+        budget_usd_per_day: None,
+        estimate_usd: None,
+        reserved_tokens: 0,
+        member_cap: None,
+        model_cap: None,
+        windows,
+    }
+}
+
+/// Settles a lease as a failed request that charged nothing, without
+/// waiting on the fire-and-forget trait method.
+async fn settle_failed_backend(
+    backend: &PostgresAdmissionBackend,
+    lease: &LeaseId,
+    now: OffsetDateTime,
+) {
+    backend
+        .settle_async(
+            lease,
+            &Settlement {
+                now,
+                succeeded: false,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle the lease");
+}
+
+/// The Postgres mirror of the in-memory backend's re-pricing contract: a
+/// growth past the cap is refused with nothing moved, a shrink and the
+/// restore of the original amount always succeed, and a growth within
+/// the cap is released in full by a later settlement.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn rekey_windows_growth_refusal_shrink_and_restore_are_atomic_on_postgres() {
+    let backend = PostgresAdmissionBackend::new(store().await);
+    let caller = format!(
+        "rekeywin-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let now = OffsetDateTime::now_utc();
+    let held = cost_day(100_000, 10_000);
+    let lease = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            std::slice::from_ref(&held),
+        ))
+        .await
+        .expect("the first hold fits");
+
+    let refused = backend
+        .rekey_windows(&lease, &[cost_day(100_000, 200_000)])
+        .await
+        .expect_err("growth past the cap must refuse");
+    assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            &[cost_day(100_000, 90_000)],
+        ))
+        .await
+        .expect("the refused growth left the original hold unchanged");
+    settle_failed_backend(&backend, &probe, now).await;
+
+    backend
+        .rekey_windows(&lease, &[cost_day(100_000, 5_000)])
+        .await
+        .expect("a shrink always succeeds");
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            &[cost_day(100_000, 95_000)],
+        ))
+        .await
+        .expect("the shrunk hold leaves the full remainder");
+    settle_failed_backend(&backend, &probe, now).await;
+    backend
+        .rekey_windows(&lease, std::slice::from_ref(&held))
+        .await
+        .expect("restoring the original hold succeeds");
+
+    backend
+        .rekey_windows(&lease, &[cost_day(100_000, 30_000)])
+        .await
+        .expect("growth within the cap succeeds");
+    settle_failed_backend(&backend, &lease, now).await;
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            &[cost_day(100_000, 100_000)],
+        ))
+        .await
+        .expect("settlement released the re-priced hold in full");
+    settle_failed_backend(&backend, &probe, now).await;
+}
+
+/// A tokens hold re-prices against the window's combined used-plus-held
+/// counter exactly as a cost hold does against spent plus reserved: a
+/// growth past the cap is refused (as the rate refusal tokens admit
+/// returns), and a growth within it is released in full at settlement.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn rekey_windows_grows_a_tokens_hold_and_settle_releases_it_on_postgres() {
+    let backend = PostgresAdmissionBackend::new(store().await);
+    let caller = format!(
+        "rekeywin-tokens-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let now = OffsetDateTime::now_utc();
+    let held = tokens_day(100_000, 10_000);
+    let lease = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            std::slice::from_ref(&held),
+        ))
+        .await
+        .expect("the first hold fits");
+
+    let refused = backend
+        .rekey_windows(&lease, &[tokens_day(100_000, 200_000)])
+        .await
+        .expect_err("growth past the cap must refuse");
+    assert!(matches!(refused, EngineError::RateLimited { .. }));
+
+    backend
+        .rekey_windows(&lease, &[tokens_day(100_000, 30_000)])
+        .await
+        .expect("growth within the cap succeeds");
+    settle_failed_backend(&backend, &lease, now).await;
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            &[tokens_day(100_000, 100_000)],
+        ))
+        .await
+        .expect("settlement released the re-priced tokens hold in full");
+    settle_failed_backend(&backend, &probe, now).await;
+}
+
+/// The whole move is refused when any one window would overflow: the
+/// day growth, which fits its own window, must not move either.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn rekey_windows_refuses_the_whole_move_when_any_window_would_overflow_on_postgres() {
+    let backend = PostgresAdmissionBackend::new(store().await);
+    let caller = format!(
+        "rekeywin-multi-{}",
+        OffsetDateTime::now_utc().unix_timestamp_nanos()
+    );
+    let now = OffsetDateTime::now_utc();
+    let day = cost_day(100_000, 10_000);
+    let week = cost_week(50_000, 10_000);
+    let lease = backend
+        .admit(&backend_demand(now, &caller, "a", &[day, week]))
+        .await
+        .expect("both holds fit");
+
+    let refused = backend
+        .rekey_windows(
+            &lease,
+            &[cost_day(100_000, 90_000), cost_week(50_000, 60_000)],
+        )
+        .await
+        .expect_err("the week window refuses the move");
+    assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            "a",
+            &[cost_day(100_000, 20_000), cost_week(50_000, 40_000)],
+        ))
+        .await
+        .expect("no hold moved");
+    settle_failed_backend(&backend, &probe, now).await;
+    settle_failed_backend(&backend, &lease, now).await;
+}
+
+/// An unknown lease is logged and ignored, exactly as rekey treats
+/// one: the call the failover ladder makes on a purged lease must not
+/// surface as a failure.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn rekey_windows_for_an_unknown_lease_is_a_noop_on_postgres() {
+    let backend = PostgresAdmissionBackend::new(store().await);
+    let unknown = LeaseId::new("00000000-0000-0000-0000-000000000001");
+    backend
+        .rekey_windows(&unknown, &[cost_day(100_000, 10_000)])
+        .await
+        .expect("an unknown lease is a no-op");
+}
+
+/// The sequence a failover drives, end to end on the shared store:
+/// admit on the first member, re-price the cost hold, move the slots
+/// to the second member, then settle - after which the window holds
+/// nothing, the slots are released on the new member, and the whole
+/// window can be held again.
+#[tokio::test]
+#[ignore = "needs a live Postgres; set LLM_PROXY_TEST_POSTGRES"]
+async fn admit_rekey_windows_rekey_settle_leaves_no_held_counters_on_postgres() {
+    let store = store().await;
+    let backend = PostgresAdmissionBackend::new(store.clone());
+    let nonce = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let caller = format!("rekeywin-seq-{nonce}");
+    let member_a = format!("rekeywin-seq-a-{nonce}");
+    let member_b = format!("rekeywin-seq-b-{nonce}");
+    let now = OffsetDateTime::now_utc();
+
+    let held = cost_day(100_000, 10_000);
+    let mut demand = backend_demand(now, &caller, &member_a, std::slice::from_ref(&held));
+    demand.member_cap = Some(10);
+    demand.model_cap = Some(10);
+    let lease = backend.admit(&demand).await.expect("the first hold fits");
+
+    backend
+        .rekey_windows(&lease, &[cost_day(100_000, 25_000)])
+        .await
+        .expect("growth within the cap succeeds");
+    backend
+        .rekey(&lease, &member_b, "m", Some(10), Some(10), None, None)
+        .await
+        .expect("the slot move succeeds");
+    settle_failed_backend(&backend, &lease, now).await;
+
+    let url = test_url().expect("LLM_PROXY_TEST_POSTGRES must be set");
+    let client = raw_client(&url).await;
+    let row = client
+        .query_one(
+            "SELECT spent_usd, reserved_usd FROM admission_windows WHERE caller = $1 AND window_name = 'day'",
+            &[&caller],
+        )
+        .await
+        .expect("read the window the hold was taken in");
+    assert_eq!(
+        (row.get::<_, i64>(0), row.get::<_, i64>(1)),
+        (0, 0),
+        "settlement released the re-priced hold and charged nothing"
+    );
+    for member in [&member_a, &member_b] {
+        let row = client
+            .query_one(
+                "SELECT count FROM admission_inflight_members WHERE member = $1",
+                &[member],
+            )
+            .await
+            .expect("read the member slot");
+        assert_eq!(
+            row.get::<_, i64>(0),
+            0,
+            "no in-flight slot remains on {member}"
+        );
+    }
+    let remaining = client
+        .query_one(
+            "SELECT count(*) FROM admission_leases WHERE caller = $1",
+            &[&caller],
+        )
+        .await
+        .expect("count the caller's leases");
+    assert_eq!(remaining.get::<_, i64>(0), 0, "the lease is settled away");
+
+    let probe = backend
+        .admit(&backend_demand(
+            now,
+            &caller,
+            &member_b,
+            &[cost_day(100_000, 100_000)],
+        ))
+        .await
+        .expect("settlement released the re-priced hold in full");
+    settle_failed_backend(&backend, &probe, now).await;
 }
