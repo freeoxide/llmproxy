@@ -2744,13 +2744,18 @@ async fn emit_in_band_guard_error(
     tx: &tokio::sync::mpsc::Sender<CoreEvent>,
     error: &EngineError,
 ) -> bool {
-    let kind = if matches!(error, EngineError::InvalidRequest(_)) {
-        CoreStreamErrorKind::InvalidRequest
-    } else {
-        CoreStreamErrorKind::Internal
+    // A rejection's reason is client-facing by design; a guard failure's
+    // detail is not - like the head path's generic 500, the client gets
+    // only the generic internal message and the detail stays in the
+    // ledger row the deferred failure writes.
+    let (kind, message) = match error {
+        EngineError::InvalidRequest(_) => {
+            (CoreStreamErrorKind::InvalidRequest, error.client_message())
+        }
+        _ => (CoreStreamErrorKind::Internal, "internal error".to_owned()),
     };
     let event = CoreEvent::Error {
-        error: llm_proxy_protocol::core::CoreStreamError::new(kind, error.client_message()),
+        error: llm_proxy_protocol::core::CoreStreamError::new(kind, message),
     };
     capture_lifecycle(ctx, &event);
     tx.send(event).await.is_ok()

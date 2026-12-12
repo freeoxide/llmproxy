@@ -683,16 +683,19 @@ async fn a_guard_error_after_commit_is_one_in_band_error_and_one_failure_row() {
     assert_eq!(text_deltas(&events), vec!["hello ".to_owned()]);
     let messages = error_messages(&events);
     assert_eq!(messages.len(), 1, "one in-band error: {events:?}");
-    assert!(
-        messages[0].contains("stream guard exploded"),
-        "the guard error reaches the client in-band: {}",
-        messages[0]
+    assert_eq!(
+        messages[0], "internal error",
+        "a guard failure reaches the client only as the generic internal message, like the head path"
     );
     let rows = terminal_rows(&bus, "req-guard-err");
     assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
     match &rows[0] {
-        Terminal::Failed(kind, _, output) => {
+        Terminal::Failed(kind, message, output) => {
             assert_eq!(kind, "Internal");
+            assert!(
+                message.contains("stream guard exploded"),
+                "the guard detail stays in the ledger row: {message}"
+            );
             assert_eq!(*output, 3, "usage reported before the error is billed");
         }
         other => panic!("guard error is a failure row, got {other:?}"),
