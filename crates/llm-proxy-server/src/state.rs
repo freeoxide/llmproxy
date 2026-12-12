@@ -77,6 +77,13 @@ pub struct AppState {
             >,
         >,
     >,
+    /// A fresh pair admission step built by the last successful engine
+    /// build, held pending until the caller swaps that engine in
+    /// (`Self::install_pending_pair_admission`): installing it during
+    /// the build would let requests on the old engine reserve against
+    /// new-registry rules before the swap. Behind a lock like the
+    /// rebuilder; `None` when no built-but-unswapped engine exists.
+    pending_pair_admission: Arc<std::sync::Mutex<Option<Arc<dyn llm_proxy_engine::Admission>>>>,
     /// Counter backend for single-node admission: held by the state so every
     /// engine built (initial and after a hot reload) rebuilds its rules from
     /// the live config and provider registry while keeping its counters.
@@ -284,6 +291,7 @@ impl AppState {
             admission_override: None,
             admission_override_is_pair: false,
             admission_rebuilder: Arc::new(std::sync::RwLock::new(None)),
+            pending_pair_admission: Arc::new(std::sync::Mutex::new(None)),
             admission_backend: Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new()),
             cooldowns: Arc::new(llm_proxy_engine::CooldownStore::new()),
             affinity: Arc::new(llm_proxy_engine::AffinityTable::default()),
@@ -390,7 +398,9 @@ impl AppState {
     /// override. The closure captures the backend (and, for a replica
     /// deployment, the shared store), so counters and in-flight leases
     /// survive the rebuild. When the override is the auth pair, the fresh
-    /// step swaps into the pair after a successful build.
+    /// step is held pending after a successful build and swaps into the
+    /// pair only when the caller installs it with the engine swap
+    /// (`Self::install_pending_pair_admission`).
     #[must_use]
     pub fn with_admission_rebuilder(
         self,
@@ -430,6 +440,47 @@ impl AppState {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.clone()
+    }
+
+    /// Installs the fresh pair admission step held from the last
+    /// successful build (see the `pending_pair_admission` field), if
+    /// any. The reload path calls this immediately before
+    /// [`Self::swap_engine`] with no await between, so requests never
+    /// observe new rules on the old engine; the lazy first build
+    /// installs it before the engine it built is cached. A no-op when
+    /// nothing is pending (plain and replica overrides never pend).
+    pub fn install_pending_pair_admission(&self) {
+        let fresh = {
+            let mut guard = self
+                .pending_pair_admission
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        if let Some(fresh) = fresh {
+            self.client_auth.replace_admission(fresh);
+        }
+    }
+
+    /// Holds a freshly built pair step pending the engine swap (see
+    /// [`Self::install_pending_pair_admission`]), replacing any step an
+    /// earlier unswapped build left behind.
+    fn store_pending_pair_admission(&self, fresh: Arc<dyn llm_proxy_engine::Admission>) {
+        let mut guard = self
+            .pending_pair_admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(fresh);
+    }
+
+    /// Discards any pending pair step without installing it: a new
+    /// pair build supersedes the last unswapped build.
+    fn clear_pending_pair_admission(&self) {
+        let mut guard = self
+            .pending_pair_admission
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
     }
 
     /// Replace the counter backend that single-node admission builds its rules
@@ -587,7 +638,12 @@ impl AppState {
                 );
             }
         }
-        self.build_engine_from_parts(&self.providers, egress)
+        let built = self.build_engine_from_parts(&self.providers, egress)?;
+        // The lazy first build goes live as soon as `engine()` caches
+        // it: install the pair step it built before returning, so the
+        // first serving engine and the pair agree.
+        self.install_pending_pair_admission();
+        Ok(built)
     }
 
     /// Builds an engine over an explicit registry and egress map — the
@@ -612,9 +668,11 @@ impl AppState {
     /// serving engine reads — is touched. When an admission rebuilder is
     /// installed ([`Self::with_admission_rebuilder`]), each build
     /// constructs a fresh admission step from `providers` over the shared
-    /// backend; when that step lives in the auth pair it swaps into the
-    /// pair only after the build succeeds, so a refused build changes
-    /// nothing live.
+    /// backend; when that step lives in the auth pair it is held
+    /// pending after a successful build and installs into the pair only
+    /// when the caller installs it together with swapping the engine
+    /// in (`Self::install_pending_pair_admission`), so a refused build
+    /// changes nothing live and the pair never leads the engine swap.
     pub fn build_engine_from_parts_with_config(
         &self,
         providers: &Arc<ProviderRegistry>,
@@ -644,9 +702,13 @@ impl AppState {
         if let Some(rebuild) = self.admission_rebuilder() {
             let fresh = rebuild(providers);
             if self.admission_override_is_pair {
-                // The engine enforces through the pair; the fresh rules
-                // swap into it below, after the build succeeds, under the
-                // pair's one write guard (authenticator untouched).
+                // The engine enforces through the pair. The fresh rules
+                // are held pending (any pending step from an earlier
+                // unswapped build is discarded) and install into the
+                // pair only when the caller swaps this engine in, so
+                // requests on the old engine never see new-registry
+                // rules and a refused build changes nothing live.
+                self.clear_pending_pair_admission();
                 pair_refresh = Some(fresh);
                 builder = builder.admission(self.admission_override.clone().unwrap_or_else(|| {
                     Arc::clone(&self.client_auth) as Arc<dyn llm_proxy_engine::Admission>
@@ -706,7 +768,7 @@ impl AppState {
         }
         let built = builder.build()?;
         if let Some(fresh) = pair_refresh {
-            self.client_auth.replace_admission(fresh);
+            self.store_pending_pair_admission(fresh);
         }
         Ok(Arc::new(built))
     }
@@ -1646,6 +1708,22 @@ mod tests {
             .build_engine_from_parts_with_config(&Arc::new(reloaded), HashMap::new(), &config)
             .expect("the rebuilt engine builds");
 
+        // The build alone changed nothing live: the pair still enforces
+        // the startup rules until the fresh step is installed together
+        // with the engine swap (the reload path installs it immediately
+        // before `swap_engine`, with no await between).
+        let still_unpriced = pair
+            .reserve(&laptop_claim("fresh"))
+            .await
+            .expect_err("the pair is untouched until the engine swap installs the fresh step");
+        assert!(
+            matches!(
+                still_unpriced,
+                llm_proxy_engine::EngineError::BudgetExhausted { .. }
+            ),
+            "got {still_unpriced:?}"
+        );
+        state.install_pending_pair_admission();
         // The pair now prices `fresh`...
         let fresh_lease = pair
             .reserve(&laptop_claim("fresh"))

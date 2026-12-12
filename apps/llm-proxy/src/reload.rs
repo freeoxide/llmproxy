@@ -152,9 +152,11 @@ pub async fn reload_registry(
     // Build and validate the replacement engine from the proposed config
     // before touching anything live — including the config snapshot the
     // serving engine reads, so a refused build really applies nothing. A
-    // successful build also refreshes the admission rules from the
+    // successful build also rebuilds the admission rules from the
     // reloaded registry (`AppState::with_admission_rebuilder`) over the
-    // same backend, so new pricing and caps apply with the engine swap. The
+    // same backend and holds them pending; they install into the auth
+    // pair immediately before the engine swap below (no await between),
+    // so new pricing and caps apply with the engine swap, never before. The
     // snapshot swap and the engine swap are two statements. This is safe
     // because the restart-required gate above guarantees the snapshots are
     // equal in everything the engine reads per stage (`[server]`, `[auth]`,
@@ -169,6 +171,12 @@ pub async fn reload_registry(
             )
         })?;
     let _previous_config = state.config_source().swap(next_config);
+    // Install the pair rules the candidate engine was built with in the
+    // same synchronous breath as the engine swap: requests still
+    // running on the old engine keep reserving against the old rules
+    // until this statement, and requests on the new engine see the
+    // new rules from the swap on.
+    state.install_pending_pair_admission();
     let _previous = state.swap_engine(engine);
     Ok(report)
 }
