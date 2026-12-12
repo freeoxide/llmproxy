@@ -437,20 +437,25 @@ return 1
 "#;
 
 /// `INCRBY` clamped at zero with its expiry as one atomic script, for
-/// a counter that must already exist: returns -1 and moves nothing
-/// when KEYS[1] is missing, otherwise increments by ARGV[1], resets a
-/// negative result to 0 keeping the TTL, or refreshes the expiry
-/// ARGV[2] for a non-negative result, and returns the new value.
+/// a counter that must already exist: returns {-1, 0} and moves
+/// nothing when KEYS[1] is missing, otherwise increments by ARGV[1],
+/// resets a negative result to 0 keeping the TTL, or refreshes the
+/// expiry ARGV[2] for a non-negative result, and returns {new value,
+/// delta actually applied} — the applied delta is the requested one
+/// unless the clamp engaged, when it is minus the amount that was
+/// there (so a caller logging an inverse move restores exactly what
+/// the clamp removed).
 pub(crate) const INCR_CLAMPED_EXPIRE: &str = r#"
 if redis.replicate_commands then redis.replicate_commands() end
-if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+if redis.call('EXISTS', KEYS[1]) == 0 then return {-1, 0} end
+local before = tonumber(redis.call('GET', KEYS[1]) or "0") or 0
 local v = redis.call('INCRBY', KEYS[1], ARGV[1])
 if v < 0 then
   redis.call('SET', KEYS[1], 0, 'KEEPTTL')
-  return 0
+  return {0, -math.max(before, 0)}
 end
 redis.call('EXPIRE', KEYS[1], ARGV[2])
-return v
+return {v, tonumber(ARGV[1]) or 0}
 "#;
 
 /// One budget window's check and hold as one atomic script (plan 04,
@@ -817,23 +822,34 @@ async fn decr_clamped(
 }
 
 /// Increments an existing `key` by `amount` clamped at zero and
-/// refreshes its TTL, in one atomic script: returns -1 when the key
-/// is missing (nothing moves), else the new value (0 when clamped).
+/// refreshes its TTL, in one atomic script: returns (-1, 0) when the
+/// key is missing (nothing moves), else (new value, delta actually
+/// applied) — the applied delta falls short of the requested shrink
+/// exactly when the clamp at zero engaged.
 async fn incr_clamped_expire(
     conn: &mut ConnectionManager,
     key: &str,
     amount: i64,
     ttl_secs: i64,
-) -> Result<i64, EngineError> {
-    redis::cmd("EVAL")
+) -> Result<(i64, i64), EngineError> {
+    let reply: Vec<i64> = redis::cmd("EVAL")
         .arg(INCR_CLAMPED_EXPIRE)
         .arg(1)
         .arg(key)
         .arg(amount)
         .arg(ttl_secs.max(1))
-        .query_async::<i64>(conn)
+        .query_async(conn)
         .await
-        .map_err(|error| store_error(&error))
+        .map_err(|error| store_error(&error))?;
+    if reply.len() != 2 {
+        return Err(EngineError::Internal(format!(
+            "admission store: clamped increment script answered {reply:?}"
+        )));
+    }
+    Ok((
+        reply.first().copied().unwrap_or(0),
+        reply.get(1).copied().unwrap_or(0),
+    ))
 }
 
 /// A reservation's amount for `INCRBY` and `DECRBY`.
@@ -1661,7 +1677,9 @@ impl RedisAdmissionBackend {
     /// Moves a rekey's day reservation by `new - record.reserved_usd` on
     /// the lease's own day key, so settle and the reaper release exactly
     /// what the lease now holds, and logs the inverse move in `undo`
-    /// for a rekey that fails afterwards. The move is the clamped
+    /// for a rekey that fails afterwards — for the delta actually
+    /// applied, so a shrink that clamps at zero is undone by exactly
+    /// what it removed. The move is the clamped
     /// increment script: a day key that has already expired moves
     /// nothing and logs nothing. This is the move alone: whether the
     /// budget allows it is [`Self::reprice_day_reservation`]'s check.
@@ -1677,14 +1695,18 @@ impl RedisAdmissionBackend {
             return Ok(());
         }
         let key = self.reserved_key(&record.caller, &record.day);
-        let moved = incr_clamped_expire(conn, &key, delta, DAY_TTL.as_secs() as i64).await?;
+        let (moved, applied) =
+            incr_clamped_expire(conn, &key, delta, DAY_TTL.as_secs() as i64).await?;
         if moved >= 0 {
             undo.push(if delta > 0 {
-                UndoStep::DecrClamped { key, amount: delta }
+                UndoStep::DecrClamped {
+                    key,
+                    amount: applied,
+                }
             } else {
                 UndoStep::Incr {
                     key,
-                    amount: -delta,
+                    amount: -applied,
                     ttl_secs: DAY_TTL.as_secs() as i64,
                 }
             });

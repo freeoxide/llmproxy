@@ -4687,3 +4687,96 @@ async fn a_settle_that_loses_the_claim_to_a_settle_returns_ok_and_charges_once()
         None
     );
 }
+
+/// Follow-up R Step 2.4: when a rekey's day-reservation shrink clamps
+/// at zero (the counter stands below the lease's reservation), the
+/// undo log records the amount actually removed — so when the rekey
+/// then fails at its CAS and drains, the counter returns to its
+/// pre-rekey value instead of gaining the un-removed remainder.
+#[tokio::test]
+async fn a_clamped_shrink_undoes_only_the_amount_actually_removed() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = rw_sunday();
+    let store = RedisStore::connect(&server.url(), "shrink-undo")
+        .await
+        .expect("connect");
+    let admission = replica_admission(budgeted("3"), pricing(), HashMap::new(), store.clone())
+        .with_clock({
+            let c = Arc::clone(&clock);
+            move || c()
+        });
+    let ticket = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("reserve");
+    let lease = ticket.lease.clone().expect("a lease");
+    let day = day_stamp(sunday);
+    let resv_key = format!("shrink-undo:ad:resv:key:{day}");
+    assert_eq!(server.get(&resv_key).as_deref(), Some("1000000"));
+
+    // The counter stands at only 100_000 (the rest already expired or
+    // was released elsewhere): a shrink to 200_000 clamps at zero and
+    // actually removes just 100_000.
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: () = raw
+        .set(&resv_key, "100000")
+        .await
+        .expect("seed the counter");
+
+    let backend = Arc::new(RedisAdmissionBackend::new(store.clone()));
+    let pause = server.pause_next(&["EVAL"], &format!(":lease:{}", lease.as_str()));
+    let task = {
+        let backend = Arc::clone(&backend);
+        let lease = lease.clone();
+        tokio::spawn(async move {
+            backend
+                .rekey(
+                    &lease,
+                    "b",
+                    "m",
+                    Some(2),
+                    Some(2),
+                    Some(200_000),
+                    Some(3_000_000),
+                )
+                .await
+        })
+    };
+    let waiter = pause.clone();
+    let triggered = tokio::task::spawn_blocking(move || waiter.wait_triggered())
+        .await
+        .expect("join the pause waiter");
+    assert!(triggered, "the rekey reached its compare-and-set");
+    let intervening = RedisAdmissionBackend::new(
+        RedisStore::connect(&server.url(), "shrink-undo")
+            .await
+            .expect("connect"),
+    );
+    rw_settle_failed(&intervening, &lease, sunday).await;
+    pause.release();
+    let outcome = task.await.expect("rekey task");
+    assert!(
+        matches!(outcome, Err(EngineError::Internal(_))),
+        "the CAS lost to the intervening settle, got {outcome:?}"
+    );
+    assert_eq!(
+        server.get(&resv_key).as_deref(),
+        Some("100000"),
+        "undo restored only the 100_000 the clamped shrink actually removed"
+    );
+    assert_eq!(
+        server.get(&format!("shrink-undo:lease:{}", lease.as_str())),
+        None
+    );
+    for slot in ["shrink-undo:ad:infl:m:b", "shrink-undo:ad:infl:mm:b:m"] {
+        assert!(
+            matches!(server.get(slot).as_deref(), None | Some("0")),
+            "slot {slot} released by the drained undo"
+        );
+    }
+}

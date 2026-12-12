@@ -1108,7 +1108,7 @@ fn handle_eval_cas_lease(db: &Arc<Db>, rest: &[String]) -> String {
 /// non-negative result. `rest` is script, count, key, delta, ttl.
 /// Pinned FNV-1a digest of crate::INCR_CLAMPED_EXPIRE: repin only together with the handler below.
 #[cfg(test)]
-const INCR_CLAMPED_EXPIRE_DIGEST: u64 = 0xf8c5_c3b8_b909_d649;
+const INCR_CLAMPED_EXPIRE_DIGEST: u64 = 0x8b54_f6d1_cff8_a37e;
 
 fn handle_eval_incr_clamped_expire(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(key), Some(delta), Some(ttl)) = (rest.get(2), rest.get(3), rest.get(4)) else {
@@ -1126,18 +1126,19 @@ fn handle_eval_incr_clamped_expire(db: &Arc<Db>, rest: &[String]) -> String {
         .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
         .cloned()
     else {
-        return integer(-1);
+        return reply2(-1, 0);
     };
-    let next = value.parse::<i64>().unwrap_or(0).saturating_add(delta);
+    let before = value.parse::<i64>().unwrap_or(0);
+    let next = before.saturating_add(delta);
     if next < 0 {
         map.insert(key.clone(), ("0".to_owned(), expiry));
-        return integer(0);
+        return reply2(0, -before.max(0));
     }
     map.insert(
         key.clone(),
         (next.to_string(), Some(now_ms() + ttl.saturating_mul(1_000))),
     );
-    integer(next)
+    reply2(next, delta)
 }
 
 /// The conditional expired-cooldown delete, natively: drop both keys
