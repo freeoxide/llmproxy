@@ -3982,3 +3982,58 @@ async fn a_joiner_of_an_exhausted_share_gets_a_truncation_error_and_a_failed_row
         "the exhausted replay records a failed row for the joiner, not a completed copy"
     );
 }
+
+#[tokio::test]
+async fn a_changed_guard_rewrite_rekeys_idempotency_without_a_raw_body_mismatch() {
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let bus = Arc::new(RecordingBus::new());
+    let replacement = Arc::new(std::sync::Mutex::new("rewrite-a".to_owned()));
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint)]).expect("registry");
+    let mut config = test_config();
+    config.server.idempotency = IdempotencyConfig {
+        enabled: true,
+        ttl: Duration::from_secs(3600),
+        max_entries: 1024,
+    };
+    let engine = EngineBuilder::new(config)
+        .providers(Arc::new(registry))
+        .guard(Arc::new(RewriteGuard {
+            replacement: Arc::clone(&replacement),
+        }))
+        .event_bus(Arc::clone(&bus) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+    let request = || engine_request(false, "idem raw prompt", "caller-a", Some("idem-rw"));
+
+    engine
+        .execute(request())
+        .await
+        .expect("first outcome stored");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+    // The identical raw body and key under a changed rewrite: not a body
+    // mismatch (the raw digest still matches) and not a replay of the old
+    // rewrite's outcome (the key is scoped by the effective digest), so it
+    // executes fresh under the new effective key.
+    *replacement.lock().expect("replacement lock") = "rewrite-b".to_owned();
+    engine
+        .execute(request())
+        .await
+        .expect("changed rewrite is a fresh claim, not a mismatch");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "the effective digest rekeys the idempotency claim"
+    );
+
+    engine
+        .execute(request())
+        .await
+        .expect("same rewrite replays its own outcome");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "an identical body under the same rewrite replays"
+    );
+}

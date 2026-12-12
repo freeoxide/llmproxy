@@ -1512,15 +1512,17 @@ fn idempotency_step(
             "Idempotency-Key is longer than {MAX_IDEMPOTENCY_KEY_LEN} characters"
         )));
     }
-    // The match carries the provider route and the sharing (effective)
-    // digest: body bytes alone do not say which provider served them,
-    // so a key reused across routes must not replay the first route's
-    // response under the second's name, and a changed guard rewrite of
-    // the same raw body is a different effective request. Because the
-    // effective digest digests the raw body hash in, a re-sent identical
-    // body under the same guards still matches.
-    let matched = IdemMatch::new(&req.provider_name, req.route_kind, &sharing.body_hash);
-    match store.claim(&sharing.caller, key, &matched) {
+    // The match carries the provider route and the RAW body digest:
+    // body bytes alone do not say which provider served them, so a key
+    // reused across routes must not replay the first route's response
+    // under the second's name, and the body-mismatch check compares raw
+    // digests. The claim key above is scoped by the effective
+    // (post-guard) digest instead, so a changed guard rewrite of the
+    // same raw body claims separately - neither a mismatch nor a replay
+    // of the old rewrite's outcome - while an identical re-sent body
+    // under the same guards replays.
+    let matched = IdemMatch::new(&req.provider_name, req.route_kind, &req.body_hash);
+    match store.claim(&sharing.caller, key, &sharing.body_hash, &matched) {
         IdempotencyAcquire::Claim(claim) => Ok(IdempotencyStep::Claimed(claim)),
         IdempotencyAcquire::InFlight => Err(EngineError::IdempotencyInFlight),
         IdempotencyAcquire::Replay(outcome) => Ok(IdempotencyStep::Replay(outcome)),

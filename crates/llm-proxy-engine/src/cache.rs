@@ -687,6 +687,10 @@ impl Drop for IdempotencyClaim {
 struct IdemKey {
     caller: String,
     idempotency_key: String,
+    /// The effective (post-guard) body digest: the key scope. A changed
+    /// guard rewrite of the same raw body claims separately under its
+    /// own effective digest instead of colliding with the old outcome.
+    effective_body_hash: String,
 }
 
 enum IdemEntry {
@@ -714,7 +718,9 @@ struct IdemTable {
 /// The in-process `Idempotency-Key` store (plan 06 step 3, backlog 24):
 /// claims a key before budget checks, replays the stored response for a
 /// matching retry within the TTL, and reports in-flight conflicts (409) only
-/// while the first request runs. Keys are caller-scoped. Failures are not
+/// while the first request runs. Keys are scoped by caller and by the
+/// effective (post-guard) body digest, while the stored match compares
+/// the raw body digest. Failures are not
 /// stored: a retry after a failed first attempt executes again. Completed
 /// outcomes are swept once past the TTL and bounded FIFO at `max_entries`,
 /// mirroring [`MemoryCache`].
@@ -751,11 +757,13 @@ impl IdempotencyStore {
         self: &Arc<Self>,
         caller: &str,
         idempotency_key: &str,
+        effective_body_hash: &str,
         matched: &IdemMatch,
     ) -> IdempotencyAcquire {
         let key = IdemKey {
             caller: caller.to_owned(),
             idempotency_key: idempotency_key.to_owned(),
+            effective_body_hash: effective_body_hash.to_owned(),
         };
         let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
         self.sweep_expired(&mut table);
@@ -958,7 +966,7 @@ mod tests {
         key: &str,
         matched: &IdemMatch,
     ) -> IdempotencyAcquire {
-        store.claim("caller-a", key, matched)
+        store.claim("caller-a", key, &matched.body_hash, matched)
     }
 
     fn complete_key(store: &Arc<IdempotencyStore>, key: &str, matched: &IdemMatch) {
@@ -1198,5 +1206,54 @@ mod tests {
             text: "0123456789".to_owned(),
         });
         assert!(share.collected().is_empty(), "a zero cap records nothing");
+    }
+    #[test]
+    fn the_idempotency_key_scopes_by_effective_digest_but_mismatch_compares_raw() {
+        let store = Arc::new(IdempotencyStore::new(Duration::from_secs(60), 16));
+        let messages = ProviderRouteKind::Messages;
+        let raw_a = matched("prov-a", messages, "raw-a");
+        let claim = store.claim("caller-a", "key-1", "effective-a", &raw_a);
+        let IdempotencyAcquire::Claim(claim) = claim else {
+            panic!("first claim succeeds");
+        };
+        claim.complete(StoredOutcome {
+            response: None,
+            events: Vec::new(),
+        });
+
+        // Same effective key scope, different raw body: mismatch (the raw
+        // comparison decides), not a replay.
+        assert!(
+            matches!(
+                store.claim(
+                    "caller-a",
+                    "key-1",
+                    "effective-a",
+                    &matched("prov-a", messages, "raw-b")
+                ),
+                IdempotencyAcquire::BodyMismatch
+            ),
+            "under one effective key the raw digest decides the mismatch"
+        );
+
+        // Same raw body under a different effective digest (a changed
+        // guard rewrite): a fresh claim under the new key, not a mismatch
+        // and not a replay.
+        assert!(
+            matches!(
+                store.claim("caller-a", "key-1", "effective-b", &raw_a),
+                IdempotencyAcquire::Claim(_)
+            ),
+            "a changed effective digest rekeys instead of mismatching"
+        );
+
+        // Same effective scope and same raw body: replay.
+        assert!(
+            matches!(
+                store.claim("caller-a", "key-1", "effective-a", &raw_a),
+                IdempotencyAcquire::Replay(_)
+            ),
+            "identical raw and effective digests replay"
+        );
     }
 }
