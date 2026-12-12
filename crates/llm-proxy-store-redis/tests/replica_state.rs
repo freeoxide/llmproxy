@@ -2422,9 +2422,9 @@ async fn a_lease_whose_record_cannot_be_completed_takes_back_what_it_took() {
 }
 
 /// Two reapers racing over the same expired lease must release its
-/// counters exactly once: the record is claimed by the DEL reply count,
-/// so the loser of the race releases nothing and no counter dips
-/// negative.
+/// counters exactly once: settlement claims the lease by comparing
+/// the stored record bytes inside the one script, so the loser of
+/// the race releases nothing and no counter dips negative.
 #[tokio::test]
 async fn reaping_twice_concurrently_releases_once() {
     let server = TestRedis::start().expect("bind the in-process test Redis");
@@ -2460,8 +2460,9 @@ async fn reaping_twice_concurrently_releases_once() {
 }
 
 /// Two concurrent settles of one lease must release its counters once:
-/// the lease is claimed by the DEL reply count, so the loser of the race
-/// returns before touching any counter.
+/// the lease is claimed by comparing the stored record bytes inside
+/// the one settlement script, so the loser re-reads a gone lease on
+/// its retry and returns without touching any counter twice.
 #[tokio::test]
 async fn a_lease_settled_twice_releases_its_counters_once() {
     let server = TestRedis::start().expect("bind the in-process test Redis");
