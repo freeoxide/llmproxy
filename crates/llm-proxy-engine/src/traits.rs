@@ -339,7 +339,9 @@ pub struct AdmissionTicket {
     /// implementations build by hand).
     pub requested_model: Option<String>,
     /// The route or provider name the claim was made for (what per-key
-    /// provider allowlists matched at reserve time).
+    /// provider allowlists matched at reserve time). Informational
+    /// only: the route does not change on failover, so `rekey` never
+    /// reads it — it records where the reservation started.
     pub provider: Option<String>,
     /// The USD estimate made at reserve, in micro-USD, when the key
     /// carries a daily budget or a cost window counted the request.
