@@ -488,10 +488,13 @@ pub trait AdmissionBackend: std::fmt::Debug + Send + Sync {
     /// the reserved amount of the entry in repriced with the same
     /// (window, scope, metric). A grown hold that would take its
     /// window's spent plus held past the entry's max refuses the whole
-    /// move with EngineError::BudgetExhausted, leaving every hold
-    /// unchanged; the lease record keeps the new amounts, so settlement
-    /// releases exactly them. Holds with no matching entry keep their
-    /// amount.
+    /// move with the metric's usual exhaustion error (the same mapping
+    /// `admit` uses through `WindowDemand::exhausted`):
+    /// `EngineError::BudgetExhausted` for a cost window,
+    /// `EngineError::RateLimited` for token and request windows. Every
+    /// hold is left unchanged; the lease record keeps the new amounts,
+    /// so settlement releases exactly them. Holds with no matching
+    /// entry keep their amount.
     ///
     /// The default fails closed: a backend that tracks budget windows
     /// must implement this rather than silently leave the first member's
@@ -499,9 +502,10 @@ pub trait AdmissionBackend: std::fmt::Debug + Send + Sync {
     ///
     /// # Errors
     ///
-    /// EngineError::BudgetExhausted when a grown hold would exceed its
-    /// window's cap, EngineError::Internal from the default
-    /// implementation.
+    /// The metric's usual exhaustion error when a grown hold would
+    /// exceed its window's cap (`EngineError::BudgetExhausted` for
+    /// cost, `EngineError::RateLimited` for tokens and requests),
+    /// `EngineError::Internal` from the default implementation.
     async fn rekey_windows(
         &self,
         _lease: &LeaseId,
