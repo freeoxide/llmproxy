@@ -604,6 +604,318 @@ async fn a_settle_racing_a_rekey_on_the_real_server_never_resurrects_the_lease()
     }
 }
 
+async fn raw_get(raw: &mut redis::aio::ConnectionManager, key: &str) -> Option<String> {
+    use redis::AsyncCommands;
+    raw.get(key).await.expect("read key")
+}
+
+async fn assert_slot_held(raw: &mut redis::aio::ConnectionManager, key: &str) {
+    assert_eq!(
+        raw_get(raw, key).await.as_deref(),
+        Some("1"),
+        "slot {key} is held"
+    );
+}
+
+async fn assert_slot_released(raw: &mut redis::aio::ConnectionManager, key: &str) {
+    let value = raw_get(raw, key).await;
+    assert!(
+        value.is_none() || value.as_deref() == Some("0"),
+        "slot {key} ended released, got {value:?}"
+    );
+}
+
+fn priced(member: &str, model: &str) -> HashMap<(String, String), ModelPricing> {
+    HashMap::from([(
+        (member.to_owned(), model.to_owned()),
+        ModelPricing {
+            input: "0.001".parse().expect("decimal"),
+            output: "0.001".parse().expect("decimal"),
+            ..ModelPricing::default()
+        },
+    )])
+}
+/// R9 live: a successful rekey moves the in-flight slots — the old
+/// member/model slots end released, the new ones are held, the
+/// record names the new pair, and settling the rekeyed lease
+/// releases the new slots (never the old ones twice).
+#[tokio::test]
+#[ignore = "needs a live Redis; set LLM_PROXY_TEST_REDIS"]
+async fn rekey_moves_the_slots_on_the_real_server() {
+    let store = store().await;
+    let caller = fresh_caller("rekeymove");
+    let member_a = fresh_caller("mova");
+    let model_a = fresh_caller("modya");
+    let member_b = fresh_caller("movb");
+    let model_b = fresh_caller("modyb");
+    let pricing_map = priced(&member_a, &model_a);
+    let caps: HashMap<String, (Option<u32>, HashMap<String, u32>)> = HashMap::from([
+        (
+            member_a.clone(),
+            (Some(1), HashMap::from([(model_a.clone(), 1)])),
+        ),
+        (
+            member_b.clone(),
+            (Some(1), HashMap::from([(model_b.clone(), 1)])),
+        ),
+    ]);
+    let backend = Arc::new(RedisAdmissionBackend::new(store.clone()));
+    let admission = llm_proxy_engine::PolicyAdmission::over_backend(
+        HashMap::from([(caller.clone(), KeyPolicy::default())]),
+        pricing_map,
+        caps,
+        Arc::clone(&backend) as Arc<dyn llm_proxy_engine::AdmissionBackend>,
+    );
+    let claim_a = AdmissionClaim {
+        caller: &caller,
+        provider: &member_a,
+        member: &member_a,
+        model: &model_a,
+        requested_model: &model_a,
+        body_hash: "h",
+        estimated_input_tokens: 500,
+        max_output_tokens: Some(500),
+    };
+    let mut raw = conn_of().await;
+    let slot = |member: &str, model: Option<&str>| match model {
+        Some(model) => format!("livesrv:ad:infl:mm:{member}:{model}"),
+        None => format!("livesrv:ad:infl:m:{member}"),
+    };
+
+    let ticket = admission
+        .reserve(&claim_a)
+        .await
+        .expect("the lease to rekey on the real server");
+    let lease = ticket.lease.clone().expect("a lease");
+    assert_slot_held(&mut raw, &slot(&member_a, None)).await;
+    assert_slot_held(&mut raw, &slot(&member_a, Some(&model_a))).await;
+
+    backend
+        .rekey(&lease, &member_b, &model_b, Some(1), Some(1), None, None)
+        .await
+        .expect("the rekey lands on the real server");
+
+    assert_slot_released(&mut raw, &slot(&member_a, None)).await;
+    assert_slot_released(&mut raw, &slot(&member_a, Some(&model_a))).await;
+    assert_slot_held(&mut raw, &slot(&member_b, None)).await;
+    assert_slot_held(&mut raw, &slot(&member_b, Some(&model_b))).await;
+    let record = raw_get(&mut raw, &format!("livesrv:lease:{}", lease.as_str()))
+        .await
+        .expect("the lease record stands");
+    assert!(
+        record.contains(&format!("\"member\":\"{member_b}\""))
+            && record.contains(&format!("\"model\":\"{model_b}\"")),
+        "the record names the new pair: {record}"
+    );
+
+    backend
+        .settle_async(
+            &lease,
+            &Settlement {
+                now: OffsetDateTime::now_utc(),
+                succeeded: true,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settle the rekeyed lease");
+    assert_slot_released(&mut raw, &slot(&member_b, None)).await;
+    assert_slot_released(&mut raw, &slot(&member_b, Some(&model_b))).await;
+}
+
+/// R9 live: a Redis error mid-admission rolls back through the one
+/// undo log on the real server. The model slot key is seeded with a
+/// hash, so its increment fails WRONGTYPE after the member slot and
+/// the window counters were already taken; every one of those
+/// counters must end at zero and the lease must be gone. Unique
+/// member and model names keep the seeded key out of other tests.
+#[tokio::test]
+#[ignore = "needs a live Redis; set LLM_PROXY_TEST_REDIS"]
+async fn an_error_mid_admission_rolls_back_every_counter_on_the_real_server() {
+    use redis::AsyncCommands;
+    let store = store().await;
+    let caller = fresh_caller("rollback");
+    let member = fresh_caller("rbm");
+    let model = fresh_caller("rbx");
+    let keys = HashMap::from([(
+        caller.clone(),
+        KeyPolicy {
+            windows: vec![
+                WindowRule::new(
+                    LimitWindow::Week,
+                    WindowMetric::Tokens,
+                    1_000_000,
+                    Vec::new(),
+                ),
+                WindowRule::new(
+                    LimitWindow::Week,
+                    WindowMetric::Cost,
+                    100_000_000,
+                    Vec::new(),
+                ),
+            ],
+            limits: KeyWindowLimits {
+                rpm: Some(100),
+                tpm: Some(1_000_000),
+                rpd: None,
+            },
+            budget: Some(KeyBudgetConfig {
+                usd_per_day: "10".parse().expect("decimal"),
+                unestimatable: UnestimatableCostPolicy::Reject,
+                assumed_max_output_tokens: 100,
+            }),
+            ..KeyPolicy::default()
+        },
+    )]);
+    let pricing_map = HashMap::from([(
+        (member.clone(), model.clone()),
+        ModelPricing {
+            input: "0.001".parse().expect("decimal"),
+            output: "0.001".parse().expect("decimal"),
+            ..ModelPricing::default()
+        },
+    )]);
+    let caps: HashMap<String, (Option<u32>, HashMap<String, u32>)> = HashMap::from([(
+        member.clone(),
+        (Some(1), HashMap::from([(model.clone(), 1)])),
+    )]);
+    let admission = replica_admission(keys, pricing_map, caps, store);
+    let claim_rb = AdmissionClaim {
+        caller: &caller,
+        provider: &member,
+        member: &member,
+        model: &model,
+        requested_model: &model,
+        body_hash: "h",
+        estimated_input_tokens: 500,
+        max_output_tokens: Some(500),
+    };
+    let mut raw = conn_of().await;
+    let model_slot = format!("livesrv:ad:infl:mm:{member}:{model}");
+    let _: () = raw.hset(&model_slot, "seed", "1").await.expect("seed HSET");
+
+    let error = admission
+        .reserve(&claim_rb)
+        .await
+        .expect_err("the wrong-type model slot fails the admission");
+    let _: i64 = raw.del(&model_slot).await.expect("remove the seed");
+    assert!(
+        matches!(error, EngineError::Internal(_)),
+        "a Redis failure surfaces as Internal, got {error:?}"
+    );
+
+    let member_slot: Option<String> = raw
+        .get(format!("livesrv:ad:infl:m:{member}"))
+        .await
+        .expect("read the member slot");
+    assert!(
+        member_slot.is_none() || member_slot.as_deref() == Some("0"),
+        "the member slot taken before the failure was rolled back, got {member_slot:?}"
+    );
+    let mut seen = 0_usize;
+    for pattern in [
+        format!("livesrv:ad:rq:*:{caller}:*"),
+        format!("livesrv:ad:win:{caller}:*"),
+        format!("livesrv:ad:tok:{caller}:*"),
+        format!("livesrv:ad:resv:{caller}:*"),
+    ] {
+        let counter_keys: Vec<String> = raw.keys(&pattern).await.expect("scan counters");
+        for key in counter_keys {
+            seen += 1;
+            let value: Option<String> = raw.get(&key).await.expect("read counter");
+            assert!(
+                value.is_none() || value.as_deref() == Some("0"),
+                "counter {key} was rolled back, got {value:?}"
+            );
+        }
+    }
+    assert!(
+        seen > 0,
+        "the admission had moved counters before it failed"
+    );
+}
+
+/// R9 live: the conditional expired-cooldown delete on the real
+/// server — an expired record is available and deleted by the read;
+/// a fresh record read repeatedly stands (and a non-numeric stored
+/// reset is overwritten by the next write, never an error). The
+/// interleave itself — a fresh write landing between the reader's
+/// GET and its conditional delete — is pinned deterministically by
+/// the mirror test of the same invariant.
+#[tokio::test]
+#[ignore = "needs a live Redis; set LLM_PROXY_TEST_REDIS"]
+async fn expired_cooldowns_delete_conditionally_on_the_real_server() {
+    use redis::AsyncCommands;
+    let store = store().await;
+    let cooldowns = RedisCooldowns::new(store);
+    let now = OffsetDateTime::now_utc();
+    let mut raw = conn_of().await;
+
+    let member = fresh_caller("cdcond");
+    cooldowns
+        .cooldown_provider(
+            &member,
+            now - Duration::from_secs(10),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    assert!(
+        cooldowns.provider_available(&member, now).await,
+        "an expired reset reads as available"
+    );
+    let gone: Option<String> = raw
+        .get(format!("livesrv:cd:p:{member}"))
+        .await
+        .expect("read the expired key");
+    assert_eq!(gone, None, "the expired record was deleted by the read");
+
+    cooldowns
+        .cooldown_provider(
+            &member,
+            now + Duration::from_secs(60),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    for _ in 0..3 {
+        assert!(
+            !cooldowns.provider_available(&member, now).await,
+            "a fresh reset reads as cooling"
+        );
+    }
+    let standing: Option<String> = raw
+        .get(format!("livesrv:cd:p:{member}"))
+        .await
+        .expect("read the fresh key");
+    assert!(standing.is_some(), "the fresh record was not deleted");
+
+    let legacy = fresh_caller("cdlegacy");
+    let _: () = raw
+        .set(format!("livesrv:cd:p:{legacy}"), "not-a-number")
+        .await
+        .expect("seed a non-numeric reset");
+    cooldowns
+        .cooldown_provider(
+            &legacy,
+            now + Duration::from_secs(60),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    assert!(
+        !cooldowns.provider_available(&legacy, now).await,
+        "the write landed over the non-numeric stored value on the real server"
+    );
+    let stored: Option<String> = raw
+        .get(format!("livesrv:cd:p:{legacy}"))
+        .await
+        .expect("read the rewritten key");
+    assert!(
+        stored
+            .as_ref()
+            .is_some_and(|value| value.parse::<i64>().is_ok()),
+        "the stored reset is numeric again, got {stored:?}"
+    );
+}
 fn cluster_url() -> Option<String> {
     std::env::var("LLM_PROXY_TEST_REDIS_CLUSTER").ok()
 }
@@ -618,6 +930,42 @@ async fn tagged_get(raw: &mut redis::aio::ConnectionManager, key: &str) -> Strin
     raw.get(key).await.expect("tagged get")
 }
 
+async fn cluster_rekey_and_settle(store: &RedisStore, raw: &mut redis::aio::ConnectionManager) {
+    let rekey_caller = fresh_caller("clusterrekey");
+    let rekey_keys = HashMap::from([(rekey_caller.clone(), KeyPolicy::default())]);
+    let rekey_admission = replica_admission(rekey_keys, pricing(), HashMap::new(), store.clone());
+    let ticket = rekey_admission
+        .reserve(&claim(&rekey_caller))
+        .await
+        .expect("a tagged claim to rekey");
+    let rekey_lease = ticket.lease.clone().expect("a lease");
+    let member_b = fresh_caller("clustermovb");
+    RedisAdmissionBackend::new(store.clone())
+        .rekey(&rekey_lease, &member_b, "m", Some(2), Some(2), None, None)
+        .await
+        .expect("a tagged rekey runs on the cluster");
+    let record = tagged_get(
+        raw,
+        &format!("{{llm-proxy-test}}:lease:{}", rekey_lease.as_str()),
+    )
+    .await;
+    assert!(
+        record.contains(&format!("\"member\":\"{member_b}\"")),
+        "the record names the new member: {record}"
+    );
+    RedisAdmissionBackend::new(store.clone())
+        .settle_async(
+            &rekey_lease,
+            &Settlement {
+                now: OffsetDateTime::now_utc(),
+                succeeded: true,
+                usage_tokens: None,
+                charged_usd: None,
+            },
+        )
+        .await
+        .expect("settling the rekeyed lease releases its slots");
+}
 /// R7 on a real cluster: an untagged prefix is refused at connect with
 /// the hash-tag remedy named, and a tagged deployment runs a budget
 /// window admission, a settlement, a rekey and a cooldown write with
@@ -686,28 +1034,7 @@ async fn cluster_mode_requires_a_hash_tag_and_tagged_keys_never_crossslot() {
         other => panic!("the settled usage still fills the windows, got {other:?}"),
     }
 
-    // Rekey on the cluster.
-    let rekey_caller = fresh_caller("clusterrekey");
-    let rekey_keys = HashMap::from([(rekey_caller.clone(), KeyPolicy::default())]);
-    let rekey_admission = replica_admission(rekey_keys, pricing(), HashMap::new(), store.clone());
-    let ticket = rekey_admission
-        .reserve(&claim(&rekey_caller))
-        .await
-        .expect("a tagged claim to rekey");
-    let rekey_lease = ticket.lease.clone().expect("a lease");
-    RedisAdmissionBackend::new(store.clone())
-        .rekey(&rekey_lease, "b", "m", Some(2), Some(2), None, None)
-        .await
-        .expect("a tagged rekey runs on the cluster");
-    let record = tagged_get(
-        &mut raw,
-        &format!("{{llm-proxy-test}}:lease:{}", rekey_lease.as_str()),
-    )
-    .await;
-    assert!(
-        record.contains("\"member\":\"b\""),
-        "the record names the new member: {record}"
-    );
+    cluster_rekey_and_settle(&store, &mut raw).await;
 
     // Cooldown write on the cluster.
     let cooldowns = RedisCooldowns::new(store);

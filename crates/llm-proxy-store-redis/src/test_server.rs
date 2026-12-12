@@ -811,6 +811,10 @@ fn clamp_string_at_zero(db: &Arc<Db>, key: &str) {
     }
 }
 
+/// Pinned FNV-1a digest of crate::SETTLE_LEASE: repin only together with the handler below.
+#[cfg(test)]
+const SETTLE_LEASE_DIGEST: u64 = 0x1bb0_e602_7a16_c4da;
+
 fn handle_eval_settle_lease(db: &Arc<Db>, rest: &[String]) -> String {
     let Some(numkeys) = rest.get(1).and_then(|value| value.parse::<usize>().ok()) else {
         return error("EVAL arguments are not numbers");
@@ -925,6 +929,10 @@ fn settle_lease_windows_mirror(db: &Arc<Db>, keys: &[String], argv: &[String], l
 /// The clamped-decrement script, natively: a missing key stays
 /// missing, an existing key decrements and clamps at zero keeping
 /// its expiry. `rest` is script, count, key, amount.
+/// Pinned FNV-1a digest of crate::DECR_CLAMPED: repin only together with the handler below.
+#[cfg(test)]
+const DECR_CLAMPED_DIGEST: u64 = 0xd4f3_a1b7_f3aa_c29c;
+
 fn handle_eval_decr_clamped(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(key), Some(amount)) = (rest.get(2), rest.get(3)) else {
         return error("EVAL needs one key and one argument");
@@ -939,6 +947,10 @@ fn handle_eval_decr_clamped(db: &Arc<Db>, rest: &[String]) -> String {
 /// listing in the holds hash and, only when that removal claimed it,
 /// decrement the counter clamped at zero. `rest` is script, count,
 /// counter key, holds key, amount, lease.
+/// Pinned FNV-1a digest of crate::RELEASE_HOLD: repin only together with the handler below.
+#[cfg(test)]
+const RELEASE_HOLD_DIGEST: u64 = 0xaaa3_af69_ebd2_9338;
+
 fn handle_eval_release_hold(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(counter), Some(holds), Some(amount), Some(lease)) =
         (rest.get(2), rest.get(3), rest.get(4), rest.get(5))
@@ -957,6 +969,10 @@ fn handle_eval_release_hold(db: &Arc<Db>, rest: &[String]) -> String {
 /// The lease compare-and-set script, natively: store the new record
 /// only when the stored one still equals the expected, keeping any
 /// expiry. `rest` is script, count, key, expected, new value.
+/// Pinned FNV-1a digest of crate::CAS_LEASE: repin only together with the handler below.
+#[cfg(test)]
+const CAS_LEASE_DIGEST: u64 = 0x82bf_d920_dc25_cb78;
+
 fn handle_eval_cas_lease(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(key), Some(expected), Some(value)) = (rest.get(2), rest.get(3), rest.get(4)) else {
         return error("EVAL needs one key and two arguments");
@@ -983,6 +999,10 @@ fn handle_eval_cas_lease(db: &Arc<Db>, rest: &[String]) -> String {
 /// answers -1 and moves nothing; an existing key increments, clamps
 /// at zero keeping its expiry, or refreshes its expiry for a
 /// non-negative result. `rest` is script, count, key, delta, ttl.
+/// Pinned FNV-1a digest of crate::INCR_CLAMPED_EXPIRE: repin only together with the handler below.
+#[cfg(test)]
+const INCR_CLAMPED_EXPIRE_DIGEST: u64 = 0xf8c5_c3b8_b909_d649;
+
 fn handle_eval_incr_clamped_expire(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(key), Some(delta), Some(ttl)) = (rest.get(2), rest.get(3), rest.get(4)) else {
         return error("EVAL needs one key and two arguments");
@@ -1016,6 +1036,10 @@ fn handle_eval_incr_clamped_expire(db: &Arc<Db>, rest: &[String]) -> String {
 /// The conditional expired-cooldown delete, natively: drop both keys
 /// only when the stored reset is still at or before now. `rest` is
 /// script, count, reset key, reason key, now unix-ms.
+/// Pinned FNV-1a digest of crate::cooldowns::DELETE_EXPIRED_COOLDOWN: repin only together with the handler below.
+#[cfg(test)]
+const DELETE_EXPIRED_COOLDOWN_DIGEST: u64 = 0x2cf9_a404_ad2b_f8a3;
+
 fn handle_eval_delete_expired_cooldown(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(key), Some(why_key), Some(now)) = (rest.get(2), rest.get(3), rest.get(4)) else {
         return error("EVAL needs two keys and one argument");
@@ -1038,6 +1062,18 @@ fn handle_eval_delete_expired_cooldown(db: &Arc<Db>, rest: &[String]) -> String 
     integer(1)
 }
 
+/// FNV-1a (64-bit) over a script's bytes: the digest pinned beside
+/// each mirror handler, so editing a Lua script without revisiting
+/// its native handler fails the guard test below.
+#[cfg(test)]
+fn script_digest(script: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in script.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(script), Some(numkeys)) = (rest.first(), rest.get(1)) else {
         return error("EVAL needs a script and the number of keys");
@@ -1076,6 +1112,10 @@ fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
 /// later reset is stored, store the reset and its reason with one
 /// expiry. `rest` follows the script and its key count: reset key,
 /// reason key, until, ttl seconds, reason.
+/// Pinned FNV-1a digest of crate::cooldowns::SET_IF_GREATER: repin only together with the handler below.
+#[cfg(test)]
+const SET_IF_GREATER_DIGEST: u64 = 0x0f24_15e6_15bf_d511;
+
 fn handle_eval_set_if_greater(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(key), Some(why_key), Some(until), Some(ttl), Some(reason)) = (
         rest.get(2),
@@ -1107,6 +1147,10 @@ fn handle_eval_set_if_greater(db: &Arc<Db>, rest: &[String]) -> String {
 /// The increment-with-expiry script, natively: `INCRBY` the key by the
 /// amount and set its TTL, returning the new value. A missing or
 /// expired key starts at zero, as `INCRBY` does.
+/// Pinned FNV-1a digest of crate::INCR_AND_EXPIRE: repin only together with the handler below.
+#[cfg(test)]
+const INCR_AND_EXPIRE_DIGEST: u64 = 0x758f_968b_afb1_4da0;
+
 fn handle_eval_incr_and_expire(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(key), Some(amount), Some(ttl)) = (rest.get(2), rest.get(3), rest.get(4)) else {
         return error("EVAL needs one key and two arguments");
@@ -1169,6 +1213,10 @@ fn reap_dead_budget_holds(
 /// spent added for a cost window), else increment the counter, expire
 /// it, list the hold and expire the listing. Answers the three
 /// integers the Lua returns.
+/// Pinned FNV-1a digest of crate::ADMIT_BUDGET_WINDOW: repin only together with the handler below.
+#[cfg(test)]
+const ADMIT_BUDGET_WINDOW_DIGEST: u64 = 0xa5cc_c3ec_fc33_77cd;
+
 fn handle_eval_admit_budget_window(db: &Arc<Db>, rest: &[String]) -> String {
     let Some(numkeys) = rest.get(1).and_then(|value| value.parse::<usize>().ok()) else {
         return error("EVAL arguments are not numbers");
@@ -1687,6 +1735,64 @@ mod tests {
 
     /// A transaction answers its commands at `EXEC`, every one of them, and
     /// they are in place for the next command.
+    /// R9 guard: every Lua script the mirror emulates is pinned by
+    /// digest beside its handler. Editing a script constant without
+    /// revisiting the handler (and repinning) fails here.
+    #[test]
+    fn every_script_digest_still_matches_its_mirror_handler() {
+        for (name, digest, pinned) in [
+            (
+                "INCR_AND_EXPIRE",
+                script_digest(crate::INCR_AND_EXPIRE),
+                INCR_AND_EXPIRE_DIGEST,
+            ),
+            (
+                "DECR_CLAMPED",
+                script_digest(crate::DECR_CLAMPED),
+                DECR_CLAMPED_DIGEST,
+            ),
+            (
+                "RELEASE_HOLD",
+                script_digest(crate::RELEASE_HOLD),
+                RELEASE_HOLD_DIGEST,
+            ),
+            (
+                "CAS_LEASE",
+                script_digest(crate::CAS_LEASE),
+                CAS_LEASE_DIGEST,
+            ),
+            (
+                "INCR_CLAMPED_EXPIRE",
+                script_digest(crate::INCR_CLAMPED_EXPIRE),
+                INCR_CLAMPED_EXPIRE_DIGEST,
+            ),
+            (
+                "ADMIT_BUDGET_WINDOW",
+                script_digest(crate::ADMIT_BUDGET_WINDOW),
+                ADMIT_BUDGET_WINDOW_DIGEST,
+            ),
+            (
+                "SETTLE_LEASE",
+                script_digest(crate::SETTLE_LEASE),
+                SETTLE_LEASE_DIGEST,
+            ),
+            (
+                "SET_IF_GREATER",
+                script_digest(crate::cooldowns::SET_IF_GREATER),
+                SET_IF_GREATER_DIGEST,
+            ),
+            (
+                "DELETE_EXPIRED_COOLDOWN",
+                script_digest(crate::cooldowns::DELETE_EXPIRED_COOLDOWN),
+                DELETE_EXPIRED_COOLDOWN_DIGEST,
+            ),
+        ] {
+            assert_eq!(
+                digest, pinned,
+                "{name} changed: revisit its mirror handler in test_server.rs and repin its digest"
+            );
+        }
+    }
     #[test]
     fn a_multi_exec_transaction_runs_its_queue_whole() {
         let db = Arc::new(Db::default());
