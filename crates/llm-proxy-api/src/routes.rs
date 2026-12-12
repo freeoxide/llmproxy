@@ -466,6 +466,7 @@ pub fn parse_requests_window(
         cursor,
     })
 }
+
 async fn requests(
     State(state): State<UsageState>,
     Query(params): Query<RequestsParams>,
