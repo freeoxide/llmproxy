@@ -444,11 +444,25 @@ impl AppState {
 
     /// Installs the fresh pair admission step held from the last
     /// successful build (see the `pending_pair_admission` field), if
-    /// any. The reload path calls this immediately before
-    /// [`Self::swap_engine`] with no await between, so requests never
-    /// observe new rules on the old engine; the lazy first build
-    /// installs it before the engine it built is cached. A no-op when
-    /// nothing is pending (plain and replica overrides never pend).
+    /// any.
+    ///
+    /// The pending step is one global slot on this state, not tied to
+    /// the build that filled it, and installing it and swapping the
+    /// engine are two statements. What is guaranteed is narrow: on
+    /// the reload path the install runs immediately before
+    /// [`Self::swap_engine`] with no await between, and the lazy
+    /// first build installs it before the engine it built is cached.
+    /// Requests can therefore still observe the new rules for the
+    /// window between the install and the swap, and a build that
+    /// fills the slot must be followed by the install and the swap
+    /// on the same task. Concurrent builders through the public
+    /// [`Self::build_engine_from_parts`] /
+    /// [`Self::build_engine_from_parts_with_config`] path can
+    /// consume or clear another build's pending step, leaving the
+    /// swapped engine enforcing the previous rules; serialising
+    /// concurrent builders is the embedder's responsibility. A no-op
+    /// when nothing is pending (plain and replica overrides never
+    /// pend).
     pub fn install_pending_pair_admission(&self) {
         let fresh = {
             let mut guard = self
@@ -652,6 +666,14 @@ impl AppState {
     /// policies and concurrency caps) is rebuilt against the new registry,
     /// since caps live on providers. The config snapshot is the one this
     /// state's source currently serves.
+    ///
+    /// When the admission override is the auth pair, a successful
+    /// build fills the one pending-pair slot (see
+    /// [`Self::install_pending_pair_admission`]): the caller must
+    /// install that step and swap this engine in on the same task,
+    /// with no await between, and must not race another builder
+    /// through this path — that serialisation is the embedder's
+    /// responsibility.
     pub fn build_engine_from_parts(
         &self,
         providers: &Arc<ProviderRegistry>,
@@ -672,7 +694,11 @@ impl AppState {
     /// pending after a successful build and installs into the pair only
     /// when the caller installs it together with swapping the engine
     /// in (`Self::install_pending_pair_admission`), so a refused build
-    /// changes nothing live and the pair never leads the engine swap.
+    /// changes nothing live. The pending step occupies the one slot
+    /// described on [`Self::install_pending_pair_admission`]: a build
+    /// that fills it must be followed by the install and the engine
+    /// swap on the same task, and concurrent builders through this
+    /// public path are the embedder's responsibility to serialise.
     pub fn build_engine_from_parts_with_config(
         &self,
         providers: &Arc<ProviderRegistry>,
@@ -705,9 +731,9 @@ impl AppState {
                 // The engine enforces through the pair. The fresh rules
                 // are held pending (any pending step from an earlier
                 // unswapped build is discarded) and install into the
-                // pair only when the caller swaps this engine in, so
-                // requests on the old engine never see new-registry
-                // rules and a refused build changes nothing live.
+                // pair only when the caller installs and swaps (see
+                // install_pending_pair_admission for the narrow
+                // guarantee); a refused build changes nothing live.
                 self.clear_pending_pair_admission();
                 pair_refresh = Some(fresh);
                 builder = builder.admission(self.admission_override.clone().unwrap_or_else(|| {
@@ -902,6 +928,12 @@ impl AppState {
     /// Swaps in a freshly built engine (plan 07 step 11): new requests use
     /// it; in-flight requests keep running on the engine they already hold.
     /// Returns the previous engine, if one had been built.
+    ///
+    /// For an engine built over the auth pair, call
+    /// [`Self::install_pending_pair_admission`] immediately before
+    /// this, on the same task with no await between (see that
+    /// method); concurrent builders through the public build path
+    /// are the embedder's responsibility to serialise.
     #[must_use]
     pub fn swap_engine(&self, engine: Arc<Engine>) -> Option<Arc<Engine>> {
         self.engine.replace(engine).and_then(|result| result.ok())
