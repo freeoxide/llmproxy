@@ -23,6 +23,11 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default TCP/TLS connect deadline for upstream requests.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default cap on a non-streaming upstream response body (`send` and
+/// `send_raw` success paths), in bytes: 64 MiB. A body that crosses the cap
+/// fails without being buffered whole.
+pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Protocol-neutral HTTP client for upstream LLM providers, owning a
 /// connection-pooled [`reqwest::Client`].
 #[derive(Clone)]
@@ -32,6 +37,7 @@ pub struct ProxyClient {
     stream_idle_timeout: Duration,
     upstream_headers_timeout: Duration,
     connect_timeout: Duration,
+    max_response_body_bytes: usize,
 }
 
 impl fmt::Debug for ProxyClient {
@@ -41,6 +47,7 @@ impl fmt::Debug for ProxyClient {
             .field("stream_idle_timeout", &self.stream_idle_timeout)
             .field("upstream_headers_timeout", &self.upstream_headers_timeout)
             .field("connect_timeout", &self.connect_timeout)
+            .field("max_response_body_bytes", &self.max_response_body_bytes)
             .finish()
     }
 }
@@ -81,6 +88,7 @@ impl ProxyClient {
             stream_idle_timeout: timeouts.idle,
             upstream_headers_timeout: timeouts.first_byte,
             connect_timeout: timeouts.connect,
+            max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
         })
     }
 
@@ -107,6 +115,17 @@ impl ProxyClient {
         self
     }
 
+    /// Override the cap on a non-streaming upstream response body
+    /// ([`Self::send`] and [`Self::send_raw`] success paths); the default is
+    /// [`DEFAULT_MAX_RESPONSE_BODY_BYTES`] (64 MiB). The body is read
+    /// incrementally and the read stops the moment the cap is crossed.
+    /// `0` means unlimited. Streaming responses ([`Self::send_stream`]) are
+    /// not capped by this option.
+    pub fn with_max_response_body_bytes(mut self, max: usize) -> Self {
+        self.max_response_body_bytes = max;
+        self
+    }
+
     /// Build a client with phase-shaped timeouts (backlog 8, BUG-14): the
     /// connect deadline goes to the pool builder (reqwest freezes it at
     /// client construction), first-byte and idle are per-request deadlines.
@@ -125,6 +144,7 @@ impl ProxyClient {
             stream_idle_timeout: timeouts.idle,
             upstream_headers_timeout: timeouts.first_byte,
             connect_timeout: timeouts.connect,
+            max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
         })
     }
 
@@ -169,6 +189,10 @@ impl ProxyClient {
 
     /// Sends a non-streaming request and returns the response body bytes.
     /// Sets `Content-Type: application/json` but not `Accept: text/event-stream`.
+    /// The body is read incrementally under the
+    /// [`Self::with_max_response_body_bytes`] cap and the stream idle
+    /// timeout, so an oversized or stalled body fails instead of being
+    /// buffered without bound.
     pub async fn send(&self, req: ProxyRequest) -> Result<Vec<u8>, ProviderError> {
         let builder = self.build_request(reqwest::Method::POST, &req, false, true);
 
@@ -187,7 +211,7 @@ impl ProxyClient {
                 })
                 .and_then(|result| result.map_err(provider_error_from_reqwest))?;
 
-        check_status(resp).await
+        check_status(resp, self.max_response_body_bytes, self.stream_idle_timeout).await
     }
 
     /// Sends a streaming request; returns [`ProviderError::Api`] for status >= 400
@@ -242,12 +266,16 @@ impl ProxyClient {
     ///
     /// A bodiless request sends no body and no `Content-Type`; any other
     /// request without a caller content type is sent as JSON. Status >= 400
-    /// is a [`ProviderError::Api`], exactly as for [`Self::send`].
+    /// is a [`ProviderError::Api`], exactly as for [`Self::send`]. The
+    /// success body is read incrementally under the
+    /// [`Self::with_max_response_body_bytes`] cap and the stream idle
+    /// timeout.
     ///
     /// # Errors
     ///
-    /// [`ProviderError`] for transport failures, the headers deadline, and
-    /// upstream error statuses.
+    /// [`ProviderError`] for transport failures, the headers deadline, a
+    /// body that crosses the response-body cap or stalls past the idle
+    /// timeout, and upstream error statuses.
     pub async fn send_raw(
         &self,
         method: reqwest::Method,
@@ -294,12 +322,14 @@ impl ProxyClient {
         let status = resp.status().as_u16();
         let content_type = header(reqwest::header::CONTENT_TYPE);
         let content_disposition = header(reqwest::header::CONTENT_DISPOSITION);
-        let body = resp.bytes().await.map_err(provider_error_from_reqwest)?;
+        let body =
+            read_success_body_bounded(resp, self.max_response_body_bytes, self.stream_idle_timeout)
+                .await?;
         Ok(UpstreamResponse {
             status,
             content_type,
             content_disposition,
-            body: body.to_vec(),
+            body,
         })
     }
 }
@@ -463,15 +493,56 @@ fn error_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn check_status(resp: reqwest::Response) -> Result<Vec<u8>, ProviderError> {
+async fn check_status(
+    resp: reqwest::Response,
+    max_response_body_bytes: usize,
+    idle: Duration,
+) -> Result<Vec<u8>, ProviderError> {
     if resp.status().as_u16() >= 400 {
         let status = resp.status().as_u16();
         let headers = error_headers(&resp);
         let body_text = read_error_body_bounded(resp, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
         return Err(ProviderError::api_with_headers(status, body_text, headers));
     }
-    let body = resp.bytes().await.map_err(provider_error_from_reqwest)?;
-    Ok(body.to_vec())
+    read_success_body_bounded(resp, max_response_body_bytes, idle).await
+}
+
+/// Reads a success body incrementally under a byte cap and an idle timeout.
+///
+/// `cap == 0` means unlimited. The moment a chunk would cross a non-zero
+/// cap this returns an error naming the cap and drops the stream, so the
+/// rest of the body is never read and the connection is not returned to
+/// the pool. A chunk arriving after `idle` of silence fails through
+/// [`IdleTimeoutStream`], exactly as a stalled stream does.
+async fn read_success_body_bounded(
+    resp: reqwest::Response,
+    cap: usize,
+    idle: Duration,
+) -> Result<Vec<u8>, ProviderError> {
+    let mapped = resp.bytes_stream().map_err(provider_error_from_reqwest);
+    let inner: Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send>> = Box::pin(mapped);
+    let mut stream = IdleTimeoutStream::new(inner, idle);
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.try_next().await? {
+        if cap != 0 {
+            let exceeds = body
+                .len()
+                .checked_add(chunk.len())
+                .is_none_or(|total| total > cap);
+            if exceeds {
+                return Err(ProviderError::Http {
+                    message: format!(
+                        "upstream response body exceeded max_response_body_bytes \
+                         ({cap} bytes); aborting without reading the rest of the body"
+                    ),
+                    timeout: false,
+                    redirect: false,
+                });
+            }
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Converts a reqwest failure into a [`ProviderError::Http`], dropping the
@@ -1554,6 +1625,200 @@ mod tests {
             Ok(None) => panic!("expected idle-timeout error, stream ended cleanly instead"),
             Err(_) => panic!("idle timeout did not fire within 5s"),
         }
+    }
+
+    /// An unbounded upstream whose chunk production is counted, so a test
+    /// can observe the client dropping the connection instead of draining it.
+    async fn infinite_chunks_handler(
+        axum::extract::State(counter): axum::extract::State<
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        >,
+    ) -> axum::response::Response {
+        use std::sync::atomic::Ordering;
+        let stream = futures::stream::unfold(counter, |counter| async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let chunk = bytes::Bytes::from(vec![b'x'; 1024 * 1024]);
+            Some((Ok::<_, std::convert::Infallible>(chunk), counter))
+        });
+        (
+            StatusCode::OK,
+            [("Content-Type", "application/octet-stream")],
+            Body::from_stream(stream),
+        )
+            .into_response()
+    }
+
+    async fn fixed_body_handler() -> String {
+        "x".repeat(4096)
+    }
+
+    async fn wait_for_counter_to_stabilize(
+        counter: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> usize {
+        use std::sync::atomic::Ordering;
+        let mut count = counter.load(Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let next = counter.load(Ordering::SeqCst);
+            if next == count {
+                return count;
+            }
+            count = next;
+            if tokio::time::Instant::now() >= deadline {
+                return count;
+            }
+        }
+    }
+
+    /// T1 regression: a non-streaming (and a raw) body larger than the
+    /// configured cap fails naming the cap, and the connection is dropped
+    /// after only a few upstream chunks rather than draining an unbounded
+    /// body.
+    #[tokio::test]
+    async fn body_over_cap_fails_and_drops_the_connection() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        let counter = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/test",
+                axum::routing::get(infinite_chunks_handler).post(infinite_chunks_handler),
+            )
+            .with_state(Arc::clone(&counter));
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_max_response_body_bytes(1024);
+
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("the cap must fire instead of reading an unbounded body forever");
+        let error = sent.expect_err("a body over the cap must fail");
+        assert!(
+            matches!(
+                &error,
+                ProviderError::Http {
+                    timeout: false,
+                    redirect: false,
+                    ..
+                }
+            ),
+            "the cap failure is a non-timeout transport error, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("max_response_body_bytes") && message.contains("1024"),
+            "the cap error must name the cap, got: {message}"
+        );
+        let produced = wait_for_counter_to_stabilize(&counter).await;
+        assert!(
+            produced <= 16,
+            "the upstream must be dropped after a few 1 MiB chunks, produced {produced}"
+        );
+
+        let raw = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_raw(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+            ),
+        )
+        .await
+        .expect("the raw cap must fire instead of draining the body");
+        let raw_error = raw.expect_err("a raw body over the cap must fail");
+        assert!(
+            raw_error.to_string().contains("max_response_body_bytes"),
+            "the raw cap error must name the cap, got {raw_error}"
+        );
+    }
+
+    /// T1: a body under the cap (and any body under the unlimited `0` cap)
+    /// is returned byte-for-byte, on both the `send` and `send_raw` paths.
+    #[tokio::test]
+    async fn body_under_cap_is_returned_intact() {
+        let app = Router::new().route(
+            "/test",
+            axum::routing::get(fixed_body_handler).post(fixed_body_handler),
+        );
+        let base = start_test_server(app).await;
+        let expected = vec![b'x'; 4096];
+
+        let capped = ProxyClient::try_new()
+            .expect("client")
+            .with_max_response_body_bytes(8192);
+        let body = capped
+            .send(raw_request(format!("{base}/test"), b"{}"))
+            .await
+            .expect("a body under the cap succeeds");
+        assert_eq!(body, expected);
+
+        let raw = capped
+            .send_raw(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+            )
+            .await
+            .expect("a raw body under the cap succeeds");
+        assert_eq!(raw.body, expected);
+
+        let unlimited = ProxyClient::try_new()
+            .expect("client")
+            .with_max_response_body_bytes(0);
+        let body = unlimited
+            .send(raw_request(format!("{base}/test"), b"{}"))
+            .await
+            .expect("a zero cap means unlimited");
+        assert_eq!(body, expected);
+    }
+
+    /// T1 regression: headers arrive, one chunk arrives, then the upstream
+    /// stalls forever. Both non-streaming reads must fail after the idle
+    /// timeout even though no total deadline is configured.
+    #[tokio::test]
+    async fn stalled_non_streaming_body_fails_after_idle_timeout() {
+        let app = Router::new().route(
+            "/test",
+            axum::routing::get(stalling_handler).post(stalling_handler),
+        );
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_stream_idle_timeout(Duration::from_millis(100));
+
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("a stalled non-streaming body must fail at the idle timeout, not hang");
+        let error = sent.expect_err("a stalled body must fail");
+        assert!(
+            error.is_timeout(),
+            "a stalled body is a timeout, got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("stalled"),
+            "the error must name the stall, got {error}"
+        );
+
+        let raw = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_raw(
+                reqwest::Method::GET,
+                raw_request(format!("{base}/test"), b""),
+            ),
+        )
+        .await
+        .expect("a stalled raw body must fail at the idle timeout, not hang");
+        let raw_error = raw.expect_err("a stalled raw body must fail");
+        assert!(
+            raw_error.is_timeout() && raw_error.to_string().contains("stalled"),
+            "a stalled raw body is an idle timeout, got {raw_error:?}"
+        );
     }
 
     /// An upstream that accepts the request, then delays its response headers:
