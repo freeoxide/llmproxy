@@ -64,7 +64,7 @@
 //! check-and-commit stays atomic inside the backend.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use llm_proxy_core::{
@@ -212,6 +212,51 @@ fn allowed_by(globs: &[String], value: &str, alternate: &str) -> bool {
         .into_iter()
         .filter(|candidate| !candidate.is_empty())
         .any(|candidate| globs.iter().any(|glob| glob_match(glob, candidate)))
+}
+
+/// Lock the estimate a lease currently holds. The guard is only ever
+/// held to copy or replace the value — never across an `.await` — and a
+/// poisoned lock recovers its value rather than panicking the ladder.
+fn lock_held_estimate(ticket: &AdmissionTicket) -> MutexGuard<'_, Option<MicroUsd>> {
+    ticket.held_estimate_usd.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("admission ticket held-estimate lock poisoned; recovering");
+        poisoned.into_inner()
+    })
+}
+
+/// The estimate the ticket's lease currently holds: the tracked hold a
+/// successful re-price last set, falling back to the immutable
+/// reserve-time estimate on a hand-built ticket that never tracked one.
+fn held_estimate(ticket: &AdmissionTicket) -> Option<MicroUsd> {
+    (*lock_held_estimate(ticket)).or(ticket.estimated_usd)
+}
+
+/// Record the estimate the ticket's lease now holds, after a successful
+/// cost-window re-price or a compensation restore moved the holds.
+fn set_held_estimate(ticket: &AdmissionTicket, estimate: Option<MicroUsd>) {
+    *lock_held_estimate(ticket) = estimate;
+}
+
+/// The ticket's window demands with every cost entry's reserved amount
+/// replaced by `cost_reserved` (unchanged when `None`): the shape both
+/// a failover re-price and its compensation restore take.
+fn window_demands_with_cost(
+    ticket: &AdmissionTicket,
+    cost_reserved: Option<MicroUsd>,
+) -> Vec<WindowDemand> {
+    ticket
+        .window_demands
+        .iter()
+        .map(|demand| {
+            let mut demand = demand.clone();
+            if demand.metric == WindowMetric::Cost
+                && let Some(estimate) = cost_reserved
+            {
+                demand.reserved = u64::try_from(estimate).unwrap_or(0);
+            }
+            demand
+        })
+        .collect()
 }
 
 /// The configured [`Admission`]: allowlists, windows, budgets and
@@ -542,6 +587,7 @@ impl Admission for PolicyAdmission {
             requested_model: Some(claim.requested_model.to_owned()),
             provider: Some(claim.provider.to_owned()),
             estimated_usd: estimate_usd,
+            held_estimate_usd: Arc::new(Mutex::new(estimate_usd)),
             window_demands: Arc::new(windows),
             estimated_input_tokens: claim.estimated_input_tokens,
             max_output_tokens: claim.max_output_tokens,
@@ -665,23 +711,25 @@ impl Admission for PolicyAdmission {
         // Grow (or shrink) the cost-window holds before the slot moves;
         // a refusal here leaves every hold and the slot untouched, so
         // the ladder skips this member with the reservation standing.
+        // The comparison is against the estimate the lease currently
+        // holds, not the immutable reserve-time estimate: after a
+        // re-price to B, a later member C priced like the first member
+        // still differs from B's hold and must be re-priced, never
+        // served at B's amount.
+        let previous_held_estimate = held_estimate(ticket);
         let mut windows_repriced = false;
+        let mut previous_demands: Vec<WindowDemand> = Vec::new();
         if cost_window
             && let Some(new_estimate) = new_estimate_usd
-            && ticket.estimated_usd != Some(new_estimate)
+            && previous_held_estimate != Some(new_estimate)
         {
-            let repriced: Vec<WindowDemand> = ticket
-                .window_demands
-                .iter()
-                .map(|demand| {
-                    let mut demand = demand.clone();
-                    if demand.metric == WindowMetric::Cost {
-                        demand.reserved = u64::try_from(new_estimate).unwrap_or(0);
-                    }
-                    demand
-                })
-                .collect();
+            let repriced = window_demands_with_cost(ticket, Some(new_estimate));
+            // What a compensation restore must put back: the demands as
+            // held before this re-price (cost entries at the previous
+            // held estimate, not necessarily the reserve-time ones).
+            previous_demands = window_demands_with_cost(ticket, previous_held_estimate);
             self.backend.rekey_windows(lease, &repriced).await?;
+            set_held_estimate(ticket, Some(new_estimate));
             windows_repriced = true;
         }
         // The backend's day re-pricing only tracks the legacy daily
@@ -704,18 +752,17 @@ impl Admission for PolicyAdmission {
                 budget_usd_per_day,
             )
             .await;
-        if result.is_err()
-            && windows_repriced
-            && let Err(restore_error) = self
-                .backend
-                .rekey_windows(lease, &ticket.window_demands)
-                .await
-        {
-            tracing::warn!(
-                lease = lease.as_str(),
-                error = %restore_error,
-                "failover rekey: restoring the previous budget-window holds after the slot move failed also failed"
-            );
+        if result.is_err() && windows_repriced {
+            match self.backend.rekey_windows(lease, &previous_demands).await {
+                Ok(()) => set_held_estimate(ticket, previous_held_estimate),
+                Err(restore_error) => {
+                    tracing::warn!(
+                        lease = lease.as_str(),
+                        error = %restore_error,
+                        "failover rekey: restoring the previous budget-window holds after the slot move failed also failed"
+                    );
+                }
+            }
         }
         result
     }
@@ -1792,6 +1839,70 @@ mod tests {
             .await
             .expect("the refused rekey left the original hold standing");
         admission.settle(&probe, &failed());
+        admission.settle(&first, &failed());
+    }
+
+    #[tokio::test]
+    async fn rekey_three_member_chain_reprices_against_the_current_hold_not_the_reserve_estimate() {
+        // A (0.10 USD) -> B (0.02) -> C (0.10) against a 0.11 USD cost
+        // window. C's estimate equals the *reserve-time* estimate, so a
+        // gate comparing against that immutable value would skip the
+        // re-price and serve C at B's 0.02 hold. The gate must compare
+        // against the hold the lease currently carries (0.02 after B):
+        // growth to 0.10 is a further 0.08, and with a competitor's
+        // 0.02 hold standing the window would reach 0.12 > 0.11.
+        let admission = PolicyAdmission::new(
+            HashMap::from([(
+                "key".to_owned(),
+                KeyPolicy {
+                    windows: vec![window(
+                        LimitWindow::Day,
+                        WindowMetric::Cost,
+                        micro_usd("0.11"),
+                    )],
+                    ..KeyPolicy::default()
+                },
+            )]),
+            HashMap::from([
+                (("a".to_owned(), "m".to_owned()), pricing("0", "0.00001")),
+                (("b".to_owned(), "m".to_owned()), pricing("0", "0.000002")),
+                (("c".to_owned(), "m".to_owned()), pricing("0", "0.00001")),
+            ]),
+            HashMap::new(),
+        );
+        let first = admission
+            .reserve(&claim("key", "a", "m", 0, Some(10_000)))
+            .await
+            .expect("a's 0.10 USD estimate fits the 0.11 USD window");
+        admission
+            .rekey(&first, "b", "m")
+            .await
+            .expect("b's cheaper estimate shrinks the hold to 0.02 USD");
+        let competitor = admission
+            .reserve(&claim("key", "a", "m", 0, Some(2_000)))
+            .await
+            .expect("a competitor's 0.02 USD hold fits beside b's");
+
+        let refused = admission
+            .rekey(&first, "c", "m")
+            .await
+            .expect_err("c must be re-priced against the current 0.02 hold, not served at it");
+        assert!(matches!(refused, EngineError::BudgetExhausted { .. }));
+
+        // Once the competitor settles, the same failover fits — and is
+        // then held at c's 0.10 USD, so a 0.02 USD probe no longer fits.
+        admission.settle(&competitor, &failed());
+        admission
+            .rekey(&first, "c", "m")
+            .await
+            .expect("c's grown hold fits once the competitor settled");
+        let probe = admission
+            .reserve(&claim("key", "a", "m", 0, Some(2_000)))
+            .await;
+        assert!(
+            matches!(probe, Err(EngineError::BudgetExhausted { .. })),
+            "the hold after the chain must be c's price, not b's: {probe:?}"
+        );
         admission.settle(&first, &failed());
     }
 

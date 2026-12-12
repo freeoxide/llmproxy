@@ -342,9 +342,20 @@ pub struct AdmissionTicket {
     /// provider allowlists matched at reserve time).
     pub provider: Option<String>,
     /// The USD estimate made at reserve, in micro-USD, when the key
-    /// carries a daily budget or a cost window counted the request:
-    /// [`Admission::rekey`] re-prices from it on failover.
+    /// carries a daily budget or a cost window counted the request.
+    /// Immutable: it records the first member's price, so a failover
+    /// chain must not compare a later member's estimate against it —
+    /// that is what `held_estimate_usd` is for.
     pub estimated_usd: Option<crate::admission_backend::MicroUsd>,
+    /// The USD estimate the lease's cost-window holds currently carry,
+    /// in micro-USD: the reserve estimate at first, then each successful
+    /// failover re-price's estimate (and the previous hold again after a
+    /// compensation restore). Interior mutability because a ticket is
+    /// `Clone` and `rekey` takes `&` — clones share the one tracked
+    /// hold. `PolicyAdmission` never holds the lock across an `.await`;
+    /// hand-built tickets leave it `None`, and re-pricing then falls
+    /// back to `estimated_usd`.
+    pub held_estimate_usd: Arc<std::sync::Mutex<Option<crate::admission_backend::MicroUsd>>>,
     /// The budget-window demands the reservation was held in, so
     /// [`Admission::rekey`] can replace a cost window's hold with the
     /// failover member's estimate.
