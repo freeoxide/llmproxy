@@ -21,11 +21,14 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// and counts it in [`PostgresEventBus::dropped_events`]. `close` drops
 /// the sender, waits (bounded by [`CLOSE_TIMEOUT`]) for the writer to
 /// drain what is queued, and is idempotent: concurrent and repeated
-/// calls all wait for the same completion. Open inside a tokio
-/// runtime.
+/// calls all wait for the same completion. `close_async` runs the
+/// same wait on the blocking pool, so awaiting it never parks the
+/// calling task. Open inside a tokio runtime.
 #[derive(Debug)]
 pub struct PostgresEventBus {
-    tx: std::sync::Mutex<Option<mpsc::Sender<ProxyEvent>>>,
+    // Shared so `close_async` can move the sender lock onto the
+    // blocking pool without borrowing `self` for a `'static` task.
+    tx: Arc<std::sync::Mutex<Option<mpsc::Sender<ProxyEvent>>>>,
     writer_done: Arc<DoneSignal>,
     dropped: Arc<AtomicU64>,
 }
@@ -51,7 +54,7 @@ impl PostgresEventBus {
             done_signal.mark_done();
         });
         Self {
-            tx: std::sync::Mutex::new(Some(tx)),
+            tx: Arc::new(std::sync::Mutex::new(Some(tx))),
             writer_done,
             dropped,
         }
@@ -69,8 +72,9 @@ impl PostgresEventBus {
 /// caller cannot consume it on the others' behalf, so a concurrent or
 /// repeated `close` waits for the same drain instead of returning
 /// while the writer is still flushing. A plain mutex and condvar,
-/// because `close` is a synchronous, bounded wait (callers wrap it in
-/// `spawn_blocking`); no receiver is taken out from under a racer.
+/// because `close` is a synchronous, bounded wait (`close_async`
+/// runs it via `spawn_blocking`); no receiver is taken out from
+/// under a racer.
 #[derive(Debug)]
 struct DoneSignal {
     done: std::sync::Mutex<bool>,
@@ -239,23 +243,63 @@ impl EventBus for PostgresEventBus {
     }
 
     fn close(&self) {
-        // Take and drop the sender so the writer drains the queued
-        // events and exits, then wait (bounded) for the shared done
-        // signal. Nothing is taken out of the signal, so a concurrent
-        // or repeated close waits for the same completion instead of
-        // returning while the first caller is still flushing. The
-        // sender guard drops before the wait, so no lock is held
-        // across it. Callers wrap close in spawn_blocking: it may block
-        // the calling thread for up to CLOSE_TIMEOUT.
-        let sender = match self.tx.lock() {
+        Self::close_parts(&self.tx, &self.writer_done, &self.dropped);
+    }
+
+    fn close_async<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        // The blocking wait runs on the blocking pool (the shared
+        // sender lock, completion signal and drop counter move with
+        // it), so awaiting this never parks the calling task — on a
+        // current-thread runtime the writer still gets the thread it
+        // needs to drain.
+        let tx = Arc::clone(&self.tx);
+        let writer_done = Arc::clone(&self.writer_done);
+        let dropped = Arc::clone(&self.dropped);
+        Box::pin(async move {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let waited = tokio::task::spawn_blocking(move || {
+                    Self::close_parts(&tx, &writer_done, &dropped);
+                })
+                .await;
+                if let Err(error) = waited {
+                    tracing::warn!(
+                        %error,
+                        "usage-table close task failed; queued events may be lost"
+                    );
+                }
+            } else {
+                // No runtime to spare: nothing else can progress on
+                // this thread either, so run the wait inline.
+                Self::close_parts(&tx, &writer_done, &dropped);
+            }
+        })
+    }
+}
+
+impl PostgresEventBus {
+    /// The shared body of `close` and `close_async`: take and drop
+    /// the sender so the writer drains the queued events and exits,
+    /// then wait (bounded) for the shared done signal. Nothing is
+    /// taken out of the signal, so a concurrent or repeated close
+    /// waits for the same completion instead of returning while the
+    /// first caller is still flushing. The sender guard drops before
+    /// the wait, so no lock is held across it.
+    fn close_parts(
+        tx: &Arc<std::sync::Mutex<Option<mpsc::Sender<ProxyEvent>>>>,
+        writer_done: &Arc<DoneSignal>,
+        dropped: &Arc<AtomicU64>,
+    ) {
+        let sender = match tx.lock() {
             Ok(mut guard) => guard.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         };
         drop(sender);
-        if !self.writer_done.wait(CLOSE_TIMEOUT) {
+        if !writer_done.wait(CLOSE_TIMEOUT) {
             tracing::warn!(
                 timeout = ?CLOSE_TIMEOUT,
-                dropped = self.dropped_events(),
+                dropped = dropped.load(Ordering::Relaxed),
                 "usage-table writer did not drain within the close timeout; queued events may be lost"
             );
         }
@@ -324,5 +368,68 @@ mod tests {
             signal.wait(Duration::from_millis(10)),
             "a wait after completion returns at once"
         );
+    }
+
+    fn usage_event(request_id: &str) -> ProxyEvent {
+        ProxyEvent::RequestReceived(llm_proxy_storage::RequestReceived {
+            request_id: request_id.to_owned(),
+            timestamp: time::OffsetDateTime::now_utc(),
+            caller: "key".to_owned(),
+            provider: "p".to_owned(),
+            route_kind: "messages".to_owned(),
+            client_protocol: "anthropic".to_owned(),
+            model: llm_proxy_protocol::core::ModelRef {
+                requested: "m".to_owned(),
+                upstream: None,
+            },
+            streaming: false,
+            body_hash: "abc".to_owned(),
+            session_id: None,
+        })
+    }
+
+    /// `close_async().await` on a current-thread runtime must flush
+    /// without parking the runtime thread: the blocking default waits
+    /// out `CLOSE_TIMEOUT` here because the writer task can never run
+    /// on the blocked thread. The writer is a counting drainer over
+    /// the real channel and completion signal, so no live database is
+    /// needed to observe the flush.
+    #[tokio::test(flavor = "current_thread")]
+    async fn close_async_on_a_current_thread_runtime_flushes_without_blocking() {
+        use llm_proxy_storage::EventBus as _;
+        let (tx, mut rx) = mpsc::channel(16);
+        let writer_done = Arc::new(DoneSignal::new());
+        let received = Arc::new(AtomicU64::new(0));
+        let seen_by_writer = Arc::clone(&received);
+        let done = Arc::clone(&writer_done);
+        tokio::spawn(async move {
+            while let Some(_event) = rx.recv().await {
+                seen_by_writer.fetch_add(1, Ordering::Relaxed);
+            }
+            done.mark_done();
+        });
+        let bus = PostgresEventBus {
+            tx: Arc::new(std::sync::Mutex::new(Some(tx))),
+            writer_done,
+            dropped: Arc::new(AtomicU64::new(0)),
+        };
+        for i in 0..10 {
+            bus.emit(&usage_event(&format!("ca{i}")));
+        }
+        let started = Instant::now();
+        bus.close_async().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "close_async must not park a current-thread runtime, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            received.load(Ordering::Relaxed),
+            10,
+            "close_async returned only after the writer drained the queue"
+        );
+        assert_eq!(bus.dropped_events(), 0);
+        // A second close is harmless and returns at once.
+        bus.close_async().await;
     }
 }

@@ -204,8 +204,8 @@ pub async fn cmd_serve(
     // goes away.
     drop(otlp_guard);
 
-    // The async close parks no thread: the ledger writer drains on its
-    // own thread while this waits.
+    // The async close flushes without blocking this task: each
+    // built-in bus drains on its own writer while this waits.
     event_bus.close_async().await;
 
     match result {

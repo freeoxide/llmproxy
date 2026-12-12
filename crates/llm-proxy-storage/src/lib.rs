@@ -268,13 +268,17 @@ pub trait EventBus: Send + Sync + std::fmt::Debug {
     /// bounded and may block briefly. The synchronous `close` is safe to
     /// call from any thread for the built-in sinks (the SQLite writer
     /// runs on its own thread), but async code should prefer
-    /// [`EventBus::close_async`], which parks no thread.
+    /// [`EventBus::close_async`], which waits without blocking the
+    /// calling thread.
     fn close(&self) {}
 
     /// The async form of [`EventBus::close`]: flush anything queued and
-    /// wait for the flush without blocking the calling thread. The
-    /// default delegates to the synchronous `close`; backends with a
-    /// real drain override it. A boxed future (rather than an
+    /// wait for the flush without blocking the calling thread or
+    /// task. The built-in buses override it so a blocking drain waits
+    /// off the calling task; the default delegates to the synchronous
+    /// `close` and may block the calling thread, so a backend whose
+    /// `close` blocks should override it (for example by running
+    /// `close` on the blocking pool). A boxed future (rather than an
     /// `async fn`) keeps this trait dyn-compatible.
     fn close_async<'a>(
         &'a self,
