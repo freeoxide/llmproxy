@@ -75,9 +75,26 @@ async fn redis_replica(
         .with_cooldowns(cooldowns)
         .with_affinity(affinity)
         .with_event_bus(bus);
-    let installer = replica_admission_installer(state.clone(), move |auth, providers| {
-        llm_proxy_store_redis::replica_admission_over_config(auth, providers, store.clone())
+    // A hot reload rebuilds admission from the reloaded registry over
+    // this same store (see `AppState::with_admission_rebuilder`); the
+    // managed refresh re-installs it with the merged `[auth]`.
+    state.set_admission_rebuilder({
+        let auth = state.app_config().auth.clone();
+        let store = store.clone();
+        move |providers| {
+            std::sync::Arc::new(llm_proxy_store_redis::replica_admission_over_config(
+                &auth,
+                providers,
+                store.clone(),
+            ))
+        }
     });
+    let installer = replica_admission_installer(
+        state.clone(),
+        std::sync::Arc::new(move |auth, providers| {
+            llm_proxy_store_redis::replica_admission_over_config(auth, providers, store.clone())
+        }),
+    );
     Ok((state, Some(installer)))
 }
 
@@ -134,9 +151,23 @@ async fn postgres_replica(
         .with_cooldowns(cooldowns)
         .with_affinity(affinity)
         .with_event_bus(bus);
-    let installer = replica_admission_installer(state.clone(), move |auth, providers| {
-        llm_proxy_store_postgres::replica_admission_over_config(auth, providers, store.clone())
+    state.set_admission_rebuilder({
+        let auth = state.app_config().auth.clone();
+        let store = store.clone();
+        move |providers| {
+            std::sync::Arc::new(llm_proxy_store_postgres::replica_admission_over_config(
+                &auth,
+                providers,
+                store.clone(),
+            ))
+        }
     });
+    let installer = replica_admission_installer(
+        state.clone(),
+        std::sync::Arc::new(move |auth, providers| {
+            llm_proxy_store_postgres::replica_admission_over_config(auth, providers, store.clone())
+        }),
+    );
     Ok((state, Some(installer)))
 }
 
@@ -176,19 +207,25 @@ fn install_replica_admission(
 
 /// The rules-rebuild closure over the shared store: the counters live in
 /// the store, so a rebuilt step keeps enforcing the same windows and
-/// budgets between replicas.
+/// budgets between replicas. Each rebuild also re-installs the state's
+/// admission rebuilder capturing the merged `[auth]`, so a later hot
+/// reload rebuilds replica rules from the reloaded registry.
 #[cfg(any(feature = "store-redis", feature = "store-postgres"))]
-fn replica_admission_installer<
-    F: Fn(&llm_proxy_core::AuthConfig, &ProviderRegistry) -> llm_proxy_engine::PolicyAdmission
-        + Send
-        + Sync
-        + 'static,
->(
+fn replica_admission_installer(
     state: AppState,
-    rebuild: F,
+    rebuild: std::sync::Arc<
+        dyn Fn(&llm_proxy_core::AuthConfig, &ProviderRegistry) -> llm_proxy_engine::PolicyAdmission
+            + Send
+            + Sync,
+    >,
 ) -> crate::state::AdmissionInstaller {
     Box::new(move |auth| {
         let providers = state.providers();
+        state.set_admission_rebuilder({
+            let auth = auth.clone();
+            let rebuild = std::sync::Arc::clone(&rebuild);
+            move |providers| std::sync::Arc::new(rebuild(&auth, providers))
+        });
         Arc::new(rebuild(auth, &providers)) as Arc<dyn llm_proxy_engine::Admission>
     })
 }

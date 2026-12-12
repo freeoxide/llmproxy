@@ -388,9 +388,24 @@ async fn managed_key_state(
     // The startup merge added the store's ids to the running config;
     // record them so a hot reload can attribute the ids the file never had
     // instead of blaming the file's own clients.
+    // The rebuilder captures the merged `[auth]` and this backend: a hot
+    // reload rebuilds the pair's rules from the reloaded registry (new
+    // pricing and caps) over the same counters. A replica deployment
+    // replacing the pair's rules installs its own rebuilder instead; the
+    // managed refresh re-installs this one whenever the merged `[auth]`
+    // changes (see `single_node_admission_installer`).
+    let rebuilder_auth = app_config.auth.clone();
+    let rebuilder_backend = std::sync::Arc::clone(&backend);
     let base = base
         .with_runtime_issued_keys(source.specs.iter().map(|(id, _)| id.clone()).collect())
-        .with_auth_pair(std::sync::Arc::clone(&pair));
+        .with_auth_pair(std::sync::Arc::clone(&pair))
+        .with_admission_rebuilder(move |providers| {
+            std::sync::Arc::new(llm_proxy_engine::PolicyAdmission::over_config_backend(
+                &rebuilder_auth,
+                providers,
+                std::sync::Arc::clone(&rebuilder_backend),
+            ))
+        });
     let (state, replica_installer) = crate::replica::apply_replica(
         app_config,
         registry,
@@ -493,7 +508,11 @@ fn refuse_guard_rules_without_the_feature(app_config: &AppConfig) -> Result<()> 
 
 /// Rebuilds the single-node admission rules from a merged `[auth]` over
 /// the same in-process backend, so a refresh changes the rules without
-/// resetting anyone's windows or budgets.
+/// resetting anyone's windows or budgets. Each rebuild also re-installs
+/// the state's admission rebuilder capturing the merged `[auth]`, so a
+/// later hot reload rebuilds rules for the keys now serving — including
+/// keys issued after startup, which the file and the startup snapshot do
+/// not carry.
 #[cfg(feature = "admin-ui")]
 fn single_node_admission_installer(
     state: AppState,
@@ -501,6 +520,15 @@ fn single_node_admission_installer(
 ) -> AdmissionInstaller {
     Box::new(move |auth| {
         let providers = state.providers();
+        let rebuilder_auth = auth.clone();
+        let rebuilder_backend = std::sync::Arc::clone(&backend);
+        state.set_admission_rebuilder(move |providers| {
+            std::sync::Arc::new(llm_proxy_engine::PolicyAdmission::over_config_backend(
+                &rebuilder_auth,
+                providers,
+                std::sync::Arc::clone(&rebuilder_backend),
+            ))
+        });
         std::sync::Arc::new(llm_proxy_engine::PolicyAdmission::over_config_backend(
             auth,
             &providers,

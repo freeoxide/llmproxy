@@ -57,6 +57,26 @@ pub struct AppState {
     /// daemon when `[replica]` is configured: it replaces the in-process
     /// one wholesale — the rules are the same, the counters are shared.
     pub(crate) admission_override: Option<Arc<dyn llm_proxy_engine::Admission>>,
+    /// Whether `admission_override` is the `client_auth` pair itself
+    /// (installed by [`Self::with_auth_pair`]): a rebuilt admission step
+    /// then swaps into the pair, so router and engines never disagree.
+    admission_override_is_pair: bool,
+    /// Rebuilds the admission step over a registry: pricing and caps live
+    /// on providers, so an override built from the startup registry goes
+    /// stale at a hot reload. When set, every engine build constructs a
+    /// fresh step from the registry it routes through (over the same
+    /// backend the closure captures, so counters and leases survive).
+    /// Behind a lock because the daemon's key refresh re-installs it when
+    /// the effective `[auth]` changes.
+    admission_rebuilder: Arc<
+        std::sync::RwLock<
+            Option<
+                Arc<
+                    dyn Fn(&ProviderRegistry) -> Arc<dyn llm_proxy_engine::Admission> + Send + Sync,
+                >,
+            >,
+        >,
+    >,
     /// Counter backend for single-node admission: held by the state so every
     /// engine built (initial and after a hot reload) rebuilds its rules from
     /// the live config and provider registry while keeping its counters.
@@ -262,6 +282,8 @@ impl AppState {
             client_auth,
             config_source,
             admission_override: None,
+            admission_override_is_pair: false,
+            admission_rebuilder: Arc::new(std::sync::RwLock::new(None)),
             admission_backend: Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new()),
             cooldowns: Arc::new(llm_proxy_engine::CooldownStore::new()),
             affinity: Arc::new(llm_proxy_engine::AffinityTable::default()),
@@ -306,6 +328,7 @@ impl AppState {
     pub fn with_auth_pair(mut self, pair: Arc<SwappingAuthPair>) -> Self {
         let as_admission = Arc::clone(&pair);
         self.admission_override = Some(as_admission);
+        self.admission_override_is_pair = true;
         self.client_auth = pair;
         self
     }
@@ -355,7 +378,58 @@ impl AppState {
     #[must_use]
     pub fn with_admission(mut self, admission: Arc<dyn llm_proxy_engine::Admission>) -> Self {
         self.admission_override = Some(admission);
+        self.admission_override_is_pair = false;
         self
+    }
+
+    /// Install the admission rebuilder (builder-style): every engine this
+    /// state builds — the initial build and each hot reload's — constructs
+    /// its admission step by calling `rebuilder` with the registry that
+    /// engine routes through, so new providers' pricing and caps reach
+    /// admission instead of the startup registry's rules surviving in the
+    /// override. The closure captures the backend (and, for a replica
+    /// deployment, the shared store), so counters and in-flight leases
+    /// survive the rebuild. When the override is the auth pair, the fresh
+    /// step swaps into the pair after a successful build.
+    #[must_use]
+    pub fn with_admission_rebuilder(
+        self,
+        rebuilder: impl Fn(&ProviderRegistry) -> Arc<dyn llm_proxy_engine::Admission>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.set_admission_rebuilder(rebuilder);
+        self
+    }
+
+    /// Replace the admission rebuilder on a live state (the daemon's
+    /// managed-key refresh calls this when the effective `[auth]`
+    /// changes, so a later reload rebuilds rules for the current keys).
+    pub fn set_admission_rebuilder(
+        &self,
+        rebuilder: impl Fn(&ProviderRegistry) -> Arc<dyn llm_proxy_engine::Admission>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        let mut guard = self
+            .admission_rebuilder
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(Arc::new(rebuilder));
+    }
+
+    /// The installed admission rebuilder, cloned out from under the lock.
+    fn admission_rebuilder(
+        &self,
+    ) -> Option<Arc<dyn Fn(&ProviderRegistry) -> Arc<dyn llm_proxy_engine::Admission> + Send + Sync>>
+    {
+        let guard = self
+            .admission_rebuilder
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clone()
     }
 
     /// Replace the counter backend that single-node admission builds its rules
@@ -535,7 +609,12 @@ impl AppState {
     /// [`Self::build_engine_from_parts`] over an explicit config snapshot:
     /// the hot-reload path builds its candidate engine from the proposed
     /// file before anything live — including the shared config source the
-    /// serving engine reads — is touched.
+    /// serving engine reads — is touched. When an admission rebuilder is
+    /// installed ([`Self::with_admission_rebuilder`]), each build
+    /// constructs a fresh admission step from `providers` over the shared
+    /// backend; when that step lives in the auth pair it swaps into the
+    /// pair only after the build succeeds, so a refused build changes
+    /// nothing live.
     pub fn build_engine_from_parts_with_config(
         &self,
         providers: &Arc<ProviderRegistry>,
@@ -557,8 +636,25 @@ impl AppState {
         // registry this engine routes through. With neither configured the
         // engine keeps its allow-all default. A replica-shared override
         // (plan 09 step 1) replaces it wholesale: same rules, shared
-        // counters.
-        if let Some(admission) = self.admission_override.clone() {
+        // counters. When a rebuilder is installed it runs against this
+        // build's registry instead of reusing the startup override, so a
+        // reload's new pricing and caps take effect; the backend it
+        // captures keeps counters and leases alive across the rebuild.
+        let mut pair_refresh: Option<Arc<dyn llm_proxy_engine::Admission>> = None;
+        if let Some(rebuild) = self.admission_rebuilder() {
+            let fresh = rebuild(providers);
+            if self.admission_override_is_pair {
+                // The engine enforces through the pair; the fresh rules
+                // swap into it below, after the build succeeds, under the
+                // pair's one write guard (authenticator untouched).
+                pair_refresh = Some(fresh);
+                builder = builder.admission(self.admission_override.clone().unwrap_or_else(|| {
+                    Arc::clone(&self.client_auth) as Arc<dyn llm_proxy_engine::Admission>
+                }));
+            } else {
+                builder = builder.admission(fresh);
+            }
+        } else if let Some(admission) = self.admission_override.clone() {
             builder = builder.admission(admission);
         } else {
             let admission = llm_proxy_engine::PolicyAdmission::over_config_backend(
@@ -608,7 +704,11 @@ impl AppState {
         if !egress.is_empty() {
             builder = builder.egress_clients(egress);
         }
-        builder.build().map(Arc::new)
+        let built = builder.build()?;
+        if let Some(fresh) = pair_refresh {
+            self.client_auth.replace_admission(fresh);
+        }
+        Ok(Arc::new(built))
     }
 
     /// One guard per rule of `[server.guardrails]`, in order, under the
@@ -1414,6 +1514,175 @@ mod tests {
         request
     }
 
+    /// A `messages_member` with model `m` priced, so a budgeted claim
+    /// against it is estimable.
+    fn priced_member(name: &str) -> llm_proxy_core::ProviderConfig {
+        let mut provider = messages_member(name, "http://127.0.0.1:9/v1/messages".to_owned());
+        provider.pricing.insert(
+            llm_proxy_core::ModelId::new("m"),
+            llm_proxy_core::ModelPricing {
+                input: rust_decimal::Decimal::from_str_exact("0.0001").expect("decimal"),
+                output: rust_decimal::Decimal::from_str_exact("0.0001").expect("decimal"),
+                ..Default::default()
+            },
+        );
+        provider
+    }
+
+    /// The admission claim `laptop` makes against `member` for model `m`.
+    fn laptop_claim(member: &'static str) -> llm_proxy_engine::AdmissionClaim<'static> {
+        llm_proxy_engine::AdmissionClaim {
+            caller: "laptop",
+            provider: member,
+            member,
+            model: "m",
+            requested_model: "m",
+            body_hash: "h",
+            estimated_input_tokens: 1000,
+            max_output_tokens: Some(4096),
+        }
+    }
+
+    /// A settled cost of exactly `total` dollars and nothing else.
+    fn settled_cost(total: i64) -> llm_proxy_protocol::core::Cost {
+        llm_proxy_protocol::core::Cost {
+            input: rust_decimal::Decimal::ZERO,
+            output: rust_decimal::Decimal::ZERO,
+            cache_creation: rust_decimal::Decimal::ZERO,
+            cache_read: rust_decimal::Decimal::ZERO,
+            reasoning: rust_decimal::Decimal::ZERO,
+            total: rust_decimal::Decimal::new(total, 0),
+        }
+    }
+
+    /// A state whose admission lives in a swap pair wired with a rebuilder
+    /// over one shared backend, with that pair and its config: `laptop`
+    /// has a $5 day budget and only `prov` is priced at startup.
+    fn pair_admission_fixture() -> (AppConfig, AppState, Arc<SwappingAuthPair>) {
+        let mut config = make_app_config();
+        config.auth.clients.insert(
+            "laptop".to_owned(),
+            llm_proxy_core::ClientKeySpec::Policy {
+                verifier: secrecy::SecretString::from(
+                    "$argon2id$v=19$m=8,t=1,p=1$MDEyMzQ1Njc4OWFiY2RlZg$bi0KNLfLnc1qQxSai7uQDVMEMeSRpD/+rFoYCc/kku8",
+                ),
+                allow_models: Vec::new(),
+                allow_providers: Vec::new(),
+                limits: None,
+                budget: Some(llm_proxy_core::KeyBudgetConfig {
+                    usd_per_day: rust_decimal::Decimal::new(5, 0),
+                    unestimatable: Default::default(),
+                    assumed_max_output_tokens: 4096,
+                }),
+                windows: Vec::new(),
+            },
+        );
+        let backend = Arc::new(llm_proxy_engine::MemoryAdmissionBackend::new());
+        let initial =
+            ProviderRegistry::from_providers(vec![priced_member("prov")]).expect("registry");
+        let pair = Arc::new(SwappingAuthPair::new(
+            Arc::new(ClientAuth::fail_closed()),
+            Arc::new(llm_proxy_engine::PolicyAdmission::over_config_backend(
+                &config.auth,
+                &initial,
+                Arc::clone(&backend) as Arc<dyn llm_proxy_engine::AdmissionBackend>,
+            )),
+        ));
+        let rebuilder_auth = config.auth.clone();
+        let rebuilder_backend = Arc::clone(&backend);
+        let state = AppState::new(
+            config.clone(),
+            initial,
+            ProviderAdapterRegistry::builtin(),
+            ProxyClient::try_new().expect("client"),
+            make_build_info(),
+        )
+        .expect("app state")
+        .with_auth_pair(Arc::clone(&pair))
+        .with_admission_rebuilder(move |providers| {
+            Arc::new(llm_proxy_engine::PolicyAdmission::over_config_backend(
+                &rebuilder_auth,
+                providers,
+                Arc::clone(&rebuilder_backend) as Arc<dyn llm_proxy_engine::AdmissionBackend>,
+            ))
+        });
+        (config, state, pair)
+    }
+
+    /// A pair wired with an admission rebuilder refreshes its rules from
+    /// the registry an engine is rebuilt over: a provider the startup
+    /// registry did not price becomes estimable, and a lease reserved
+    /// before the rebuild settles against the same backend (its spend
+    /// still counts afterwards).
+    #[tokio::test]
+    async fn a_rebuilt_engine_refreshes_pair_admission_over_the_same_backend() {
+        use llm_proxy_engine::{Admission, AdmissionOutcome};
+
+        let (config, state, pair) = pair_admission_fixture();
+
+        // Before the rebuild: `fresh` is unpriced, so the budgeted key
+        // reserve is refused; `prov` reserves fine.
+        let unpriced = pair
+            .reserve(&laptop_claim("fresh"))
+            .await
+            .expect_err("no pricing for fresh at startup");
+        assert!(
+            matches!(
+                unpriced,
+                llm_proxy_engine::EngineError::BudgetExhausted { .. }
+            ),
+            "got {unpriced:?}"
+        );
+        let lease = pair
+            .reserve(&laptop_claim("prov"))
+            .await
+            .expect("prov is priced");
+
+        // Rebuild over a registry that adds the priced `fresh` provider.
+        let reloaded =
+            ProviderRegistry::from_providers(vec![priced_member("prov"), priced_member("fresh")])
+                .expect("reloaded registry");
+        state
+            .build_engine_from_parts_with_config(&Arc::new(reloaded), HashMap::new(), &config)
+            .expect("the rebuilt engine builds");
+
+        // The pair now prices `fresh`...
+        let fresh_lease = pair
+            .reserve(&laptop_claim("fresh"))
+            .await
+            .expect("fresh is priced after the rebuild");
+        pair.settle(
+            &fresh_lease,
+            &AdmissionOutcome {
+                succeeded: true,
+                usage: None,
+                cost: None,
+            },
+        );
+
+        // ...and the pre-rebuild lease settles on the same backend: its
+        // $6 charge lands in the $5/day budget, so the next reserve fails.
+        let billed = settled_cost(6);
+        pair.settle(
+            &lease,
+            &AdmissionOutcome {
+                succeeded: true,
+                usage: None,
+                cost: Some(&billed),
+            },
+        );
+        let exhausted = pair
+            .reserve(&laptop_claim("prov"))
+            .await
+            .expect_err("the settled $6 fills the $5 day budget");
+        assert!(
+            matches!(
+                exhausted,
+                llm_proxy_engine::EngineError::BudgetExhausted { .. }
+            ),
+            "counters survived the rebuild, got {exhausted:?}"
+        );
+    }
     #[tokio::test]
     async fn an_engine_rebuilt_by_the_state_keeps_the_sessions_pinned() {
         use llm_proxy_core::{AffinityConfig, PoolConfig, RetryConfig};
