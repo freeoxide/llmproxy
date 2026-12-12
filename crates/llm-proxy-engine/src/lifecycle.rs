@@ -1445,8 +1445,15 @@ fn sharing_identity(
 
 /// Whether the plan's first member forwards the client's own credential
 /// (the same flag credential picking reads per attempt).
+/// Whether any candidate in the plan forwards the client's own
+/// credential. Decided over the whole plan, not the first configured
+/// candidate: candidate order is settled later (cooldowns, strategy,
+/// affinity) and the ladder may fail over, so the member that actually
+/// serves - and whose credential the upstream sees - can be any of them.
+/// If any member is passthrough, sharing is credential-scoped (or, with
+/// no credential presented, disabled) for the whole request.
 fn passthrough_for_plan(inner: &EngineInner, plan: &RoutePlan) -> bool {
-    plan.candidates.first().is_some_and(|candidate| {
+    plan.candidates.iter().any(|candidate| {
         inner
             .providers
             .get(&candidate.target.provider_name)

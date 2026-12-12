@@ -3713,3 +3713,123 @@ async fn a_joiner_of_an_under_cap_stream_still_replays_the_share() {
     );
     assert_eq!(joiner_events, leader_events);
 }
+
+fn mixed_pool_engine(endpoint: String, pt_first: bool, bus: Arc<RecordingBus>) -> Engine {
+    let mut static_member = provider_named("static-m", endpoint.clone());
+    static_member.passthrough_auth = false;
+    let mut pt_member = provider_named("pt-m", endpoint);
+    pt_member.passthrough_auth = true;
+    let members = if pt_first {
+        vec!["pt-m".to_owned(), "static-m".to_owned()]
+    } else {
+        vec!["static-m".to_owned(), "pt-m".to_owned()]
+    };
+    let registry = ProviderRegistry::from_parts(
+        vec![static_member, pt_member],
+        vec![PoolConfig {
+            name: "mixedpool".to_owned(),
+            members,
+            strategy: Default::default(),
+            weights: Default::default(),
+            retry: RetryConfig {
+                max_attempts: 1,
+                backoff: Duration::from_millis(10),
+                cooldown: Duration::from_millis(50),
+                total_timeout: Duration::ZERO,
+                hold: Duration::ZERO,
+            },
+            affinity: Default::default(),
+            health: Default::default(),
+        }],
+    )
+    .expect("provider registry with mixed pool");
+    let mut config = test_config();
+    config.server.idempotency = IdempotencyConfig {
+        enabled: true,
+        ttl: Duration::from_secs(3600),
+        max_entries: 1024,
+    };
+    EngineBuilder::new(config)
+        .providers(Arc::new(registry))
+        .cache(Arc::new(MemoryCache::new(Duration::from_secs(60), 16)))
+        .event_bus(bus as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds")
+}
+
+#[tokio::test]
+async fn a_mixed_pool_scopes_sharing_by_credential_whichever_member_serves() {
+    for pt_first in [false, true] {
+        let upstream = CountingUpstream::new(Duration::ZERO);
+        let endpoint = spawn_upstream(upstream.router()).await;
+        let engine = mixed_pool_engine(endpoint, pt_first, Arc::new(RecordingBus::new()));
+        let request = |credential: Option<&str>| {
+            with_credential(
+                engine_request_for(
+                    "mixedpool",
+                    false,
+                    "mixed prompt",
+                    "anonymous",
+                    Some("idem-mixed"),
+                ),
+                credential,
+            )
+        };
+        let calls = |upstream: &CountingUpstream| upstream.calls.load(Ordering::SeqCst);
+
+        engine
+            .execute(request(Some("tenant-a-token")))
+            .await
+            .expect("tenant a runs");
+        assert_eq!(calls(&upstream), 1, "pt_first={pt_first}");
+
+        engine
+            .execute(request(Some("tenant-b-token")))
+            .await
+            .expect("tenant b runs its own call");
+        assert_eq!(
+            calls(&upstream),
+            2,
+            "pt_first={pt_first}: a different credential never hits, joins or replays, whichever member served tenant a"
+        );
+
+        engine
+            .execute(request(Some("tenant-a-token")))
+            .await
+            .expect("tenant a replays its own outcome");
+        assert_eq!(
+            calls(&upstream),
+            2,
+            "pt_first={pt_first}: same credential still shares"
+        );
+
+        let no_credential = engine.execute(request(None)).await;
+        if pt_first {
+            assert!(
+                no_credential.is_err(),
+                "pt_first={pt_first}: no credential is not answered from a shared entry"
+            );
+            assert_eq!(
+                calls(&upstream),
+                2,
+                "pt_first={pt_first}: the credential-less request reached no upstream call or shared entry"
+            );
+        } else {
+            no_credential.expect("the static member serves a credential-less request");
+            assert_eq!(
+                calls(&upstream),
+                3,
+                "pt_first={pt_first}: credential-less runs upstream, nothing shared"
+            );
+            engine
+                .execute(request(None))
+                .await
+                .expect("credential-less again still runs upstream");
+            assert_eq!(
+                calls(&upstream),
+                4,
+                "pt_first={pt_first}: credential-less outcomes are never stored for sharing"
+            );
+        }
+    }
+}
