@@ -50,10 +50,11 @@ pub use digest::{DigestError, DigestKey};
 pub use pattern::{PatternRule, Placeholder, RuleAction, RuleScope};
 pub use text::{mask_request_texts, mask_response_texts, request_texts, response_texts};
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use llm_proxy_engine::{EngineError, Guard, GuardDecision};
+use llm_proxy_engine::{EngineError, Guard, GuardDecision, StreamId};
 use llm_proxy_protocol::core::{CoreEvent, CoreRequest, CoreResponse};
 
 /// When a guard runs (audit conflict 9).
@@ -125,14 +126,13 @@ pub struct Guardrail {
     rule: Arc<dyn GuardRule>,
     mode: GuardMode,
     fail_policy: FailPolicy,
-    /// The current text block's accumulated stream deltas, behind a lock
-    /// because `Guard::inspect_event` takes `&self` and one guard serves
-    /// many requests. The trait carries no per-stream token, so blocks
-    /// are delimited by their events (block start / message stop, and a
-    /// change of block index); concurrent streams on one guard share
-    /// this one accumulation, which is the documented limit of checking
-    /// streams through this trait.
-    stream_text: Mutex<StreamTextState>,
+    /// Each live stream's current text-block accumulation, keyed by the
+    /// engine-assigned StreamId and behind a lock because
+    /// `Guard::inspect_event` takes `&self` and one guard serves many
+    /// concurrent streams. Entries are dropped by `end_stream` (and at
+    /// block/message boundaries), so the map holds only streams in
+    /// flight. The lock is never held across an await.
+    stream_text: Mutex<HashMap<StreamId, StreamTextState>>,
 }
 
 /// Accumulated deltas of the text block currently streaming.
@@ -153,7 +153,7 @@ impl Guardrail {
             rule,
             mode: GuardMode::PreCall,
             fail_policy,
-            stream_text: Mutex::new(StreamTextState::default()),
+            stream_text: Mutex::new(HashMap::new()),
         }
     }
 
@@ -166,7 +166,7 @@ impl Guardrail {
             rule,
             mode: GuardMode::Buffered,
             fail_policy,
-            stream_text: Mutex::new(StreamTextState::default()),
+            stream_text: Mutex::new(HashMap::new()),
         }
     }
 
@@ -178,7 +178,7 @@ impl Guardrail {
             rule,
             mode: GuardMode::PostHoc,
             fail_policy,
-            stream_text: Mutex::new(StreamTextState::default()),
+            stream_text: Mutex::new(HashMap::new()),
         }
     }
 
@@ -233,24 +233,22 @@ impl Guardrail {
             )),
         }
     }
-    fn lock_stream_text(&self) -> std::sync::MutexGuard<'_, StreamTextState> {
+    fn lock_stream_text(&self) -> std::sync::MutexGuard<'_, HashMap<StreamId, StreamTextState>> {
         self.stream_text
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Clears the current block's accumulation (a new stream or block).
-    fn reset_stream_text(&self) {
-        let mut state = self.lock_stream_text();
-        state.text.clear();
-        state.index = None;
+    /// Drops one stream's accumulation (its end, or a refusal on it).
+    fn reset_stream_text(&self, stream: StreamId) {
+        self.lock_stream_text().remove(&stream);
     }
 
-    /// Takes the current block's accumulated text, clearing it.
-    fn take_stream_text(&self) -> String {
-        let mut state = self.lock_stream_text();
-        state.index = None;
-        std::mem::take(&mut state.text)
+    /// Takes one stream's accumulated text, dropping its entry.
+    fn take_stream_text(&self, stream: StreamId) -> String {
+        self.lock_stream_text()
+            .remove(&stream)
+            .map_or_else(String::new, |state| state.text)
     }
 
     /// Runs the response rules over one accumulated stream text. A mask
@@ -272,10 +270,14 @@ impl Guardrail {
     /// Checks accumulated text and, on a rejection or guard failure,
     /// clears the accumulation so no half of a refused pattern can leak
     /// into the next block or stream sharing this guard.
-    async fn check_stream_text_resetting(&self, text: &str) -> Result<GuardDecision, EngineError> {
+    async fn check_stream_text_resetting(
+        &self,
+        stream: StreamId,
+        text: &str,
+    ) -> Result<GuardDecision, EngineError> {
         let decision = self.check_stream_text(text).await;
         if !matches!(decision, Ok(GuardDecision::Allow)) {
-            self.reset_stream_text();
+            self.reset_stream_text(stream);
         }
         decision
     }
@@ -385,22 +387,23 @@ impl Guard for Guardrail {
         .await
     }
 
-    async fn inspect_event(&self, event: &CoreEvent) -> Result<GuardDecision, EngineError> {
-        // A PreCall guard never judges responses (see inspect_response);
-        // PostHoc and Buffered guards check streamed response text.
+    async fn inspect_event(
+        &self,
+        stream: StreamId,
+        event: &CoreEvent,
+    ) -> Result<GuardDecision, EngineError> {
         if self.mode == GuardMode::PreCall {
             return Ok(GuardDecision::Allow);
         }
         match event {
             CoreEvent::MessageStart { .. } => {
-                self.reset_stream_text();
+                self.reset_stream_text(stream);
                 Ok(GuardDecision::Allow)
             }
-            // A new block ends the previous one: judge its complete text.
             CoreEvent::ContentStart { .. }
             | CoreEvent::ToolCallStart { .. }
             | CoreEvent::ToolCallStop { .. } => {
-                let completed = self.take_stream_text();
+                let completed = self.take_stream_text(stream);
                 if completed.is_empty() {
                     Ok(GuardDecision::Allow)
                 } else {
@@ -409,7 +412,8 @@ impl Guard for Guardrail {
             }
             CoreEvent::TextDelta { index, text } => {
                 let (accumulated, previous) = {
-                    let mut state = self.lock_stream_text();
+                    let mut states = self.lock_stream_text();
+                    let state = states.entry(stream).or_default();
                     let previous = if state.index.is_some() && state.index != Some(*index) {
                         Some(std::mem::take(&mut state.text))
                     } else {
@@ -420,15 +424,15 @@ impl Guard for Guardrail {
                     (state.text.clone(), previous)
                 };
                 if let Some(previous) = previous.filter(|previous| !previous.is_empty()) {
-                    let decision = self.check_stream_text_resetting(&previous).await?;
+                    let decision = self.check_stream_text_resetting(stream, &previous).await?;
                     if !matches!(decision, GuardDecision::Allow) {
                         return Ok(decision);
                     }
                 }
-                self.check_stream_text_resetting(&accumulated).await
+                self.check_stream_text_resetting(stream, &accumulated).await
             }
             CoreEvent::MessageStop { .. } => {
-                let completed = self.take_stream_text();
+                let completed = self.take_stream_text(stream);
                 if completed.is_empty() {
                     Ok(GuardDecision::Allow)
                 } else {
@@ -437,5 +441,9 @@ impl Guard for Guardrail {
             }
             _ => Ok(GuardDecision::Allow),
         }
+    }
+
+    async fn end_stream(&self, stream: StreamId) {
+        self.reset_stream_text(stream);
     }
 }

@@ -543,6 +543,7 @@ fn event_summary(event: &CoreEvent) -> String {
 impl llm_proxy_engine::Guard for StreamGuard {
     async fn inspect_event(
         &self,
+        _stream: llm_proxy_engine::StreamId,
         event: &CoreEvent,
     ) -> Result<llm_proxy_engine::GuardDecision, llm_proxy_engine::EngineError> {
         self.seen

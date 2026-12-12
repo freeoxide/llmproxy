@@ -61,6 +61,7 @@ mod types;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use llm_proxy_adapters::{ProviderAdapterRegistry, ProviderAdapterTarget};
 use llm_proxy_core::{
@@ -98,7 +99,7 @@ pub use traits::{
     Admission, AdmissionClaim, AdmissionOutcome, AdmissionTicket, AllowAllAdmission, Cache,
     CacheEntry, CacheKey, ConfigCredentialSource, ConfigSource, CredentialFeedback, CredentialPick,
     CredentialQuery, CredentialSource, EventBusSink, Guard, GuardDecision, InboundHeaders, NoCache,
-    RegistryRouter, ResolvedTarget, RoutePlan, RouteQuery, Router, StaticConfigSource,
+    RegistryRouter, ResolvedTarget, RoutePlan, RouteQuery, Router, StaticConfigSource, StreamId,
     SwappingConfigSource, UnsettledLeaseGuard, UsageSink,
 };
 pub use types::{ClientDialect, EngineRequest, EngineResponse, EngineStream, InboundRequest};
@@ -170,6 +171,10 @@ pub(crate) struct EngineInner {
     /// The per-share byte cap the stream-share registry records under
     /// (see EngineBuilder::max_shared_stream_bytes).
     pub(crate) max_shared_stream_bytes: usize,
+    /// Assigns [`StreamId`]s to committed stream attempts (slot 11): one
+    /// counter per engine, so ids are unique across every stream this
+    /// engine serves.
+    pub(crate) stream_ids: AtomicU64,
 }
 
 impl std::fmt::Debug for EngineInner {
@@ -194,6 +199,7 @@ impl std::fmt::Debug for EngineInner {
             .field("stream_shares", &self.stream_shares)
             .field("idempotency", &self.idempotency)
             .field("max_shared_stream_bytes", &self.max_shared_stream_bytes)
+            .field("stream_ids", &self.stream_ids)
             .finish()
     }
 }
@@ -647,6 +653,7 @@ impl EngineBuilder {
             )),
             idempotency,
             max_shared_stream_bytes,
+            stream_ids: AtomicU64::new(0),
         };
         let inner = Arc::new(inner);
         crate::probe::spawn_pool_probes(&inner);

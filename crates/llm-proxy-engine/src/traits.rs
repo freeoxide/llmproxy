@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use llm_proxy_core::{AffinityConfig, AppConfig, ProviderRegistry, ProviderRouteKind, RetryConfig};
@@ -497,6 +498,34 @@ pub struct NoCache;
 #[async_trait]
 impl Cache for NoCache {}
 
+/// The identity of one committed upstream stream attempt, assigned by
+/// the engine from its per-engine counter (0 is never assigned: it is the
+/// unassigned placeholder a stream context carries before commit).
+/// Passed to [`Guard::inspect_event`] and [`Guard::end_stream`] so a
+/// guard can keep strictly per-stream state on a shared `&self`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StreamId(u64);
+
+impl StreamId {
+    /// Build an id from its raw counter value (test guards and embedders
+    /// presenting synthetic streams use this; the engine assigns its own).
+    #[must_use]
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// The raw counter value this id was assigned from.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Assign the next id from an engine's counter.
+    pub(crate) fn assign(counter: &AtomicU64) -> Self {
+        Self(counter.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
 /// A guardrail hook (audit conflict 9). A guard inspects the normalized
 /// request before egress, the completed non-streaming response, and each
 /// streamed event — and may rewrite request texts and response content in
@@ -560,9 +589,32 @@ pub trait Guard: Debug + Send + Sync {
     /// failure row is written); a guard error is handled the same way.
     /// The engine's own synthetic events (in-band errors, the truncation
     /// marker) are not presented for inspection.
-    async fn inspect_event(&self, event: &CoreEvent) -> Result<GuardDecision, EngineError> {
+    ///
+    /// `stream` is the engine-assigned identity of the one upstream
+    /// stream `event` belongs to: one id per committed stream attempt,
+    /// shared by its head and post-commit events, distinct from every
+    /// other stream this engine serves. A guard keeping per-stream state
+    /// (accumulated text, say) keys it by this id, so concurrent streams
+    /// on one guard instance never bleed into each other.
+    async fn inspect_event(
+        &self,
+        stream: StreamId,
+        event: &CoreEvent,
+    ) -> Result<GuardDecision, EngineError> {
+        let _ = stream;
         let _ = event;
         Ok(GuardDecision::Allow)
+    }
+
+    /// Drop any per-stream state kept for `stream`. The engine calls
+    /// this exactly once for every stream id it assigned and presented
+    /// events for, when that stream ends for any reason: a head (commit)
+    /// rejection, a post-commit failure or guard rejection, a client
+    /// disconnect, or a clean end. Implementations remove their entry
+    /// for the id (and tolerate an id they never accumulated); the
+    /// default does nothing, for guards that keep no state.
+    async fn end_stream(&self, stream: StreamId) {
+        let _ = stream;
     }
 }
 

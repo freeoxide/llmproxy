@@ -39,7 +39,7 @@ use crate::health::CooldownReason;
 use crate::traits::{
     AdmissionClaim, AdmissionOutcome, AdmissionTicket, CacheEntry, CacheKey, CredentialFeedback,
     CredentialPick, CredentialQuery, GuardDecision, ResolvedTarget, RoutePlan, RouteQuery,
-    UnsettledLeaseGuard,
+    StreamId, UnsettledLeaseGuard,
 };
 use crate::types::{ClientDialect, EngineRequest, EngineResponse, EngineStream};
 use crate::{EngineInner, ProviderAdapterTarget};
@@ -2541,6 +2541,10 @@ struct StreamContext {
     /// usage at the end.
     affinity: AffinityConfig,
     session_id: Option<String>,
+    /// The engine-assigned id of this committed stream attempt (0 until
+    /// commit assigns one): handed to every guard inspection of this
+    /// stream and dropped via end_stream when it ends.
+    stream_id: StreamId,
     /// Milliseconds from the request's start to the first event that was not
     /// an `Error`, once one has been captured.
     ttft_ms: Option<u64>,
@@ -2581,6 +2585,7 @@ impl StreamContext {
             share: None,
             affinity: AffinityConfig::default(),
             session_id: None,
+            stream_id: StreamId::new(0),
             ttft_ms: None,
         }
     }
@@ -2887,11 +2892,12 @@ async fn emit_final_events(
     inner: &Arc<EngineInner>,
     ctx: &mut StreamContext,
     tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    stream: StreamId,
     events: Vec<CoreEvent>,
 ) -> FinalEmit {
     for core_event in events {
         capture_state(ctx, &core_event);
-        if let Some(error) = vet_event(inner, &core_event).await {
+        if let Some(error) = vet_event(inner, stream, &core_event).await {
             return FinalEmit::GuardRejected(error);
         }
         if let Some(share) = &ctx.share {
@@ -2915,13 +2921,14 @@ async fn forward_final_events(
     inner: &Arc<EngineInner>,
     ctx: &mut StreamContext,
     tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    stream: StreamId,
     events: Vec<CoreEvent>,
     failure: &mut Option<EngineError>,
     in_band_error_emitted: &mut bool,
     client_gone: &mut bool,
     guard_rejected: &mut bool,
 ) {
-    match emit_final_events(inner, ctx, tx, events).await {
+    match emit_final_events(inner, ctx, tx, stream, events).await {
         FinalEmit::Sent => {}
         FinalEmit::ClientGone => *client_gone = true,
         FinalEmit::GuardRejected(error) => {
@@ -3086,6 +3093,7 @@ async fn commit_and_stream(
     tx: &tokio::sync::mpsc::Sender<CoreEvent>,
     cancel: &CancellationToken,
 ) {
+    committed.ctx.stream_id = StreamId::assign(&inner.stream_ids);
     let ladder = &mut stream.ladder;
     let member = committed.ctx.provider_name.clone();
     let head = std::mem::take(&mut committed.head);
@@ -3107,7 +3115,7 @@ async fn commit_and_stream(
     for core_event in &head {
         capture_state(&mut committed.ctx, core_event);
     }
-    if let Some(error) = vet_prefix(inner, &head).await {
+    if let Some(error) = vet_prefix(inner, committed.ctx.stream_id, &head).await {
         // A guard rejection is proxy policy, not an upstream fault: no
         // failover, no cooldown, no credential penalty — but the upstream
         // streamed a billed prefix, so the attempt's failed row exists even
@@ -3127,6 +3135,7 @@ async fn commit_and_stream(
         let billed = committed.ctx.billed();
         signal_pre_stream_error(inner, stream, error.clone(), &billed);
         billed.settle_failed(inner, &committed.ctx.ticket);
+        end_guarded_stream(inner, committed.ctx.stream_id).await;
         stream.finish_stream(StreamEnd::Failed(error));
         return;
     }
@@ -3172,6 +3181,7 @@ async fn commit_and_stream(
         committed.ctx.settle(inner, false);
         // The leader's own caller is gone; joiners re-run the request rather
         // than fail for a stream they never saw.
+        end_guarded_stream(inner, committed.ctx.stream_id).await;
         stream.finish_stream(StreamEnd::Failed(EngineError::Internal(
             STREAM_LEADER_LOST.to_owned(),
         )));
@@ -3183,6 +3193,7 @@ async fn commit_and_stream(
         share.signal_committed();
     }
     let end = stream_committed(inner, &mut committed.ctx, tx, committed.stream, cancel).await;
+    end_guarded_stream(inner, committed.ctx.stream_id).await;
     // Publish the terminal outcome to single-flight joiners and store the
     // collected events for idempotent replay on a clean end only — a failed
     // stream releases the key so a retry executes (plan 06 steps 2 and 3).
@@ -3641,9 +3652,13 @@ async fn stop_with(
 /// rejection wins.
 /// Vets one decoded event with every guard in order: the first
 /// rejection (or guard error) wins.
-async fn vet_event(inner: &Arc<EngineInner>, event: &CoreEvent) -> Option<EngineError> {
+async fn vet_event(
+    inner: &Arc<EngineInner>,
+    stream: StreamId,
+    event: &CoreEvent,
+) -> Option<EngineError> {
     for guard in &inner.guards {
-        match guard.inspect_event(event).await {
+        match guard.inspect_event(stream, event).await {
             Ok(GuardDecision::Allow) => {}
             Ok(GuardDecision::Reject(message)) => {
                 return Some(EngineError::InvalidRequest(message));
@@ -3654,9 +3669,21 @@ async fn vet_event(inner: &Arc<EngineInner>, event: &CoreEvent) -> Option<Engine
     None
 }
 
-async fn vet_prefix(inner: &Arc<EngineInner>, pending: &[CoreEvent]) -> Option<EngineError> {
+/// Drops every guard's per-stream state for one ended stream. Called
+/// exactly once per assigned stream id, on every commit-stream exit.
+async fn end_guarded_stream(inner: &Arc<EngineInner>, stream: StreamId) {
+    for guard in &inner.guards {
+        guard.end_stream(stream).await;
+    }
+}
+
+async fn vet_prefix(
+    inner: &Arc<EngineInner>,
+    stream: StreamId,
+    pending: &[CoreEvent],
+) -> Option<EngineError> {
     for core_event in pending {
-        if let Some(error) = vet_event(inner, core_event).await {
+        if let Some(error) = vet_event(inner, stream, core_event).await {
             return Some(error);
         }
     }
@@ -3978,7 +4005,7 @@ async fn stream_committed(
                             };
                             for core_event in core_events {
                                 capture_state(ctx, &core_event);
-                                if let Some(error) = vet_event(inner, &core_event).await {
+                                if let Some(error) = vet_event(inner, ctx.stream_id, &core_event).await {
                                     note_guard_rejection(
                                         inner,
                                         ctx,
@@ -4109,6 +4136,7 @@ async fn stream_committed(
                 inner,
                 ctx,
                 tx,
+                ctx.stream_id,
                 events,
                 &mut failure,
                 &mut in_band_error_emitted,
@@ -4167,6 +4195,7 @@ async fn stream_committed(
                         inner,
                         ctx,
                         tx,
+                        ctx.stream_id,
                         final_events,
                         &mut failure,
                         &mut in_band_error_emitted,
