@@ -2248,8 +2248,10 @@ CREATE TABLE IF NOT EXISTS requests (
                 .iter()
                 .map(|usage| (usage.caller.as_str(), usage.requests, usage.tokens))
                 .collect::<Vec<_>>(),
-            // Five of the fixture's rows: 100 + 50 + 7 + 30 + 200 tokens each.
-            [("laptop", 5, 1_935)],
+            // Five of the fixture's rows: 100 input + 50 output (its 7
+            // reasoning tokens are already inside that 50) + 30 cache
+            // creation + 200 cache reads each.
+            [("laptop", 5, 1_900)],
             "every row a window is rebuilt from is still there"
         );
     }

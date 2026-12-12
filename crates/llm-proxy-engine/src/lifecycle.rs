@@ -119,7 +119,20 @@ fn compute_cost(usage: &Usage, pricing: &ModelPricing) -> Cost {
     }
 
     let input = priced(usage.input_tokens, pricing.input);
-    let output = priced(usage.output_tokens, pricing.output);
+    // `output_tokens` already includes the reasoning subset. With no
+    // separate reasoning price the whole total bills at the output rate;
+    // with one, only the visible remainder does and the reasoning tokens
+    // bill at the reasoning rate — never both on the same token.
+    let reasoning_tokens = usage.reasoning_tokens.unwrap_or(0).max(0);
+    let (output, reasoning) = if pricing.reasoning > Decimal::ZERO {
+        let visible = usage.output_tokens.saturating_sub(reasoning_tokens);
+        (
+            priced(visible, pricing.output),
+            priced(reasoning_tokens, pricing.reasoning),
+        )
+    } else {
+        (priced(usage.output_tokens, pricing.output), Decimal::ZERO)
+    };
     // A reported 1-hour share of the cache writes is priced apart: at the
     // 1-hour price when the model quotes one, otherwise as an ordinary
     // write. The rest of the total is 5-minute writes.
@@ -144,7 +157,6 @@ fn compute_cost(usage: &Usage, pricing: &ModelPricing) -> Cost {
         usage.cache_read_input_tokens.unwrap_or(0),
         pricing.cache_read,
     );
-    let reasoning = priced(usage.reasoning_tokens.unwrap_or(0), pricing.reasoning);
     let total = [input, output, cache_creation, cache_read, reasoning]
         .into_iter()
         .reduce(sum)

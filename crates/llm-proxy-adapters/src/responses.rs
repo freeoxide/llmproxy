@@ -940,6 +940,7 @@ mod tests {
         let mapped = build_responses_usage(&usage);
         assert_eq!(mapped.input_tokens, 12);
         assert_eq!(mapped.cache_read_input_tokens, Some(8));
+        assert_eq!(mapped.output_tokens, 11);
         assert_eq!(mapped.reasoning_tokens, Some(6));
         assert_eq!(mapped.cache_creation_input_tokens, None);
 

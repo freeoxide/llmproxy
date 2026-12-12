@@ -509,6 +509,9 @@ pub(crate) fn mark_tool_error(text: String, is_error: bool) -> String {
 /// where `prompt_tokens = hit + miss`: hit tokens map to cache reads and the
 /// miss tokens stay plain input — they are **not** cache creation. OpenAI's
 /// own `prompt_tokens_details.cached_tokens` maps to cache reads the same way.
+/// `completion_tokens` is the provider's output total and already includes
+/// any reasoning tokens in its details (see the counting invariant on
+/// [`Usage`]); they are reported beside it, never added to it.
 pub(crate) fn build_usage_from_openai(usage: &llm_proxy_protocol::openai::UsageInfo) -> Usage {
     let cache_read = usage.prompt_cache_hit_tokens.or_else(|| {
         usage
@@ -668,6 +671,7 @@ mod usage_tests {
                 reasoning_tokens: Some(9),
             }),
         });
+        assert_eq!(with_detail.output_tokens, 30);
         assert_eq!(with_detail.reasoning_tokens, Some(9));
 
         let without_detail = build_usage_from_openai(&UsageInfo {

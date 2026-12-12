@@ -620,7 +620,10 @@ fn core_to_finish_reason(reason: &StopReason) -> String {
 /// Responses encoder. Cache-creation tokens are prompt tokens the model
 /// processed but did not read from the cache: they count towards the prompt
 /// total and never towards `cachedContentTokenCount`, which stays the
-/// cache-read count.
+/// cache-read count. The core's `output_tokens` includes reasoning, so
+/// the reasoning subset is subtracted back out: `candidatesTokenCount`
+/// counts visible candidate tokens only, `thoughtsTokenCount` names the
+/// subset, and `totalTokenCount` is prompt plus the inclusive output.
 fn encode_usage(usage: &Usage) -> Value {
     let cached = i64::from(usage.cache_read_input_tokens.unwrap_or(0));
     let created = i64::from(usage.cache_creation_input_tokens.unwrap_or(0));
@@ -636,9 +639,11 @@ fn encode_usage(usage: &Usage) -> Value {
     if let Some(read) = usage.cache_read_input_tokens.filter(|read| *read > 0) {
         metadata.insert("cachedContentTokenCount".to_owned(), Value::from(read));
     }
+    let candidates = i64::from(usage.output_tokens)
+        .saturating_sub(i64::from(usage.reasoning_tokens.unwrap_or(0).max(0)));
     metadata.insert(
         "candidatesTokenCount".to_owned(),
-        Value::from(usage.output_tokens),
+        Value::from(i32::try_from(candidates.max(0)).unwrap_or(i32::MAX)),
     );
     if let Some(reasoning) = usage.reasoning_tokens {
         metadata.insert("thoughtsTokenCount".to_owned(), Value::from(reasoning));
@@ -1079,8 +1084,9 @@ mod tests {
         assert_eq!(parts[2]["thoughtSignature"], "c2ln");
         assert_eq!(value["candidates"][0]["finishReason"], "STOP");
         assert_eq!(value["usageMetadata"]["promptTokenCount"], 10);
-        assert_eq!(value["usageMetadata"]["candidatesTokenCount"], 5);
+        assert_eq!(value["usageMetadata"]["candidatesTokenCount"], 2);
         assert_eq!(value["usageMetadata"]["thoughtsTokenCount"], 3);
+        assert_eq!(value["usageMetadata"]["totalTokenCount"], 15);
     }
 
     #[test]

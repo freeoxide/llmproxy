@@ -504,15 +504,30 @@ pub struct GeminiCandidate {
 /// Token usage metadata reported by the Gemini API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeminiUsage {
-    /// Number of tokens in the prompt.
+    /// Number of tokens in the prompt, cached content included.
     #[serde(rename = "promptTokenCount")]
     pub prompt_token_count: i32,
-    /// Number of tokens across all candidates.
+    /// Number of tokens across all candidates, thoughts excluded.
     #[serde(rename = "candidatesTokenCount")]
     pub candidates_token_count: i32,
-    /// Total tokens (prompt + candidates).
+    /// Total tokens (prompt + candidates + thoughts).
     #[serde(rename = "totalTokenCount")]
     pub total_token_count: i32,
+    /// Tokens spent on thoughts, when the provider reports them.
+    #[serde(
+        default,
+        rename = "thoughtsTokenCount",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub thoughts_token_count: Option<i32>,
+    /// Prompt tokens served from cached content, when reported: a subset
+    /// of `prompt_token_count`.
+    #[serde(
+        default,
+        rename = "cachedContentTokenCount",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cached_content_token_count: Option<i32>,
 }
 
 /// A single chunk in a streaming Gemini response; unknown fields are
@@ -690,6 +705,8 @@ mod tests {
                 prompt_token_count: 10,
                 candidates_token_count: 5,
                 total_token_count: 15,
+                thoughts_token_count: None,
+                cached_content_token_count: None,
             }),
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -706,6 +723,8 @@ mod tests {
             prompt_token_count: 100,
             candidates_token_count: 50,
             total_token_count: 150,
+            thoughts_token_count: None,
+            cached_content_token_count: None,
         };
         let json = serde_json::to_string(&usage).unwrap();
         assert!(

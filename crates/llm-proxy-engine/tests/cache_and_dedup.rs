@@ -1302,7 +1302,6 @@ fn total_usage_tokens(usage: &llm_proxy_protocol::core::Usage) -> u64 {
         usage.output_tokens,
         usage.cache_creation_input_tokens.unwrap_or(0),
         usage.cache_read_input_tokens.unwrap_or(0),
-        usage.reasoning_tokens.unwrap_or(0),
     ]
     .into_iter()
     .map(|count| u64::try_from(count).unwrap_or(0))

@@ -181,13 +181,16 @@ type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
 /// `max_tokens` and the key has no budget block to say otherwise.
 const DEFAULT_ASSUMED_MAX_OUTPUT_TOKENS: u64 = 4096;
 
+/// The tokens a settled usage charges against token windows: the prompt
+/// plus the total output. `output_tokens` already includes its reasoning
+/// subset (see [`Usage`]), so reasoning is never added on top; the cache
+/// counts are added because `input_tokens` is net of cache.
 fn total_tokens(usage: &Usage) -> u64 {
     let parts = [
         usage.input_tokens,
         usage.output_tokens,
         usage.cache_creation_input_tokens.unwrap_or(0),
         usage.cache_read_input_tokens.unwrap_or(0),
-        usage.reasoning_tokens.unwrap_or(0),
     ];
     parts
         .into_iter()
@@ -877,6 +880,93 @@ mod tests {
             usage: None,
             cost: None,
         }
+    }
+
+    use crate::admission_backend::LeaseId;
+
+    /// Records every settlement handed to the backend, delegating the
+    /// counters to the in-memory backend.
+    #[derive(Debug, Default)]
+    struct RecordingBackend {
+        inner: MemoryAdmissionBackend,
+        settlements: std::sync::Mutex<Vec<Settlement>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AdmissionBackend for RecordingBackend {
+        async fn admit(&self, demand: &ReservationDemand<'_>) -> Result<LeaseId, EngineError> {
+            self.inner.admit(demand).await
+        }
+
+        fn settle(&self, lease: &LeaseId, settlement: &Settlement) {
+            self.settlements
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(*settlement);
+            self.inner.settle(lease, settlement);
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "mirrors the backend rekey signature it delegates to"
+        )]
+        async fn rekey(
+            &self,
+            lease: &LeaseId,
+            member: &str,
+            model: &str,
+            member_cap: Option<u32>,
+            model_cap: Option<u32>,
+            new_estimate_usd: Option<MicroUsd>,
+            budget_usd_per_day: Option<MicroUsd>,
+        ) -> Result<(), EngineError> {
+            self.inner
+                .rekey(
+                    lease,
+                    member,
+                    model,
+                    member_cap,
+                    model_cap,
+                    new_estimate_usd,
+                    budget_usd_per_day,
+                )
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_charges_inclusive_output_without_adding_reasoning_again() {
+        let backend = Arc::new(RecordingBackend::default());
+        let admission = PolicyAdmission::over_backend(
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Arc::clone(&backend) as Arc<dyn AdmissionBackend>,
+        );
+        let ticket = admission
+            .reserve(&claim("anonymous", "p", "m", 100, Some(10)))
+            .await
+            .expect("reserve");
+        let usage = Usage {
+            input_tokens: 100,
+            output_tokens: 1000,
+            reasoning_tokens: Some(800),
+            ..Usage::default()
+        };
+        admission.settle(
+            &ticket,
+            &AdmissionOutcome {
+                succeeded: true,
+                usage: Some(&usage),
+                cost: None,
+            },
+        );
+        let settlements = backend
+            .settlements
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(settlements.len(), 1);
+        assert_eq!(settlements[0].usage_tokens, Some(1100));
     }
 
     /// A refusal's status, message and advised wait.

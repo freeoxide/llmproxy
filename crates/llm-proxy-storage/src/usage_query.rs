@@ -887,7 +887,7 @@ fn spend_since_sync(path: &Path, since_ms: i64) -> Result<Vec<CallerModelUsage>,
         let sql = format!(
             "SELECT caller, model_requested, COUNT(*), \
              COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) \
-                 + COALESCE(reasoning_tokens, 0) + COALESCE(cache_read_tokens, 0) \
+                 + COALESCE(cache_read_tokens, 0) \
                  + COALESCE(cache_creation_tokens, 0)), 0) \
              FROM requests WHERE {admitted} GROUP BY caller, model_requested"
         );
@@ -1402,5 +1402,73 @@ mod tests {
         assert_eq!(day("laptop").spend, Decimal::new(3_000_005, 7));
         assert_eq!(day("phone").requests, 1);
         assert_eq!(day("phone").spend, Decimal::new(3, 1));
+    }
+
+    #[tokio::test]
+    async fn spend_since_does_not_add_reasoning_tokens_to_the_output_total() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("usage.db");
+        let bus = crate::SqliteEventBus::open(
+            &path,
+            crate::RetentionPolicy {
+                max_age: None,
+                max_rows: None,
+                prune_every: Duration::from_secs(3600),
+            },
+        )
+        .expect("ledger");
+        let now = OffsetDateTime::now_utc();
+        bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
+            request_id: "reasoning-1".to_owned(),
+            timestamp: now,
+            caller: "laptop".to_owned(),
+            provider: "prov-a".to_owned(),
+            route_kind: "messages".to_owned(),
+            client_protocol: "anthropic".to_owned(),
+            model: ModelRef {
+                requested: "claude-3".to_owned(),
+                upstream: None,
+            },
+            streaming: false,
+            body_hash: "digest".to_owned(),
+            session_id: None,
+        }));
+        bus.emit(&ProxyEvent::ResponseCompleted(ResponseCompleted {
+            request_id: "reasoning-1".to_owned(),
+            timestamp: now,
+            provider: "prov-a".to_owned(),
+            upstream_message_id: None,
+            model: ModelRef {
+                requested: "claude-3".to_owned(),
+                upstream: None,
+            },
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 1000,
+                reasoning_tokens: Some(800),
+                provenance: UsageProvenance::ProviderReported,
+                ..Usage::default()
+            },
+            cost: None,
+            stop_reason: StopReason::EndTurn,
+            latency_ms: 12,
+            ttft_ms: None,
+            credential_id: None,
+            cache_hit: false,
+        }));
+        tokio::task::spawn_blocking(move || bus.close())
+            .await
+            .expect("close task");
+        let since = now
+            .replace_time(time::Time::MIDNIGHT)
+            .unix_timestamp()
+            .saturating_mul(1000)
+            .saturating_sub(1);
+        let rows = UsageReader::new(&path)
+            .spend_since(since)
+            .await
+            .expect("window rebuild query");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].tokens, 1100);
     }
 }

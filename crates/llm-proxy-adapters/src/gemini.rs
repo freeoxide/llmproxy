@@ -904,13 +904,23 @@ fn build_tool_name_map(core: &CoreRequest) -> HashMap<String, String> {
 }
 
 fn build_gemini_usage(usage: &GeminiUsage) -> Usage {
+    // Gemini's prompt count includes cached content and its candidate
+    // count excludes thoughts. The core counts are the same prompt net of
+    // cache reads and the same output with thoughts included (the
+    // counting invariant on `Usage`), so a Gemini hop and an OpenAI hop
+    // over the same work report the same totals.
+    let cache_read = usage.cached_content_token_count;
     Usage {
-        input_tokens: usage.prompt_token_count,
-        output_tokens: usage.candidates_token_count,
-        reasoning_tokens: None,
+        input_tokens: usage
+            .prompt_token_count
+            .saturating_sub(cache_read.unwrap_or(0)),
+        output_tokens: usage
+            .candidates_token_count
+            .saturating_add(usage.thoughts_token_count.unwrap_or(0)),
+        reasoning_tokens: usage.thoughts_token_count,
         cache_creation_input_tokens: None,
         cache_creation_1h_input_tokens: None,
-        cache_read_input_tokens: None,
+        cache_read_input_tokens: cache_read,
         provenance: UsageProvenance::ProviderReported,
     }
 }
@@ -2205,11 +2215,44 @@ mod tests {
     }
 
     #[test]
+    fn decode_usage_includes_thoughts_in_output_and_cached_in_prompt() {
+        let target = make_target();
+        let adapter = GeminiAdapter;
+        let body = br#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":200,"thoughtsTokenCount":800,"cachedContentTokenCount":30,"totalTokenCount":1030}}"#;
+        let decoded = adapter.decode_response(body, &target).expect("decode");
+        assert_eq!(decoded.usage.output_tokens, 1000);
+        assert_eq!(decoded.usage.reasoning_tokens, Some(800));
+        assert_eq!(decoded.usage.cache_read_input_tokens, Some(30));
+        assert_eq!(decoded.usage.input_tokens, 70);
+
+        let mut decoder = adapter.new_stream_decoder(&target);
+        let frame = crate::sse::SseFrame {
+            event: None,
+            id: None,
+            data: r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":200,"thoughtsTokenCount":800,"cachedContentTokenCount":30,"totalTokenCount":1030}}"#.to_owned(),
+        };
+        let events = decoder.decode_frame(&frame).expect("stream decode");
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                CoreEvent::UsageDelta { usage } => Some(usage.clone()),
+                _ => None,
+            })
+            .expect("usage delta");
+        assert_eq!(usage.output_tokens, 1000);
+        assert_eq!(usage.reasoning_tokens, Some(800));
+        assert_eq!(usage.cache_read_input_tokens, Some(30));
+        assert_eq!(usage.input_tokens, 70);
+    }
+
+    #[test]
     fn usage_mapping() {
         let usage = GeminiUsage {
             prompt_token_count: 100,
             candidates_token_count: 50,
             total_token_count: 150,
+            thoughts_token_count: None,
+            cached_content_token_count: None,
         };
         let core_usage = build_gemini_usage(&usage);
         assert_eq!(core_usage.input_tokens, 100);
