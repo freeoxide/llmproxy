@@ -2586,6 +2586,24 @@ async fn emit_in_band_error(
     tx.send(event).await.is_ok()
 }
 
+/// Emits one in-band error event unless one already reached the client;
+/// records the outcome on the caller's flags (emitted, or client gone).
+async fn emit_in_band_once(
+    ctx: &mut StreamContext,
+    tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    emitted: &mut bool,
+    client_gone: &mut bool,
+    message: &str,
+) {
+    if *emitted {
+        return;
+    }
+    if emit_in_band_error(ctx, tx, message).await {
+        *emitted = true;
+    } else {
+        *client_gone = true;
+    }
+}
 fn record_stream_success(inner: &EngineInner, ctx: &StreamContext) {
     inner
         .metrics
@@ -2660,12 +2678,12 @@ fn core_event_message(event: &CoreEvent) -> &str {
 }
 
 /// Captures lifecycle state for and forwards the final events; `false` when
-/// the client went away.
+/// the client went away. Records no row and settles nothing: the caller
+/// (the committed stream's single settlement) owns the terminal row.
 ///
 /// Holds `&mut StreamContext` across the awaits (the send backs up on a slow
 /// client); `&mut` of a `Send` struct is `Send`, unlike `&`.
 async fn emit_final_events(
-    inner: &Arc<EngineInner>,
     ctx: &mut StreamContext,
     tx: &tokio::sync::mpsc::Sender<CoreEvent>,
     events: Vec<CoreEvent>,
@@ -2673,8 +2691,6 @@ async fn emit_final_events(
     for core_event in events {
         capture_lifecycle(ctx, &core_event);
         if tx.send(core_event).await.is_err() {
-            record_client_cancelled(inner, ctx);
-            ctx.settle(inner, false);
             return false;
         }
     }
@@ -3625,6 +3641,15 @@ async fn pre_commit_failure(
 /// in-band failures, finalize with the decoder's terminal, settle, and
 /// record the terminal row. The returned [`StreamEnd`] carries the failure
 /// for joiners and the idempotency claim: only a clean end is stored.
+///
+/// Exactly one terminal ledger row is written, at the very end, once the
+/// final billed usage is known: a failure discovered mid-stream is
+/// deferred (`failure`) rather than recorded on the spot, so usage a
+/// trailing frame reports afterwards lands on that one row instead of a
+/// second re-emitted one, and a client that disconnects while an in-band
+/// error is being delivered cannot add a cancelled row on top of the
+/// failure row. The first failure wins; a disconnect with no failure
+/// recorded is the one path that records the cancelled row.
 #[expect(
     clippy::too_many_lines,
     reason = "one committed-stream state machine: decode, forward, in-band failure, terminal flush and settlement read as a unit"
@@ -3637,19 +3662,21 @@ async fn stream_committed(
     cancel_clone: &CancellationToken,
 ) -> StreamEnd {
     // The first failure that marked this stream failed, if one did (in-band
-    // error, decode/framing fault, transport error, truncation), with the
-    // row it was recorded on. A client that went away mid-stream returns
-    // early instead.
-    let mut failure: Option<StreamFailure> = None;
+    // error, decode/framing fault, transport error, truncation). Its row
+    // is deferred to the settlement at the end of this function.
+    let mut failure: Option<EngineError> = None;
+    // The client went away (cancellation token, or a send that failed): no
+    // further event can reach it, so trailing/final forwarding is skipped
+    // and settlement records the outcome already known.
+    let mut client_gone = false;
+    // An in-band error event already reached the client: a later fault
+    // keeps this one instead of stacking a second error event.
+    let mut in_band_error_emitted = false;
     'outer: loop {
         tokio::select! {
             _ = cancel_clone.cancelled() => {
-                inner.metrics.record_client_cancel();
-                record_client_cancelled(inner, ctx);
-                ctx.settle(inner, false);
-                return StreamEnd::Failed(EngineError::Internal(
-                    "client disconnected before the stream completed".to_owned(),
-                ));
+                client_gone = true;
+                break 'outer;
             }
             chunk = stream.next() => {
                 match chunk {
@@ -3662,74 +3689,98 @@ async fn stream_committed(
                             let core_events = match ctx.decoder.decode_frame(frame) {
                                 Ok(events) => events,
                                 Err(e) => {
-                                    let error = EngineError::ProviderDecode(format!(
-                                        "provider decode error: {e}"
-                                    ));
-                                    inner.metrics.record_failure();
-                                    if !emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE)
-                                        .await
-                                    {
-                                        record_client_cancelled(inner, ctx);
+                                    if failure.is_none() {
+                                        inner.metrics.record_failure();
+                                        failure = Some(EngineError::ProviderDecode(
+                                            crate::error::fully_sanitize_upstream_error(
+                                                &format!("provider decode error: {e}"),
+                                            ),
+                                        ));
                                     }
-                                    failure = Some(ctx.record_failure_row(inner, error));
+                                    if !in_band_error_emitted {
+                                        if emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE)
+                                            .await
+                                        {
+                                            in_band_error_emitted = true;
+                                        } else {
+                                            client_gone = true;
+                                        }
+                                    }
                                     break 'outer;
                                 }
                             };
                             for core_event in core_events {
-                                capture_lifecycle(ctx, &core_event);
-                                if matches!(core_event, CoreEvent::Error { .. }) {
+                                if let CoreEvent::Error { error: stream_error } = &core_event {
                                     // In-band upstream failure after visible
                                     // output: mark it for the client and the
                                     // ledger, then keep the framing valid.
-                                    let error = EngineError::ProviderDecode(
-                                        sanitize_upstream_error_body(core_event_message(
-                                            &core_event,
-                                        )),
+                                    // The client (and the share joiners)
+                                    // receive the sanitised message, never
+                                    // the upstream's verbatim text.
+                                    let sanitized = crate::error::fully_sanitize_upstream_error(
+                                        stream_error.message(),
                                     );
-                                    inner.metrics.record_failure();
-                                    failure = Some(ctx.record_failure_row(inner, error));
-                                    if tx.send(core_event).await.is_err() {
-                                        record_client_cancelled(inner, ctx);
-                                        ctx.settle(inner, false);
-                                        return StreamEnd::Failed(EngineError::Internal(
-                                            "client disconnected before the stream completed"
-                                                .to_owned(),
-                                        ));
+                                    let sanitized_event = CoreEvent::Error {
+                                        error: llm_proxy_protocol::core::CoreStreamError::new(
+                                            stream_error.kind,
+                                            sanitized.clone(),
+                                        ),
+                                    };
+                                    capture_lifecycle(ctx, &sanitized_event);
+                                    if failure.is_none() {
+                                        inner.metrics.record_failure();
+                                        failure = Some(EngineError::ProviderDecode(sanitized));
                                     }
+                                    if tx.send(sanitized_event).await.is_err() {
+                                        client_gone = true;
+                                        break 'outer;
+                                    }
+                                    in_band_error_emitted = true;
                                     continue;
                                 }
+                                capture_lifecycle(ctx, &core_event);
                                 if tx.send(core_event).await.is_err() {
-                                    record_client_cancelled(inner, ctx);
-                                    ctx.settle(inner, false);
-                                    return StreamEnd::Failed(EngineError::Internal(
-                                        "client disconnected before the stream completed"
-                                            .to_owned(),
-                                    ));
+                                    client_gone = true;
+                                    break 'outer;
                                 }
                             }
                         }
                         if let Some(e) = framing_error {
-                            let error = EngineError::ProviderDecode(format!(
-                                "stream framing error: {e}"
-                            ));
-                            inner.metrics.record_failure();
-                            if !emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE).await
-                            {
-                                record_client_cancelled(inner, ctx);
+                            if failure.is_none() {
+                                inner.metrics.record_failure();
+                                failure = Some(EngineError::ProviderDecode(
+                                    crate::error::fully_sanitize_upstream_error(&format!(
+                                        "stream framing error: {e}"
+                                    )),
+                                ));
                             }
-                            failure = Some(ctx.record_failure_row(inner, error));
+                            if !in_band_error_emitted {
+                                if emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE)
+                                    .await
+                                {
+                                    in_band_error_emitted = true;
+                                } else {
+                                    client_gone = true;
+                                }
+                            }
                             break 'outer;
                         }
                     }
                     Some(Err(e)) => {
                         let error = map_provider_error(&e, ctx.passthrough_auth);
-                        inner.metrics.record_failure();
-                        let sanitized =
-                            crate::error::fully_sanitize_upstream_error(&e.to_string());
-                        if !emit_in_band_error(ctx, tx, &sanitized).await {
-                            record_client_cancelled(inner, ctx);
+                        if failure.is_none() {
+                            inner.metrics.record_failure();
+                            failure = Some(error);
                         }
-                        failure = Some(ctx.record_failure_row(inner, error));
+                        if !in_band_error_emitted {
+                            let sanitized =
+                                crate::error::fully_sanitize_upstream_error(&e.to_string());
+                            if emit_in_band_error(ctx, tx, &sanitized).await {
+                                in_band_error_emitted = true;
+                            } else {
+                                client_gone = true;
+                            }
+                        }
                         break 'outer;
                     }
                     None => break 'outer,
@@ -3738,71 +3789,101 @@ async fn stream_committed(
         }
     }
 
-    // Flush any trailing partial SSE frame.
-    let (trailing_frames, trailing_error) = ctx.sse_framer.finish();
-    if let Some(e) = trailing_error {
-        tracing::warn!(
-            request_id = %ctx.request_id,
-            error = %e,
-            "SSE framer finish error"
-        );
-    }
-    for frame in &trailing_frames {
-        let events = match ctx.decoder.decode_frame(frame) {
-            Ok(events) => events,
-            Err(e) => {
-                tracing::warn!(
-                    request_id = %ctx.request_id,
-                    error = %e,
-                    "provider decode error on trailing frame"
-                );
+    if !client_gone {
+        // Flush any trailing partial SSE frame, surfacing a decode or
+        // framing failure there instead of swallowing it into a clean end.
+        let (trailing_frames, trailing_framing_error) = ctx.sse_framer.finish();
+        for frame in &trailing_frames {
+            let events = match ctx.decoder.decode_frame(frame) {
+                Ok(events) => events,
+                Err(e) => {
+                    if failure.is_none() {
+                        inner.metrics.record_failure();
+                        failure = Some(EngineError::ProviderDecode(
+                            crate::error::fully_sanitize_upstream_error(&format!(
+                                "provider decode error: {e}"
+                            )),
+                        ));
+                    }
+                    emit_in_band_once(
+                        ctx,
+                        tx,
+                        &mut in_band_error_emitted,
+                        &mut client_gone,
+                        PROVIDER_DECODE_CLIENT_MESSAGE,
+                    )
+                    .await;
+                    break;
+                }
+            };
+            if !emit_final_events(ctx, tx, events).await {
+                client_gone = true;
                 break;
             }
-        };
-        if !emit_final_events(inner, ctx, tx, events).await {
-            return StreamEnd::Failed(EngineError::Internal(
-                "client disconnected before the stream completed".to_owned(),
-            ));
         }
-    }
-    if !ctx.decoder.saw_terminal() && failure.is_none() {
-        // The upstream ended without a terminal event: keep valid client
-        // framing (synthetic terminal below) but mark the failure in-band
-        // and in the ledger. Only when no in-band failure was already
-        // emitted — a framing, decode or transport error already crossed to
-        // the client, and a second terminal error event would duplicate it
-        // (the synthetic MessageStop below still keeps the framing valid).
-        let error = EngineError::ProviderDecode(TRUNCATED_STREAM_MESSAGE.to_owned());
-        inner.metrics.record_failure();
-        failure = Some(ctx.record_failure_row(inner, error));
-        let error = llm_proxy_protocol::core::CoreStreamError::new(
-            CoreStreamErrorKind::Upstream,
-            TRUNCATED_STREAM_MESSAGE.to_owned(),
-        );
-        let event = CoreEvent::Error { error };
-        capture_lifecycle(ctx, &event);
-        if tx.send(event).await.is_err() {
-            record_client_cancelled(inner, ctx);
-            ctx.settle(inner, false);
-            return StreamEnd::Failed(EngineError::Internal(
-                "client disconnected before the stream completed".to_owned(),
+        if !client_gone
+            && failure.is_none()
+            && let Some(e) = trailing_framing_error
+        {
+            inner.metrics.record_failure();
+            failure = Some(EngineError::ProviderDecode(
+                crate::error::fully_sanitize_upstream_error(&format!("stream framing error: {e}")),
             ));
+            emit_in_band_once(
+                ctx,
+                tx,
+                &mut in_band_error_emitted,
+                &mut client_gone,
+                PROVIDER_DECODE_CLIENT_MESSAGE,
+            )
+            .await;
         }
-    }
-    match ctx.decoder.finish() {
-        Ok(final_events) => {
-            if !emit_final_events(inner, ctx, tx, final_events).await {
-                return StreamEnd::Failed(EngineError::Internal(
-                    "client disconnected before the stream completed".to_owned(),
-                ));
+        if !client_gone && !ctx.decoder.saw_terminal() && failure.is_none() {
+            // The upstream ended without a terminal event: keep valid client
+            // framing (synthetic terminal below) but mark the failure in-band
+            // and in the ledger. Only when no in-band failure was already
+            // emitted — a framing, decode or transport error already crossed
+            // to the client, and a second terminal error event would
+            // duplicate it (the synthetic MessageStop below still keeps the
+            // framing valid).
+            let error = EngineError::ProviderDecode(TRUNCATED_STREAM_MESSAGE.to_owned());
+            inner.metrics.record_failure();
+            failure = Some(error);
+            let error = llm_proxy_protocol::core::CoreStreamError::new(
+                CoreStreamErrorKind::Upstream,
+                TRUNCATED_STREAM_MESSAGE.to_owned(),
+            );
+            let event = CoreEvent::Error { error };
+            capture_lifecycle(ctx, &event);
+            if tx.send(event).await.is_err() {
+                client_gone = true;
+            } else {
+                in_band_error_emitted = true;
             }
         }
-        Err(e) => {
-            tracing::warn!(
-                request_id = %ctx.request_id,
-                error = %e,
-                "provider decoder finish error"
-            );
+        if !client_gone {
+            match ctx.decoder.finish() {
+                Ok(final_events) => {
+                    if !emit_final_events(ctx, tx, final_events).await {
+                        client_gone = true;
+                    }
+                }
+                Err(e) => {
+                    if failure.is_none() {
+                        inner.metrics.record_failure();
+                        failure = Some(EngineError::ProviderDecode(
+                            crate::error::fully_sanitize_upstream_error(&format!(
+                                "provider decode error: {e}"
+                            )),
+                        ));
+                    }
+                    if !in_band_error_emitted
+                        && !emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE).await
+                    {
+                        client_gone = true;
+                    }
+                }
+            }
         }
     }
     // The final usage replaces the head's on the pin, on a clean end and on
@@ -3818,24 +3899,23 @@ async fn stream_committed(
         .await;
     }
     match failure {
-        Some(failure) => {
-            // The stream's tail can report usage after the failure row was
-            // written (a trailing frame, or frames after an in-band error).
-            // Settlement charges it, so the row is brought level first.
-            let billed = ctx.billed();
-            if billed != failure.billed {
-                emit_response_failed(
-                    inner,
-                    &ctx.request_id,
-                    Some(ctx.provider_name.as_str()),
-                    Some(&ctx.ledger_model()),
-                    &failure.error,
-                    ctx.start,
-                    &billed,
-                );
+        Some(error) => {
+            // The one terminal row, written now that the final billed
+            // usage (trailing frames included) is known.
+            let recorded = ctx.record_failure_row(inner, error.clone());
+            recorded.billed.settle_failed(inner, &ctx.ticket);
+            if client_gone {
+                inner.metrics.record_client_cancel();
             }
-            billed.settle_failed(inner, &ctx.ticket);
-            StreamEnd::Failed(failure.error)
+            StreamEnd::Failed(error)
+        }
+        None if client_gone => {
+            inner.metrics.record_client_cancel();
+            record_client_cancelled(inner, ctx);
+            ctx.settle(inner, false);
+            StreamEnd::Failed(EngineError::Internal(
+                "client disconnected before the stream completed".to_owned(),
+            ))
         }
         None => {
             record_stream_success(inner, ctx);
@@ -3844,7 +3924,6 @@ async fn stream_committed(
         }
     }
 }
-
 /// The lifecycle facts a replayed stream carries onto its ledger row: the
 /// last usage delta and stop reason in the collected events.
 fn replay_lifecycle_of(events: &[CoreEvent]) -> (Option<Usage>, Option<StopReason>) {
