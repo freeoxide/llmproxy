@@ -125,10 +125,15 @@ fn compute_cost(usage: &Usage, pricing: &ModelPricing) -> Cost {
     // bill at the reasoning rate — never both on the same token.
     let reasoning_tokens = usage.reasoning_tokens.unwrap_or(0).max(0);
     let (output, reasoning) = if pricing.reasoning > Decimal::ZERO {
-        let visible = usage.output_tokens.saturating_sub(reasoning_tokens);
+        // Clamp at zero, not just saturate: a report whose reasoning subset
+        // exceeds the output total would otherwise bill a negative visible
+        // remainder (and can drive the total negative against a low
+        // reasoning price). The reasoning cost is clamped likewise, so
+        // neither part can go negative.
+        let visible = usage.output_tokens.saturating_sub(reasoning_tokens).max(0);
         (
             priced(visible, pricing.output),
-            priced(reasoning_tokens, pricing.reasoning),
+            priced(reasoning_tokens, pricing.reasoning).max(Decimal::ZERO),
         )
     } else {
         (priced(usage.output_tokens, pricing.output), Decimal::ZERO)
@@ -4325,6 +4330,46 @@ mod tests {
                 "a report with no split is priced whole, whatever the 1-hour price"
             );
         }
+    }
+
+    #[test]
+    fn reasoning_tokens_exceeding_output_never_bill_a_negative_visible_remainder() {
+        // A provider (or fake upstream) reporting reasoning 48 against an
+        // output total of 9 breaks the subset relation. The visible
+        // remainder clamps at zero; with an output price above the
+        // reasoning price an unclamped remainder would bill a negative
+        // output cost and, here, a negative total.
+        let usage = Usage {
+            output_tokens: 9,
+            reasoning_tokens: Some(48),
+            provenance: UsageProvenance::ProviderReported,
+            ..Usage::default()
+        };
+        let pricing = ModelPricing {
+            output: Decimal::new(2, 3),
+            reasoning: Decimal::new(1, 3),
+            ..ModelPricing::default()
+        };
+        let cost = compute_cost(&usage, &pricing);
+        assert_eq!(cost.output, Decimal::ZERO, "visible output clamps at zero");
+        assert_eq!(
+            cost.reasoning,
+            Decimal::new(48, 3),
+            "the reported reasoning tokens bill at the reasoning rate"
+        );
+        assert_eq!(cost.total, cost.reasoning, "nothing else was used");
+
+        // A negative reported reasoning count never bills negatively.
+        let usage = Usage {
+            output_tokens: 9,
+            reasoning_tokens: Some(-48),
+            provenance: UsageProvenance::ProviderReported,
+            ..Usage::default()
+        };
+        let cost = compute_cost(&usage, &pricing);
+        assert_eq!(cost.reasoning, Decimal::ZERO);
+        assert_eq!(cost.output, Decimal::new(18, 3));
+        assert_eq!(cost.total, cost.output, "nothing else was used");
     }
 
     #[test]
