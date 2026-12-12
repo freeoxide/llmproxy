@@ -515,18 +515,38 @@ fn apply_auth(mut builder: reqwest::RequestBuilder, auth: &AuthHeaders) -> reqwe
     builder
 }
 
-/// Collects an error response's headers (lowercased names, first value each),
-/// capped in count so a hostile upstream cannot balloon memory.
+/// Whether the failover classification reads this (lowercased) header name:
+/// `retry-after`, or a rate-limit reset header (the name contains both
+/// `ratelimit` and `reset`, matching the engine's reset parsing).
+fn is_retry_advice_header(name: &str) -> bool {
+    name == "retry-after" || (name.contains("ratelimit") && name.contains("reset"))
+}
+
+/// Collects an error response's headers (lowercased names), capped at 32
+/// entries so a hostile upstream cannot balloon memory. Retry/rate-limit
+/// reset headers ([`is_retry_advice_header`]) are always kept first, then
+/// the remaining slots fill with other headers in wire order, so a
+/// header-heavy CDN response cannot crowd the reset advice out of the cap.
 fn error_headers(resp: &reqwest::Response) -> Vec<(String, String)> {
     const MAX_ERROR_HEADERS: usize = 32;
-    resp.headers()
-        .iter()
-        .filter_map(|(name, value)| {
-            let text = value.to_str().ok()?;
-            Some((name.to_string().to_ascii_lowercase(), text.to_owned()))
-        })
-        .take(MAX_ERROR_HEADERS)
-        .collect()
+    let mut prioritized: Vec<(String, String)> = Vec::new();
+    let mut others: Vec<(String, String)> = Vec::new();
+    for (name, value) in resp.headers().iter() {
+        let Ok(text) = value.to_str() else {
+            continue;
+        };
+        let entry = (name.to_string().to_ascii_lowercase(), text.to_owned());
+        if is_retry_advice_header(&entry.0) {
+            if prioritized.len() < MAX_ERROR_HEADERS {
+                prioritized.push(entry);
+            }
+        } else if others.len() < MAX_ERROR_HEADERS {
+            others.push(entry);
+        }
+    }
+    let remaining_slots = MAX_ERROR_HEADERS.saturating_sub(prioritized.len());
+    prioritized.extend(others.into_iter().take(remaining_slots));
+    prioritized
 }
 
 async fn check_status(
@@ -2092,6 +2112,69 @@ mod tests {
             !rendered.contains("query-secret-value") && !rendered.contains("127.0.0.1:1"),
             "the rendered error must not carry the URL, got: {rendered}"
         );
+    }
+
+    /// A 429 carrying forty headers: thirty-nine fillers, then the
+    /// retry/rate-limit headers classification actually reads.
+    async fn many_headers_error_handler() -> impl IntoResponse {
+        let mut headers = HeaderMap::new();
+        for index in 0..39 {
+            let name =
+                axum::http::header::HeaderName::from_bytes(format!("x-filler-{index}").as_bytes())
+                    .expect("x-filler-<n> is a valid header name");
+            headers.insert(name, axum::http::HeaderValue::from_static("v"));
+        }
+        headers.insert("retry-after", axum::http::HeaderValue::from_static("7"));
+        headers.insert(
+            "anthropic-ratelimit-requests-reset",
+            axum::http::HeaderValue::from_static("2026-01-01T00:01:30Z"),
+        );
+        (StatusCode::TOO_MANY_REQUESTS, headers, "upstream error")
+    }
+
+    /// T4 regression: on a header-heavy error response, the retry-after and
+    /// rate-limit reset headers must survive the 32-header cap instead of
+    /// being dropped because they arrive after thirty-nine filler headers.
+    #[tokio::test]
+    async fn retry_headers_survive_a_header_heavy_error_response() {
+        let app = Router::new().route("/test", post(many_headers_error_handler));
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new().expect("client");
+        let error = client
+            .send(raw_request(format!("{base}/test"), b"{}"))
+            .await
+            .expect_err("a 429 is an API error");
+        match error {
+            ProviderError::Api {
+                status, headers, ..
+            } => {
+                assert_eq!(status, 429);
+                assert!(
+                    headers.len() <= 32,
+                    "the header cap still holds, got {} headers",
+                    headers.len()
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(name, value)| name == "retry-after" && value == "7"),
+                    "retry-after (the 40th header) must be kept, got: {headers:?}"
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(name, _)| name == "anthropic-ratelimit-requests-reset"),
+                    "rate-limit reset headers must be kept, got: {headers:?}"
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(name, _)| name.starts_with("x-filler-")),
+                    "remaining slots are filled with other headers, got: {headers:?}"
+                );
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
     }
 
     /// An upstream that accepts the request, then delays its response headers:
