@@ -1,6 +1,7 @@
 //! Protocol-neutral HTTP transport: sends prepared bytes to a prepared URL
 //! with prepared auth headers, knowing nothing about providers or protocols.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -165,10 +166,11 @@ impl ProxyClient {
         // The JSON default applies only when the caller did not pick a
         // content type: family handlers (plan 09 step 7) forward audio
         // and file bodies with the client's own multipart or binary type.
-        let caller_content_type = req
-            .extra_headers
-            .get("content-type")
-            .or_else(|| req.forwarded_headers.get("content-type"));
+        // Header maps here are plain `HashMap`s keyed by whatever case the
+        // config or client used, and HTTP field names are case-insensitive,
+        // so the lookup must not be an exact-case `get`.
+        let caller_content_type = header_value_case_insensitive(&req.extra_headers, "content-type")
+            .or_else(|| header_value_case_insensitive(&req.forwarded_headers, "content-type"));
         let builder = self.http.request(method, &req.url);
         // Self-loop marker (backlog 32): any llm-proxy that receives a
         // request already carrying it is forwarding to itself and
@@ -480,6 +482,17 @@ pub(crate) fn validate_egress_proxy_url(proxy_url: &str) -> Result<(), ProviderE
         )));
     }
     Ok(())
+}
+
+/// Finds a header value by case-insensitive name; an exact-case map lookup
+/// would miss a `Content-Type` configured in a provider's `[provider.headers]`.
+fn header_value_case_insensitive<'a>(
+    headers: &'a HashMap<String, String>,
+    name: &str,
+) -> Option<&'a String> {
+    headers
+        .iter()
+        .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
 }
 
 fn apply_auth(mut builder: reqwest::RequestBuilder, auth: &AuthHeaders) -> reqwest::RequestBuilder {
@@ -862,6 +875,67 @@ mod tests {
         assert_eq!(
             String::from_utf8(seen).unwrap(),
             "multipart/form-data; boundary=abc"
+        );
+    }
+
+    /// T3 regression: HTTP field names are case-insensitive, so a provider
+    /// header configured as `Content-Type` (in extra or forwarded headers)
+    /// must be honoured exactly once instead of falling back to the JSON
+    /// default or being dropped.
+    #[tokio::test]
+    async fn mixed_case_content_type_is_honoured_exactly_once() {
+        async fn content_types(headers: HeaderMap) -> String {
+            headers
+                .get_all("content-type")
+                .iter()
+                .map(|value| value.to_str().unwrap_or("?").to_owned())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        }
+        let base = start_test_server(Router::new().route("/test", post(content_types))).await;
+        let client = ProxyClient::try_new().expect("client");
+
+        let mut extra_headers = std::collections::HashMap::new();
+        extra_headers.insert(
+            "Content-Type".to_owned(),
+            "multipart/form-data; boundary=abc".to_owned(),
+        );
+        let req = ProxyRequest {
+            url: format!("{base}/test"),
+            auth: AuthHeaders {
+                style: AuthStyle::Bearer,
+                api_key: SecretString::from("key"),
+            },
+            body: b"--abc--\r\n".to_vec(),
+            stream: false,
+            extra_headers,
+            forwarded_headers: std::collections::HashMap::new(),
+        };
+        let seen = client
+            .send(req)
+            .await
+            .expect("mixed-case Content-Type in extra headers is sent");
+        assert_eq!(
+            String::from_utf8(seen).unwrap(),
+            "multipart/form-data; boundary=abc",
+            "a mixed-case Content-Type must replace the JSON default exactly once"
+        );
+
+        let mut forwarded_headers = std::collections::HashMap::new();
+        forwarded_headers.insert(
+            "CONTENT-TYPE".to_owned(),
+            "text/plain; charset=utf-8".to_owned(),
+        );
+        let mut req = raw_request(format!("{base}/test"), b"hello");
+        req.forwarded_headers = forwarded_headers;
+        let seen = client
+            .send(req)
+            .await
+            .expect("mixed-case Content-Type in forwarded headers is sent");
+        assert_eq!(
+            String::from_utf8(seen).unwrap(),
+            "text/plain; charset=utf-8",
+            "an upper-case CONTENT-TYPE must replace the JSON default exactly once"
         );
     }
 
