@@ -4518,3 +4518,172 @@ async fn settlement_aborts_before_the_claim_on_a_wrong_type_counter() {
     );
     assert!(matches!(server.get(&resv_key).as_deref(), None | Some("0")));
 }
+
+/// Follow-up R Step 2.2: a rekey landing between settlement's read
+/// and its script loses settlement the claim; settlement re-reads
+/// the rekeyed record and retries once, so the rekeyed lease is
+/// still charged (and its new slots released) instead of surviving
+/// to be reaped uncharged. The interleaving is pinned with a pause,
+/// on a separate connection for the intervening rekey.
+#[tokio::test]
+async fn a_settle_that_loses_the_claim_to_a_rekey_retries_and_charges_the_rekeyed_lease() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = rw_sunday();
+    let store = RedisStore::connect(&server.url(), "settle-retry")
+        .await
+        .expect("connect");
+    let admission = replica_admission(
+        with_windows(vec![window(
+            LimitWindow::Week,
+            WindowMetric::Cost,
+            2_500_000,
+        )]),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    )
+    .with_clock({
+        let c = Arc::clone(&clock);
+        move || c()
+    });
+    let ticket = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("reserve");
+    let lease = ticket.lease.clone().expect("a lease");
+    let week = at("2026-11-16T00:00:00Z");
+    let resv_key = format!("settle-retry:ad:win:key:week::{week}:resv");
+    let spent_key = format!("settle-retry:ad:win:key:week::{week}:spent");
+    let settlement = Settlement {
+        now: sunday,
+        succeeded: true,
+        usage_tokens: Some(400),
+        charged_usd: Some(600_000),
+    };
+    let backend = Arc::new(RedisAdmissionBackend::new(store.clone()));
+
+    let pause = server.pause_next(&["EVAL"], &format!(":lease:{}", lease.as_str()));
+    let task = {
+        let backend = Arc::clone(&backend);
+        let lease = lease.clone();
+        tokio::spawn(async move { backend.settle_async(&lease, &settlement).await })
+    };
+    let waiter = pause.clone();
+    let triggered = tokio::task::spawn_blocking(move || waiter.wait_triggered())
+        .await
+        .expect("join the pause waiter");
+    assert!(triggered, "settlement reached its script");
+    let intervening = RedisAdmissionBackend::new(
+        RedisStore::connect(&server.url(), "settle-retry")
+            .await
+            .expect("connect"),
+    );
+    intervening
+        .rekey(&lease, "b", "m", Some(2), Some(2), None, None)
+        .await
+        .expect("the intervening rekey lands");
+    assert_eq!(
+        server.get("settle-retry:ad:infl:m:b").as_deref(),
+        Some("1"),
+        "the rekey took the new member slot"
+    );
+    pause.release();
+    task.await
+        .expect("settle task")
+        .expect("the retried settlement succeeds");
+
+    assert_eq!(
+        server.get(&format!("settle-retry:lease:{}", lease.as_str())),
+        None,
+        "the rekeyed lease was settled by the retry"
+    );
+    assert_eq!(
+        server.get(&spent_key).as_deref(),
+        Some("600000"),
+        "the charge landed on the retry"
+    );
+    assert!(matches!(server.get(&resv_key).as_deref(), None | Some("0")));
+    for slot in ["settle-retry:ad:infl:m:b", "settle-retry:ad:infl:mm:b:m"] {
+        assert!(
+            matches!(server.get(slot).as_deref(), None | Some("0")),
+            "slot {slot} released by the retried settlement"
+        );
+    }
+}
+
+/// Follow-up R Step 2.2: a settlement landing between a second
+/// settlement's read and its script wins outright; the loser's retry
+/// re-reads a gone lease and returns Ok, charging exactly once.
+#[tokio::test]
+async fn a_settle_that_loses_the_claim_to_a_settle_returns_ok_and_charges_once() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let sunday = rw_sunday();
+    let store = RedisStore::connect(&server.url(), "settle-retry")
+        .await
+        .expect("connect");
+    let admission = replica_admission(
+        with_windows(vec![window(
+            LimitWindow::Week,
+            WindowMetric::Cost,
+            2_500_000,
+        )]),
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    )
+    .with_clock({
+        let c = Arc::clone(&clock);
+        move || c()
+    });
+    let ticket = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("reserve");
+    let lease = ticket.lease.clone().expect("a lease");
+    let week = at("2026-11-16T00:00:00Z");
+    let spent_key = format!("settle-retry:ad:win:key:week::{week}:spent");
+    let settlement = Settlement {
+        now: sunday,
+        succeeded: true,
+        usage_tokens: Some(400),
+        charged_usd: Some(600_000),
+    };
+    let backend = Arc::new(RedisAdmissionBackend::new(store.clone()));
+
+    let pause = server.pause_next(&["EVAL"], &format!(":lease:{}", lease.as_str()));
+    let task = {
+        let backend = Arc::clone(&backend);
+        let lease = lease.clone();
+        tokio::spawn(async move { backend.settle_async(&lease, &settlement).await })
+    };
+    let waiter = pause.clone();
+    let triggered = tokio::task::spawn_blocking(move || waiter.wait_triggered())
+        .await
+        .expect("join the pause waiter");
+    assert!(triggered, "settlement reached its script");
+    let intervening = RedisAdmissionBackend::new(
+        RedisStore::connect(&server.url(), "settle-retry")
+            .await
+            .expect("connect"),
+    );
+    intervening
+        .settle_async(&lease, &settlement)
+        .await
+        .expect("the intervening settlement lands");
+    pause.release();
+    task.await
+        .expect("settle task")
+        .expect("losing to a completed settlement is Ok");
+
+    assert_eq!(
+        server.get(&spent_key).as_deref(),
+        Some("600000"),
+        "charged once"
+    );
+    assert_eq!(
+        server.get(&format!("settle-retry:lease:{}", lease.as_str())),
+        None
+    );
+}

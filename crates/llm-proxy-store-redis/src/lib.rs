@@ -934,7 +934,12 @@ impl RedisAdmissionBackend {
     /// happen in one atomic script ([`SETTLE_LEASE`]): the script
     /// deletes the record only when it still holds the record read
     /// here, and charges and releases in the same step, so an
-    /// admission never sees a settling lease as half-released.
+    /// admission never sees a settling lease as half-released. A
+    /// claim lost between that read and the script — a rekey landed
+    /// first and changed the record — is retried once against the
+    /// re-read record, so a rekeyed lease is still charged (at its
+    /// rekeyed amounts and slots); a claim lost twice gives up with
+    /// a warning and leaves the lease to a later settle or the reaper.
     ///
     /// # Errors
     ///
@@ -959,17 +964,40 @@ impl RedisAdmissionBackend {
     ) -> Result<(), RedisStoreError> {
         let record_key = self.lease_key(lease);
         let mut conn = self.store.conn.clone();
-        let raw: Option<String> = conn.get(&record_key).await?;
-        let Some(raw) = raw else {
-            tracing::warn!(
+        // Bounded retry: a claim lost between the read and the script
+        // means the record changed under us — a rekey landed first
+        // (the re-read finds its record, at the new member) or a
+        // concurrent settle or reap claimed it (the re-read finds it
+        // gone). Settling against the current record charges a
+        // rekeyed lease at its new amounts instead of leaving it to
+        // the reaper uncharged; a second loss gives up with a warning
+        // rather than racing the changer forever.
+        for attempt in 0..2 {
+            let raw: Option<String> = conn.get(&record_key).await?;
+            let Some(raw) = raw else {
+                tracing::warn!(
+                    lease = lease.as_str(),
+                    "admission settle for an unknown, already settled or reaped lease; ignoring"
+                );
+                return Ok(());
+            };
+            let record: LeaseRecord = serde_json::from_str(&raw)?;
+            let claimed = self
+                .run_settle_script(&mut conn, lease.as_str(), &raw, &record, Some(settlement))
+                .await?;
+            if claimed {
+                return Ok(());
+            }
+            tracing::debug!(
                 lease = lease.as_str(),
-                "admission settle for an unknown, already settled or reaped lease; ignoring"
+                attempt,
+                "admission settle lost the claim; re-reading the record to retry once"
             );
-            return Ok(());
-        };
-        let record: LeaseRecord = serde_json::from_str(&raw)?;
-        self.run_settle_script(&mut conn, lease.as_str(), &raw, &record, Some(settlement))
-            .await?;
+        }
+        tracing::warn!(
+            lease = lease.as_str(),
+            "admission settle lost the claim twice in a row; giving up — the lease stands to be settled by a later settle or released by the reaper"
+        );
         Ok(())
     }
 
@@ -1046,9 +1074,10 @@ impl RedisAdmissionBackend {
     /// window hold, the counter it was taken in, its listing and the
     /// counter settlement charges — and passes every key as KEYS, so
     /// the script touches nothing undeclared. Returns whether the
-    /// script claimed the lease; a claim lost to a concurrent settle
-    /// or reap (the script answered 0) is not an error, the winner
-    /// already moved every counter.
+    /// script claimed the lease; a claim lost (the script answered
+    /// 0) is not an error: settle_async re-reads and retries once
+    /// against the current record, and the reaper's next pass sees
+    /// whatever record stands then.
     async fn run_settle_script(
         &self,
         conn: &mut ConnectionManager,
