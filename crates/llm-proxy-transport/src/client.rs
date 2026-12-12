@@ -126,6 +126,13 @@ impl ProxyClient {
         self
     }
 
+    /// How long one chunk of an error body may take to arrive: the shorter
+    /// of the idle and headers deadlines, so a wedged error body cannot
+    /// stall failover past either configured budget.
+    fn error_body_read_timeout(&self) -> Duration {
+        self.stream_idle_timeout.min(self.upstream_headers_timeout)
+    }
+
     /// Build a client with phase-shaped timeouts (backlog 8, BUG-14): the
     /// connect deadline goes to the pool builder (reqwest freezes it at
     /// client construction), first-byte and idle are per-request deadlines.
@@ -211,7 +218,13 @@ impl ProxyClient {
                 })
                 .and_then(|result| result.map_err(provider_error_from_reqwest))?;
 
-        check_status(resp, self.max_response_body_bytes, self.stream_idle_timeout).await
+        check_status(
+            resp,
+            self.max_response_body_bytes,
+            self.stream_idle_timeout,
+            self.error_body_read_timeout(),
+        )
+        .await
     }
 
     /// Sends a streaming request; returns [`ProviderError::Api`] for status >= 400
@@ -243,7 +256,12 @@ impl ProxyClient {
         if resp.status().as_u16() >= 400 {
             let status = resp.status().as_u16();
             let headers = error_headers(&resp);
-            let body_text = read_error_body_bounded(resp, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
+            let body_text = read_error_body_bounded_with_timeout(
+                resp,
+                MAX_UPSTREAM_ERROR_BODY_BYTES,
+                self.error_body_read_timeout(),
+            )
+            .await;
             return Err(ProviderError::api_with_headers(status, body_text, headers));
         }
 
@@ -310,7 +328,12 @@ impl ProxyClient {
         if resp.status().as_u16() >= 400 {
             let status = resp.status().as_u16();
             let headers = error_headers(&resp);
-            let body_text = read_error_body_bounded(resp, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
+            let body_text = read_error_body_bounded_with_timeout(
+                resp,
+                MAX_UPSTREAM_ERROR_BODY_BYTES,
+                self.error_body_read_timeout(),
+            )
+            .await;
             return Err(ProviderError::api_with_headers(status, body_text, headers));
         }
         let header = |name: reqwest::header::HeaderName| {
@@ -497,11 +520,17 @@ async fn check_status(
     resp: reqwest::Response,
     max_response_body_bytes: usize,
     idle: Duration,
+    error_body_timeout: Duration,
 ) -> Result<Vec<u8>, ProviderError> {
     if resp.status().as_u16() >= 400 {
         let status = resp.status().as_u16();
         let headers = error_headers(&resp);
-        let body_text = read_error_body_bounded(resp, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
+        let body_text = read_error_body_bounded_with_timeout(
+            resp,
+            MAX_UPSTREAM_ERROR_BODY_BYTES,
+            error_body_timeout,
+        )
+        .await;
         return Err(ProviderError::api_with_headers(status, body_text, headers));
     }
     read_success_body_bounded(resp, max_response_body_bytes, idle).await
@@ -557,13 +586,28 @@ pub(crate) fn provider_error_from_reqwest(error: reqwest::Error) -> ProviderErro
     }
 }
 
-/// Reads an upstream error body, capped at `cap` bytes.
+/// Reads an upstream error body, capped at `cap` bytes and bounded in time
+/// by [`DEFAULT_STREAM_IDLE_TIMEOUT`] per chunk. Callers with their own
+/// deadlines use [`read_error_body_bounded_with_timeout`] instead.
 pub(crate) async fn read_error_body_bounded(resp: reqwest::Response, cap: usize) -> String {
+    read_error_body_bounded_with_timeout(resp, cap, DEFAULT_STREAM_IDLE_TIMEOUT).await
+}
+
+/// Reads an upstream error body, capped at `cap` bytes, where each chunk
+/// must arrive within `timeout` of the previous one. A stall or a read
+/// failure stops the read and yields a placeholder string instead of the
+/// (partial) body, so the caller can still report the upstream status and
+/// headers to the failover classification.
+pub(crate) async fn read_error_body_bounded_with_timeout(
+    resp: reqwest::Response,
+    cap: usize,
+    timeout: Duration,
+) -> String {
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(cap.min(2048));
     loop {
-        match stream.try_next().await {
-            Ok(Some(bytes)) => {
+        match tokio::time::timeout(timeout, stream.try_next()).await {
+            Ok(Ok(Some(bytes))) => {
                 let remaining = cap.saturating_sub(buf.len());
                 if remaining == 0 {
                     break;
@@ -578,11 +622,21 @@ pub(crate) async fn read_error_body_bounded(resp: reqwest::Response, cap: usize)
                     break;
                 }
             }
-            Ok(None) => break,
-            Err(error) => return format!("<failed to read error body: {error}>"),
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => return format_error_body_read_failure(error),
+            Err(_elapsed) => {
+                return format!("<failed to read error body: timed out after {timeout:?}>");
+            }
         }
     }
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Renders a failed error-body read without the request URL, so a query
+/// credential (e.g. a `?key=...` parameter) can never leak into the
+/// placeholder body that surfaces in logs and client responses.
+fn format_error_body_read_failure(error: reqwest::Error) -> String {
+    format!("<failed to read error body: {}>", error.without_url())
 }
 
 #[cfg(test)]
@@ -1818,6 +1872,151 @@ mod tests {
         assert!(
             raw_error.is_timeout() && raw_error.to_string().contains("stalled"),
             "a stalled raw body is an idle timeout, got {raw_error:?}"
+        );
+    }
+
+    /// A 500 whose error body starts, then stalls forever.
+    async fn stalling_error_handler() -> axum::response::Response {
+        let stream = futures::stream::unfold(false, |sent| async move {
+            if !sent {
+                Some((
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from("upstream error-so-far")),
+                    true,
+                ))
+            } else {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                None
+            }
+        });
+        (StatusCode::INTERNAL_SERVER_ERROR, Body::from_stream(stream)).into_response()
+    }
+
+    /// T2 regression: a wedged error body must not stall failover. The read
+    /// is bounded by the configured timeout, and the resulting API error
+    /// keeps its status with a placeholder body.
+    #[tokio::test]
+    async fn stalled_error_body_fails_within_the_timeout() {
+        let app = Router::new().route(
+            "/test",
+            axum::routing::get(stalling_error_handler).post(stalling_error_handler),
+        );
+        let base = start_test_server(app).await;
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_stream_idle_timeout(Duration::from_millis(100));
+
+        let streamed = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_stream(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("a stalled error body must fail within the timeout, not hang");
+        let error = match streamed {
+            Err(error) => error,
+            Ok(_) => panic!("a 500 with a stalled body is an API error"),
+        };
+        match error {
+            ProviderError::Api { status, body, .. } => {
+                assert_eq!(status, 500);
+                assert!(
+                    body.contains("failed to read error body") && body.contains("timed out"),
+                    "the stalled error body is reported as a timed-out read, got: {body}"
+                );
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
+
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("a stalled error body must fail within the timeout on send too");
+        let error = sent.expect_err("a 500 with a stalled body is an API error");
+        assert!(
+            matches!(error, ProviderError::Api { status: 500, .. }),
+            "send keeps the 500 status, got {error:?}"
+        );
+    }
+
+    /// T2 regression: when reading an error body fails mid-body, the
+    /// placeholder rendered into the API error must not carry the request
+    /// URL (Gemini-style `?key=...` query credentials).
+    #[tokio::test]
+    async fn failed_error_body_read_does_not_leak_the_query_secret() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("client connects");
+            // A bodiless GET arrives as one head; draining it once is enough
+            // before the truncated response goes back.
+            let mut buf = [0u8; 4096];
+            let _read = sock.read(&mut buf).await.expect("read request");
+            // Announce 100 bytes, send five, then close: the body read fails.
+            sock.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 100\r\nretry-after: 7\r\nconnection: close\r\n\r\nshort",
+            )
+            .await
+            .expect("write truncated response");
+            sock.shutdown().await.expect("close truncated response");
+        });
+        let client = ProxyClient::try_new().expect("client");
+        let req = raw_request(format!("http://{addr}/test?key=query-secret-value"), b"");
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_raw(reqwest::Method::GET, req),
+        )
+        .await
+        .expect("a truncated error body must complete promptly");
+        let error = sent.expect_err("a 500 is an API error");
+        match error {
+            ProviderError::Api {
+                status,
+                body,
+                headers,
+            } => {
+                assert_eq!(status, 500);
+                assert!(
+                    body.contains("failed to read error body"),
+                    "the failed read is reported in the body, got: {body}"
+                );
+                assert!(
+                    !body.contains("query-secret-value"),
+                    "the request URL must never leak into the error body, got: {body}"
+                );
+                assert!(
+                    headers
+                        .iter()
+                        .any(|(name, value)| name == "retry-after" && value == "7"),
+                    "the error headers survive, got: {headers:?}"
+                );
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
+    }
+
+    /// T2: a reqwest error that carries a URL with a query secret renders
+    /// without the URL through the error-body failure formatting.
+    #[tokio::test]
+    async fn a_url_carrying_reqwest_error_renders_without_the_url() {
+        let error = reqwest::Client::new()
+            .get("http://127.0.0.1:1/test?key=query-secret-value")
+            .send()
+            .await
+            .expect_err("an unreachable port must fail");
+        assert!(
+            error.to_string().contains("query-secret-value"),
+            "sanity: the raw reqwest error carries the URL, got: {error}"
+        );
+        let rendered = format_error_body_read_failure(error);
+        assert!(
+            rendered.contains("failed to read error body"),
+            "the placeholder names the failure, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains("query-secret-value") && !rendered.contains("127.0.0.1:1"),
+            "the rendered error must not carry the URL, got: {rendered}"
         );
     }
 
