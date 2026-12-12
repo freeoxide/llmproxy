@@ -167,9 +167,11 @@ impl ManagedKeys {
         // The daemon holds other connections to this file (polling it for
         // managed keys alongside its own ledger work), so writers must
         // wait out a held write lock instead of failing SQLITE_BUSY: a
-        // 5 s busy timeout, the ledger's own values, in WAL mode.
+        // 5 s busy timeout, in WAL mode with synchronous=NORMAL: the
+        // ledger's own values.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         enter_wal_mode(&conn)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self {
             conn: std::sync::Mutex::new(conn),
@@ -573,6 +575,13 @@ mod tests {
                 mode.to_ascii_lowercase(),
                 "wal",
                 "the store runs in WAL mode"
+            );
+            let synchronous: i64 = conn
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .expect("synchronous mode");
+            assert_eq!(
+                synchronous, 1,
+                "the store runs in WAL with synchronous=NORMAL, as the ledger does"
             );
         }
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
