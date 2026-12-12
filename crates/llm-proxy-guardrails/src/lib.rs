@@ -20,7 +20,15 @@
 //! - A match can straddle two stream chunks, and this crate does not yet
 //!   carry per-request masking state, so **a masking guard rejects
 //!   streaming requests instead of masking them unsafely** — the plan 09
-//!   rule. Deny-only guards let streams through. A rule that answers
+//!   rule. Deny-only guards let streams through. On a stream that does
+//!   run, a response rule is checked through Guard::inspect_event: each
+//!   text block's deltas are accumulated and the rules run over the
+//!   accumulated text on every delta and over the complete text at block
+//!   end, so a pattern split across deltas is caught on the completing
+//!   delta. Text already forwarded before the match completes cannot be
+//!   recalled — guaranteed redaction on streams needs the buffered /
+//!   mask mode (which refuses streams) or the request-side rules. A rule
+//!   that answers
 //!   [`GuardVerdict::Mask`] under a guard that cannot rewrite text
 //!   (deny-only) is a misconfiguration, decided by the guard's fail
 //!   policy rather than a silent pass-through; a post-hoc guard applies
@@ -42,11 +50,11 @@ pub use digest::{DigestError, DigestKey};
 pub use pattern::{PatternRule, Placeholder, RuleAction, RuleScope};
 pub use text::{mask_request_texts, mask_response_texts, request_texts, response_texts};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use llm_proxy_engine::{EngineError, Guard, GuardDecision};
-use llm_proxy_protocol::core::{CoreRequest, CoreResponse};
+use llm_proxy_protocol::core::{CoreEvent, CoreRequest, CoreResponse};
 
 /// When a guard runs (audit conflict 9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,8 +64,8 @@ pub enum GuardMode {
     /// After completion: inspects (and may reject or mask) the completed
     /// response only. Responses are finished when it sees them, so a mask
     /// verdict is applied here; requests are never inspected or rewritten.
-    /// Streams skip the guard's verdict — a PostHoc rule that must see
-    /// every output belongs in [`GuardMode::Buffered`].
+    /// Streamed responses are inspected per event as their text
+    /// accumulates (see the crate docs for the limits of that).
     PostHoc,
     /// Both sides, with masking: the request is redacted before egress
     /// and the completed response before the client sees it. Streaming
@@ -117,6 +125,21 @@ pub struct Guardrail {
     rule: Arc<dyn GuardRule>,
     mode: GuardMode,
     fail_policy: FailPolicy,
+    /// The current text block's accumulated stream deltas, behind a lock
+    /// because `Guard::inspect_event` takes `&self` and one guard serves
+    /// many requests. The trait carries no per-stream token, so blocks
+    /// are delimited by their events (block start / message stop, and a
+    /// change of block index); concurrent streams on one guard share
+    /// this one accumulation, which is the documented limit of checking
+    /// streams through this trait.
+    stream_text: Mutex<StreamTextState>,
+}
+
+/// Accumulated deltas of the text block currently streaming.
+#[derive(Debug, Default)]
+struct StreamTextState {
+    text: String,
+    index: Option<usize>,
 }
 
 impl Guardrail {
@@ -130,6 +153,7 @@ impl Guardrail {
             rule,
             mode: GuardMode::PreCall,
             fail_policy,
+            stream_text: Mutex::new(StreamTextState::default()),
         }
     }
 
@@ -142,6 +166,7 @@ impl Guardrail {
             rule,
             mode: GuardMode::Buffered,
             fail_policy,
+            stream_text: Mutex::new(StreamTextState::default()),
         }
     }
 
@@ -153,6 +178,7 @@ impl Guardrail {
             rule,
             mode: GuardMode::PostHoc,
             fail_policy,
+            stream_text: Mutex::new(StreamTextState::default()),
         }
     }
 
@@ -206,6 +232,52 @@ impl Guardrail {
                 "guard verdict changed between inspection and masking".to_owned(),
             )),
         }
+    }
+    fn lock_stream_text(&self) -> std::sync::MutexGuard<'_, StreamTextState> {
+        self.stream_text
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Clears the current block's accumulation (a new stream or block).
+    fn reset_stream_text(&self) {
+        let mut state = self.lock_stream_text();
+        state.text.clear();
+        state.index = None;
+    }
+
+    /// Takes the current block's accumulated text, clearing it.
+    fn take_stream_text(&self) -> String {
+        let mut state = self.lock_stream_text();
+        state.index = None;
+        std::mem::take(&mut state.text)
+    }
+
+    /// Runs the response rules over one accumulated stream text. A mask
+    /// verdict cannot be honoured here — deltas already forwarded cannot
+    /// be rewritten — so it is decided by the fail policy, like a mask
+    /// verdict from a guard that cannot rewrite text. The matched text
+    /// itself is never logged (a warn rule logs only its label).
+    async fn check_stream_text(&self, text: &str) -> Result<GuardDecision, EngineError> {
+        match self.rule.check_response_text(text).await {
+            Ok(GuardVerdict::Allow) => Ok(GuardDecision::Allow),
+            Ok(GuardVerdict::Reject(message)) => Ok(GuardDecision::Reject(message)),
+            Ok(GuardVerdict::Mask(_)) => self.rule_failure(&RuleError(
+                "mask verdict on a streamed response cannot be honoured".to_owned(),
+            )),
+            Err(error) => self.rule_failure(&error),
+        }
+    }
+
+    /// Checks accumulated text and, on a rejection or guard failure,
+    /// clears the accumulation so no half of a refused pattern can leak
+    /// into the next block or stream sharing this guard.
+    async fn check_stream_text_resetting(&self, text: &str) -> Result<GuardDecision, EngineError> {
+        let decision = self.check_stream_text(text).await;
+        if !matches!(decision, Ok(GuardDecision::Allow)) {
+            self.reset_stream_text();
+        }
+        decision
     }
 }
 
@@ -311,5 +383,59 @@ impl Guard for Guardrail {
             }
         })
         .await
+    }
+
+    async fn inspect_event(&self, event: &CoreEvent) -> Result<GuardDecision, EngineError> {
+        // A PreCall guard never judges responses (see inspect_response);
+        // PostHoc and Buffered guards check streamed response text.
+        if self.mode == GuardMode::PreCall {
+            return Ok(GuardDecision::Allow);
+        }
+        match event {
+            CoreEvent::MessageStart { .. } => {
+                self.reset_stream_text();
+                Ok(GuardDecision::Allow)
+            }
+            // A new block ends the previous one: judge its complete text.
+            CoreEvent::ContentStart { .. }
+            | CoreEvent::ToolCallStart { .. }
+            | CoreEvent::ToolCallStop { .. } => {
+                let completed = self.take_stream_text();
+                if completed.is_empty() {
+                    Ok(GuardDecision::Allow)
+                } else {
+                    self.check_stream_text(&completed).await
+                }
+            }
+            CoreEvent::TextDelta { index, text } => {
+                let (accumulated, previous) = {
+                    let mut state = self.lock_stream_text();
+                    let previous = if state.index.is_some() && state.index != Some(*index) {
+                        Some(std::mem::take(&mut state.text))
+                    } else {
+                        None
+                    };
+                    state.index = Some(*index);
+                    state.text.push_str(text);
+                    (state.text.clone(), previous)
+                };
+                if let Some(previous) = previous.filter(|previous| !previous.is_empty()) {
+                    let decision = self.check_stream_text_resetting(&previous).await?;
+                    if !matches!(decision, GuardDecision::Allow) {
+                        return Ok(decision);
+                    }
+                }
+                self.check_stream_text_resetting(&accumulated).await
+            }
+            CoreEvent::MessageStop { .. } => {
+                let completed = self.take_stream_text();
+                if completed.is_empty() {
+                    Ok(GuardDecision::Allow)
+                } else {
+                    self.check_stream_text(&completed).await
+                }
+            }
+            _ => Ok(GuardDecision::Allow),
+        }
     }
 }

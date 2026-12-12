@@ -226,7 +226,7 @@ async fn collect(engine: &Engine, request_id: &str) -> Vec<CoreEvent> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Terminal {
     Completed(i32),
-    Failed(String, String),
+    Failed(String, String, i32),
 }
 
 fn terminal_rows(bus: &RecordingBus, request_id: &str) -> Vec<Terminal> {
@@ -237,7 +237,11 @@ fn terminal_rows(bus: &RecordingBus, request_id: &str) -> Vec<Terminal> {
                 Some(Terminal::Completed(row.usage.output_tokens))
             }
             ProxyEvent::ResponseFailed(row) if row.request_id == request_id => {
-                Some(Terminal::Failed(row.error_kind, row.message))
+                Some(Terminal::Failed(
+                    row.error_kind,
+                    row.message,
+                    row.usage.as_ref().map_or(-1, |usage| usage.output_tokens),
+                ))
             }
             _ => None,
         })
@@ -277,7 +281,7 @@ async fn an_in_band_error_followed_by_usage_writes_exactly_one_failure_row() {
     let rows = terminal_rows(&bus, "req-usage-after-error");
     assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
     match &rows[0] {
-        Terminal::Failed(_, _) => {}
+        Terminal::Failed(_, _, _) => {}
         other => panic!("the row must be the failure, got {other:?}"),
     }
 }
@@ -340,7 +344,7 @@ async fn a_truncated_stream_writes_one_failure_row() {
     let rows = terminal_rows(&bus, "req-truncated");
     assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
     assert!(
-        matches!(rows[0], Terminal::Failed(_, _)),
+        matches!(rows[0], Terminal::Failed(_, _, _)),
         "truncation is a failure: {rows:?}"
     );
 }
@@ -477,7 +481,7 @@ async fn a_trailing_frame_decode_error_is_surfaced_not_a_clean_end() {
     let rows = terminal_rows(&bus, "req-trailing-boom");
     assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
     match &rows[0] {
-        Terminal::Failed(_, message) => assert!(
+        Terminal::Failed(_, message, _) => assert!(
             message.contains("boom-cause-marker"),
             "the cause is in the failure row: {message}"
         ),
@@ -506,7 +510,218 @@ async fn a_decode_error_mid_stream_writes_one_failure_row() {
     let rows = terminal_rows(&bus, "req-mid-boom");
     assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
     assert!(
-        matches!(rows[0], Terminal::Failed(_, _)),
+        matches!(rows[0], Terminal::Failed(_, _, _)),
         "decode error is a failure: {rows:?}"
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamGuardBehaviour {
+    RecordOnly,
+    RejectSecret,
+    ErrSecret,
+}
+
+#[derive(Debug)]
+struct StreamGuard {
+    behaviour: StreamGuardBehaviour,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn event_summary(event: &CoreEvent) -> String {
+    match event {
+        CoreEvent::MessageStart { .. } => "MessageStart".to_owned(),
+        CoreEvent::TextDelta { text, .. } => format!("TextDelta:{text}"),
+        CoreEvent::UsageDelta { .. } => "UsageDelta".to_owned(),
+        CoreEvent::MessageStop { .. } => "MessageStop".to_owned(),
+        CoreEvent::Error { .. } => "Error".to_owned(),
+        _ => "Other".to_owned(),
+    }
+}
+
+#[async_trait::async_trait]
+impl llm_proxy_engine::Guard for StreamGuard {
+    async fn inspect_event(
+        &self,
+        event: &CoreEvent,
+    ) -> Result<llm_proxy_engine::GuardDecision, llm_proxy_engine::EngineError> {
+        self.seen
+            .lock()
+            .expect("seen lock")
+            .push(event_summary(event));
+        let secret = matches!(event, CoreEvent::TextDelta { text, .. } if text.contains("SECRET2"));
+        if secret {
+            match self.behaviour {
+                StreamGuardBehaviour::RejectSecret => {
+                    return Ok(llm_proxy_engine::GuardDecision::Reject(
+                        "stream guard refused the secret".to_owned(),
+                    ));
+                }
+                StreamGuardBehaviour::ErrSecret => {
+                    return Err(llm_proxy_engine::EngineError::Internal(
+                        "stream guard exploded".to_owned(),
+                    ));
+                }
+                StreamGuardBehaviour::RecordOnly => {}
+            }
+        }
+        Ok(llm_proxy_engine::GuardDecision::Allow)
+    }
+}
+
+fn build_guarded_engine(
+    endpoint: String,
+    bus: Arc<RecordingBus>,
+    guard: Arc<dyn llm_proxy_engine::Guard>,
+) -> Engine {
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint, "anthropic_messages")])
+        .expect("provider registry");
+    EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .guard(guard)
+        .event_bus(bus as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds")
+}
+
+const TEXT_HELLO: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello \"}}\n\n";
+const TEXT_SECRET: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"SECRET2\"}}\n\n";
+const USAGE3: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null,\"stop_sequence\":null},\"usage\":{\"output_tokens\":3}}\n\n";
+
+fn text_deltas(events: &[CoreEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            CoreEvent::TextDelta { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn every_post_commit_event_reaches_the_guards_before_forwarding() {
+    let frames = vec![
+        START.to_owned(),
+        TEXT_HELLO.to_owned(),
+        USAGE3.to_owned(),
+        TEXT_SECRET.to_owned(),
+        STOP.to_owned(),
+    ];
+    let endpoint = spawn_upstream(sse_router(frames)).await;
+    let bus = Arc::new(RecordingBus::new());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = build_guarded_engine(
+        endpoint,
+        Arc::clone(&bus),
+        Arc::new(StreamGuard {
+            behaviour: StreamGuardBehaviour::RejectSecret,
+            seen: Arc::clone(&seen),
+        }),
+    );
+    let events = collect(&engine, "req-guard-secret").await;
+    assert_eq!(
+        text_deltas(&events),
+        vec!["hello ".to_owned()],
+        "the secret delta is not forwarded: {events:?}"
+    );
+    let messages = error_messages(&events);
+    assert_eq!(messages.len(), 1, "one in-band guard error: {events:?}");
+    assert!(
+        messages[0].contains("stream guard refused"),
+        "the guard reason reaches the client in-band: {}",
+        messages[0]
+    );
+    assert!(
+        matches!(events.last(), Some(CoreEvent::MessageStop { .. })),
+        "a synthetic terminal keeps framing valid after the error: {events:?}"
+    );
+    let seen = seen.lock().expect("seen lock").clone();
+    assert_eq!(
+        seen,
+        vec![
+            "MessageStart",
+            "TextDelta:hello ",
+            "UsageDelta",
+            "TextDelta:SECRET2",
+            "MessageStop",
+        ],
+        "the guard saw the head, every forwarded post-commit event, the rejected delta, and the finalizer terminal"
+    );
+    let rows = terminal_rows(&bus, "req-guard-secret");
+    assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
+    match &rows[0] {
+        Terminal::Failed(kind, message, output) => {
+            assert_eq!(kind, "InvalidRequest");
+            assert!(message.contains("stream guard refused"), "{message}");
+            assert_eq!(*output, 3, "usage reported before the rejection is billed");
+        }
+        other => panic!("guard rejection is a failure row, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_guard_error_after_commit_is_one_in_band_error_and_one_failure_row() {
+    let frames = vec![
+        START.to_owned(),
+        TEXT_HELLO.to_owned(),
+        USAGE3.to_owned(),
+        TEXT_SECRET.to_owned(),
+        STOP.to_owned(),
+    ];
+    let endpoint = spawn_upstream(sse_router(frames)).await;
+    let bus = Arc::new(RecordingBus::new());
+    let engine = build_guarded_engine(
+        endpoint,
+        Arc::clone(&bus),
+        Arc::new(StreamGuard {
+            behaviour: StreamGuardBehaviour::ErrSecret,
+            seen: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }),
+    );
+    let events = collect(&engine, "req-guard-err").await;
+    assert_eq!(text_deltas(&events), vec!["hello ".to_owned()]);
+    let messages = error_messages(&events);
+    assert_eq!(messages.len(), 1, "one in-band error: {events:?}");
+    assert!(
+        messages[0].contains("stream guard exploded"),
+        "the guard error reaches the client in-band: {}",
+        messages[0]
+    );
+    let rows = terminal_rows(&bus, "req-guard-err");
+    assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
+    match &rows[0] {
+        Terminal::Failed(kind, _, output) => {
+            assert_eq!(kind, "Internal");
+            assert_eq!(*output, 3, "usage reported before the error is billed");
+        }
+        other => panic!("guard error is a failure row, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_recording_guard_on_a_clean_stream_sees_every_forwarded_event() {
+    let frames = vec![
+        START.to_owned(),
+        TEXT_HELLO.to_owned(),
+        USAGE3.to_owned(),
+        STOP.to_owned(),
+    ];
+    let endpoint = spawn_upstream(sse_router(frames)).await;
+    let bus = Arc::new(RecordingBus::new());
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine = build_guarded_engine(
+        endpoint,
+        Arc::clone(&bus),
+        Arc::new(StreamGuard {
+            behaviour: StreamGuardBehaviour::RecordOnly,
+            seen: Arc::clone(&seen),
+        }),
+    );
+    let events = collect(&engine, "req-guard-clean").await;
+    let forwarded: Vec<String> = events.iter().map(event_summary).collect();
+    let seen = seen.lock().expect("seen lock").clone();
+    assert_eq!(seen, forwarded, "every forwarded event was inspected first");
+    let rows = terminal_rows(&bus, "req-guard-clean");
+    assert_eq!(rows.len(), 1, "exactly one terminal row: {rows:?}");
+    assert!(matches!(rows[0], Terminal::Completed(3)), "{rows:?}");
 }

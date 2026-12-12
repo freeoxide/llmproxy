@@ -2545,6 +2545,15 @@ fn capture_lifecycle(ctx: &mut StreamContext, event: &CoreEvent) {
     if let Some(share) = &ctx.share {
         share.record(event);
     }
+    capture_state(ctx, event);
+}
+
+/// Captures only the lifecycle state (first-token time, usage, stop
+/// reason, upstream id) and taps nothing into the share: the post-commit
+/// path captures state before the guards vet an event — so a rejected
+/// event's reported usage is still billed — and taps the share only once
+/// the event is cleared to forward.
+fn capture_state(ctx: &mut StreamContext, event: &CoreEvent) {
     if ctx.ttft_ms.is_none() && !matches!(event, CoreEvent::Error { .. }) {
         ctx.ttft_ms = Some(
             ctx.start
@@ -2586,6 +2595,59 @@ async fn emit_in_band_error(
     tx.send(event).await.is_ok()
 }
 
+/// Yields one in-band `CoreEvent::Error` for a guard rejection or guard
+/// failure after commit. The kind names the proxy-policy origin (a
+/// rejection is the client's invalid request; a guard failure is
+/// internal), never `Upstream`: no upstream fault occurred.
+async fn emit_in_band_guard_error(
+    ctx: &mut StreamContext,
+    tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    error: &EngineError,
+) -> bool {
+    let kind = if matches!(error, EngineError::InvalidRequest(_)) {
+        CoreStreamErrorKind::InvalidRequest
+    } else {
+        CoreStreamErrorKind::Internal
+    };
+    let event = CoreEvent::Error {
+        error: llm_proxy_protocol::core::CoreStreamError::new(kind, error.client_message()),
+    };
+    capture_lifecycle(ctx, &event);
+    tx.send(event).await.is_ok()
+}
+
+/// Records a post-commit guard rejection on the stream's deferred failure
+/// (the first failure wins, billed at settlement), emits the one in-band
+/// guard error unless one already reached the client, and marks the
+/// rejection so no further content is forwarded. The caller stops
+/// reading the upstream.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the committed stream's flags are the state being settled; grouping them would hide it"
+)]
+async fn note_guard_rejection(
+    inner: &EngineInner,
+    ctx: &mut StreamContext,
+    tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    error: &EngineError,
+    failure: &mut Option<EngineError>,
+    in_band_error_emitted: &mut bool,
+    client_gone: &mut bool,
+    guard_rejected: &mut bool,
+) {
+    *guard_rejected = true;
+    if failure.is_none() {
+        inner.metrics.record_failure();
+        *failure = Some(error.clone());
+    }
+    if !*in_band_error_emitted {
+        if emit_in_band_guard_error(ctx, tx, error).await {
+            *in_band_error_emitted = true;
+        } else {
+            *client_gone = true;
+        }
+    }
+}
 /// Emits one in-band error event unless one already reached the client;
 /// records the outcome on the caller's flags (emitted, or client gone).
 async fn emit_in_band_once(
@@ -2677,24 +2739,77 @@ fn core_event_message(event: &CoreEvent) -> &str {
     }
 }
 
-/// Captures lifecycle state for and forwards the final events; `false` when
-/// the client went away. Records no row and settles nothing: the caller
-/// (the committed stream's single settlement) owns the terminal row.
+/// How forwarding final (trailing-frame / decoder-finish) events ended.
+enum FinalEmit {
+    /// Every event was vetted, tapped and forwarded.
+    Sent,
+    /// The client went away mid-forwarding.
+    ClientGone,
+    /// A guard refused (or errored on) an event before it was forwarded.
+    GuardRejected(EngineError),
+}
+
+/// Captures lifecycle state for, vets, and forwards the final events.
+/// Records no row and settles nothing: the caller (the committed stream's
+/// single settlement) owns the terminal row.
 ///
 /// Holds `&mut StreamContext` across the awaits (the send backs up on a slow
 /// client); `&mut` of a `Send` struct is `Send`, unlike `&`.
 async fn emit_final_events(
+    inner: &Arc<EngineInner>,
     ctx: &mut StreamContext,
     tx: &tokio::sync::mpsc::Sender<CoreEvent>,
     events: Vec<CoreEvent>,
-) -> bool {
+) -> FinalEmit {
     for core_event in events {
-        capture_lifecycle(ctx, &core_event);
+        capture_state(ctx, &core_event);
+        if let Some(error) = vet_event(inner, &core_event).await {
+            return FinalEmit::GuardRejected(error);
+        }
+        if let Some(share) = &ctx.share {
+            share.record(&core_event);
+        }
         if tx.send(core_event).await.is_err() {
-            return false;
+            return FinalEmit::ClientGone;
         }
     }
-    true
+    FinalEmit::Sent
+}
+
+/// Forwards final events and folds the outcome into the committed stream's
+/// flags: a guard rejection becomes the deferred failure (one in-band
+/// guard error), a dead client marks `client_gone`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the committed stream's flags are the state being settled; grouping them would hide it"
+)]
+async fn forward_final_events(
+    inner: &Arc<EngineInner>,
+    ctx: &mut StreamContext,
+    tx: &tokio::sync::mpsc::Sender<CoreEvent>,
+    events: Vec<CoreEvent>,
+    failure: &mut Option<EngineError>,
+    in_band_error_emitted: &mut bool,
+    client_gone: &mut bool,
+    guard_rejected: &mut bool,
+) {
+    match emit_final_events(inner, ctx, tx, events).await {
+        FinalEmit::Sent => {}
+        FinalEmit::ClientGone => *client_gone = true,
+        FinalEmit::GuardRejected(error) => {
+            note_guard_rejection(
+                inner,
+                ctx,
+                tx,
+                &error,
+                failure,
+                in_band_error_emitted,
+                client_gone,
+                guard_rejected,
+            )
+            .await;
+        }
+    }
 }
 
 /// Spawns the supervised streaming task and returns its event stream: the
@@ -2858,9 +2973,11 @@ async fn commit_and_stream(
     }
     // The head's usage is captured before the guards see it: a rejected
     // prefix was still billed by the provider, so its settlement charges
-    // what was reported (plan 05 step 6).
+    // what was reported (plan 05 step 6). The share is tapped only after
+    // the vetting below passes, so a rejected prefix never leaks into a
+    // joiner's replay.
     for core_event in &head {
-        capture_lifecycle(&mut committed.ctx, core_event);
+        capture_state(&mut committed.ctx, core_event);
     }
     if let Some(error) = vet_prefix(inner, &head).await {
         // A guard rejection is proxy policy, not an upstream fault: no
@@ -2884,6 +3001,11 @@ async fn commit_and_stream(
         billed.settle_failed(inner, &committed.ctx.ticket);
         stream.finish_stream(StreamEnd::Failed(error));
         return;
+    }
+    if let Some(share) = &committed.ctx.share {
+        for core_event in &head {
+            share.record(core_event);
+        }
     }
     // Same opt-in as the non-streaming path: only sticky pools pin. The
     // stream's end records its final usage over the head's.
@@ -3385,16 +3507,25 @@ async fn stop_with(
 
 /// Slot 11 for streams: the guards vet the buffered prefix; the first
 /// rejection wins.
+/// Vets one decoded event with every guard in order: the first
+/// rejection (or guard error) wins.
+async fn vet_event(inner: &Arc<EngineInner>, event: &CoreEvent) -> Option<EngineError> {
+    for guard in &inner.guards {
+        match guard.inspect_event(event).await {
+            Ok(GuardDecision::Allow) => {}
+            Ok(GuardDecision::Reject(message)) => {
+                return Some(EngineError::InvalidRequest(message));
+            }
+            Err(error) => return Some(error),
+        }
+    }
+    None
+}
+
 async fn vet_prefix(inner: &Arc<EngineInner>, pending: &[CoreEvent]) -> Option<EngineError> {
     for core_event in pending {
-        for guard in &inner.guards {
-            match guard.inspect_event(core_event).await {
-                Ok(GuardDecision::Allow) => {}
-                Ok(GuardDecision::Reject(message)) => {
-                    return Some(EngineError::InvalidRequest(message));
-                }
-                Err(error) => return Some(error),
-            }
+        if let Some(error) = vet_event(inner, core_event).await {
+            return Some(error);
         }
     }
     None
@@ -3672,6 +3803,10 @@ async fn stream_committed(
     // An in-band error event already reached the client: a later fault
     // keeps this one instead of stacking a second error event.
     let mut in_band_error_emitted = false;
+    // A guard refused a post-commit event: forwarding and trailing-frame
+    // decoding stop here; only the decoder's synthetic terminal (itself
+    // vetted) may still cross, keeping client framing valid.
+    let mut guard_rejected = false;
     'outer: loop {
         tokio::select! {
             _ = cancel_clone.cancelled() => {
@@ -3710,6 +3845,21 @@ async fn stream_committed(
                                 }
                             };
                             for core_event in core_events {
+                                capture_state(ctx, &core_event);
+                                if let Some(error) = vet_event(inner, &core_event).await {
+                                    note_guard_rejection(
+                                        inner,
+                                        ctx,
+                                        tx,
+                                        &error,
+                                        &mut failure,
+                                        &mut in_band_error_emitted,
+                                        &mut client_gone,
+                                        &mut guard_rejected,
+                                    )
+                                    .await;
+                                    break 'outer;
+                                }
                                 if let CoreEvent::Error { error: stream_error } = &core_event {
                                     // In-band upstream failure after visible
                                     // output: mark it for the client and the
@@ -3726,7 +3876,9 @@ async fn stream_committed(
                                             sanitized.clone(),
                                         ),
                                     };
-                                    capture_lifecycle(ctx, &sanitized_event);
+                                    if let Some(share) = &ctx.share {
+                                        share.record(&sanitized_event);
+                                    }
                                     if failure.is_none() {
                                         inner.metrics.record_failure();
                                         failure = Some(EngineError::ProviderDecode(sanitized));
@@ -3738,7 +3890,9 @@ async fn stream_committed(
                                     in_band_error_emitted = true;
                                     continue;
                                 }
-                                capture_lifecycle(ctx, &core_event);
+                                if let Some(share) = &ctx.share {
+                                    share.record(&core_event);
+                                }
                                 if tx.send(core_event).await.is_err() {
                                     client_gone = true;
                                     break 'outer;
@@ -3794,6 +3948,9 @@ async fn stream_committed(
         // framing failure there instead of swallowing it into a clean end.
         let (trailing_frames, trailing_framing_error) = ctx.sse_framer.finish();
         for frame in &trailing_frames {
+            if guard_rejected {
+                break;
+            }
             let events = match ctx.decoder.decode_frame(frame) {
                 Ok(events) => events,
                 Err(e) => {
@@ -3816,8 +3973,18 @@ async fn stream_committed(
                     break;
                 }
             };
-            if !emit_final_events(ctx, tx, events).await {
-                client_gone = true;
+            forward_final_events(
+                inner,
+                ctx,
+                tx,
+                events,
+                &mut failure,
+                &mut in_band_error_emitted,
+                &mut client_gone,
+                &mut guard_rejected,
+            )
+            .await;
+            if client_gone || guard_rejected {
                 break;
             }
         }
@@ -3864,9 +4031,17 @@ async fn stream_committed(
         if !client_gone {
             match ctx.decoder.finish() {
                 Ok(final_events) => {
-                    if !emit_final_events(ctx, tx, final_events).await {
-                        client_gone = true;
-                    }
+                    forward_final_events(
+                        inner,
+                        ctx,
+                        tx,
+                        final_events,
+                        &mut failure,
+                        &mut in_band_error_emitted,
+                        &mut client_gone,
+                        &mut guard_rejected,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     if failure.is_none() {

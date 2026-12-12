@@ -552,7 +552,14 @@ pub trait Guard: Debug + Send + Sync {
         Ok(())
     }
 
-    /// Inspect each streamed core event as it is decoded.
+    /// Inspect each streamed core event as it is decoded: the buffered
+    /// pre-commit prefix, every post-commit event, and the trailing-frame
+    /// and decoder-finish events, each before it is forwarded. A
+    /// rejection after commit stops the stream with one in-band error
+    /// (the usage reported so far is still billed, and exactly one
+    /// failure row is written); a guard error is handled the same way.
+    /// The engine's own synthetic events (in-band errors, the truncation
+    /// marker) are not presented for inspection.
     async fn inspect_event(&self, event: &CoreEvent) -> Result<GuardDecision, EngineError> {
         let _ = event;
         Ok(GuardDecision::Allow)
