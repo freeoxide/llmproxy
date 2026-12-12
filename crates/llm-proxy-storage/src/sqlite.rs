@@ -724,12 +724,26 @@ fn writer_task(
     let WriterState { dropped, done } = state;
     let pruning = retention.is_bounded();
     let prune_interval = retention.prune_every.max(Duration::from_secs(1));
-    let mut next_prune = Instant::now() + prune_interval;
+    // The first pass runs on the first iteration: a restart prunes whatever
+    // accumulated past retention instead of waiting out `prune_every`.
+    let mut next_prune = Instant::now();
     let mut conn_slot = Some(conn);
 
     'main: loop {
         if *shutdown.borrow_and_update() {
             break;
+        }
+        // Check the prune deadline on EVERY iteration, not only when the
+        // channel goes idle: steady traffic (an event landing well inside
+        // every recv timeout) must not starve retention.
+        if pruning && Instant::now() >= next_prune {
+            next_prune = Instant::now() + prune_interval;
+            if let Some(conn) = conn_slot.take() {
+                match prune_once(path, conn, &retention) {
+                    Some(c) => conn_slot = Some(c),
+                    None => break 'main,
+                }
+            }
         }
         let wait = if pruning {
             next_prune
@@ -757,17 +771,7 @@ fn writer_task(
                     None => break 'main,
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if pruning && Instant::now() >= next_prune {
-                    next_prune = Instant::now() + prune_interval;
-                    if let Some(conn) = conn_slot.take() {
-                        match prune_once(path, conn, &retention) {
-                            Some(c) => conn_slot = Some(c),
-                            None => break 'main,
-                        }
-                    }
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -2561,5 +2565,75 @@ CREATE TABLE IF NOT EXISTS requests (
             ) == 0
         })
         .await;
+    }
+
+    /// Retention runs under steady traffic: an event every 25ms keeps the
+    /// writer waking on the recv arm, never on its 100ms timeout, so a
+    /// prune check confined to the timeout arm would never fire. The
+    /// backdated row must still be pruned (at the one-second deadline)
+    /// while the trickle is flowing, and the fresh trickle rows survive.
+    #[tokio::test]
+    async fn retention_prunes_under_a_steady_trickle_of_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(
+            &db,
+            RetentionPolicy {
+                max_age: Some(Duration::from_secs(3600)),
+                max_rows: None,
+                prune_every: Duration::from_secs(1),
+            },
+        )
+        .expect("open ledger");
+        let ProxyEvent::RequestReceived(mut stale) = received_event("stale", "laptop") else {
+            panic!("builder returns RequestReceived");
+        };
+        stale.timestamp = OffsetDateTime::now_utc();
+        bus.emit(&ProxyEvent::RequestReceived(stale));
+        let conn = reader(&db);
+        wait_until("stale row appears", || {
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id = 'stale'",
+            ) == 1
+        })
+        .await;
+        conn.execute(
+            "UPDATE requests SET received_at = 1000 WHERE request_id = 'stale'",
+            [],
+        )
+        .expect("backdate the stale row");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut trickle = 0_u64;
+        loop {
+            trickle += 1;
+            let mut event = received_event(&format!("trickle-{trickle}"), "laptop");
+            if let ProxyEvent::RequestReceived(received) = &mut event {
+                received.timestamp = OffsetDateTime::now_utc();
+            }
+            bus.emit(&event);
+            if scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id = 'stale'",
+            ) == 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the stale row was not pruned while events kept trickling in"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        bus.close_async().await;
+        assert!(trickle > 0, "the trickle actually flowed");
+        assert!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id LIKE 'trickle-%'",
+            ) > 0,
+            "fresh trickle rows survive the retention pass"
+        );
+        assert_eq!(bus.dropped_events(), 0);
     }
 }
