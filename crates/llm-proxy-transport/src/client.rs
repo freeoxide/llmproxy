@@ -128,10 +128,20 @@ impl ProxyClient {
     }
 
     /// How long one chunk of an error body may take to arrive: the shorter
-    /// of the idle and headers deadlines, so a wedged error body cannot
-    /// stall failover past either configured budget.
-    fn error_body_read_timeout(&self) -> Duration {
+    /// of the idle and headers deadlines. The whole read is bounded
+    /// separately by error_body_total_timeout, so an upstream trickling
+    /// chunks just inside this per-chunk budget still cannot stall
+    /// failover past the headers deadline however many chunks it sends
+    /// (up to the byte cap).
+    fn error_body_chunk_timeout(&self) -> Duration {
         self.stream_idle_timeout.min(self.upstream_headers_timeout)
+    }
+
+    /// Total deadline for reading a whole error body, however many chunks
+    /// it arrives in: the upstream headers (first-byte) deadline. Hitting
+    /// it returns the partial prefix read so far.
+    fn error_body_total_timeout(&self) -> Duration {
+        self.upstream_headers_timeout
     }
 
     /// Build a client with phase-shaped timeouts (backlog 8, BUG-14): the
@@ -224,7 +234,8 @@ impl ProxyClient {
             resp,
             self.max_response_body_bytes,
             self.stream_idle_timeout,
-            self.error_body_read_timeout(),
+            self.error_body_chunk_timeout(),
+            self.error_body_total_timeout(),
         )
         .await
     }
@@ -258,10 +269,11 @@ impl ProxyClient {
         if resp.status().as_u16() >= 400 {
             let status = resp.status().as_u16();
             let headers = error_headers(&resp);
-            let body_text = read_error_body_bounded_with_timeout(
+            let body_text = read_error_body_bounded_with_timeouts(
                 resp,
                 MAX_UPSTREAM_ERROR_BODY_BYTES,
-                self.error_body_read_timeout(),
+                self.error_body_chunk_timeout(),
+                self.error_body_total_timeout(),
             )
             .await;
             return Err(ProviderError::api_with_headers(status, body_text, headers));
@@ -330,10 +342,11 @@ impl ProxyClient {
         if resp.status().as_u16() >= 400 {
             let status = resp.status().as_u16();
             let headers = error_headers(&resp);
-            let body_text = read_error_body_bounded_with_timeout(
+            let body_text = read_error_body_bounded_with_timeouts(
                 resp,
                 MAX_UPSTREAM_ERROR_BODY_BYTES,
-                self.error_body_read_timeout(),
+                self.error_body_chunk_timeout(),
+                self.error_body_total_timeout(),
             )
             .await;
             return Err(ProviderError::api_with_headers(status, body_text, headers));
@@ -577,15 +590,17 @@ async fn check_status(
     resp: reqwest::Response,
     max_response_body_bytes: usize,
     idle: Duration,
-    error_body_timeout: Duration,
+    error_body_chunk_timeout: Duration,
+    error_body_total_timeout: Duration,
 ) -> Result<Vec<u8>, ProviderError> {
     if resp.status().as_u16() >= 400 {
         let status = resp.status().as_u16();
         let headers = error_headers(&resp);
-        let body_text = read_error_body_bounded_with_timeout(
+        let body_text = read_error_body_bounded_with_timeouts(
             resp,
             MAX_UPSTREAM_ERROR_BODY_BYTES,
-            error_body_timeout,
+            error_body_chunk_timeout,
+            error_body_total_timeout,
         )
         .await;
         return Err(ProviderError::api_with_headers(status, body_text, headers));
@@ -644,32 +659,54 @@ pub(crate) fn provider_error_from_reqwest(error: reqwest::Error) -> ProviderErro
 }
 
 /// Reads an upstream error body, capped at `cap` bytes and bounded in time
-/// by [`DEFAULT_STREAM_IDLE_TIMEOUT`] per chunk. Callers with their own
-/// deadlines use [`read_error_body_bounded_with_timeout`] instead.
+/// by [`DEFAULT_STREAM_IDLE_TIMEOUT`] per chunk and in total. Callers with
+/// their own deadlines use [`read_error_body_bounded_with_timeouts`]
+/// instead.
 pub(crate) async fn read_error_body_bounded(resp: reqwest::Response, cap: usize) -> String {
-    read_error_body_bounded_with_timeout(resp, cap, DEFAULT_STREAM_IDLE_TIMEOUT).await
+    read_error_body_bounded_with_timeouts(
+        resp,
+        cap,
+        DEFAULT_STREAM_IDLE_TIMEOUT,
+        DEFAULT_STREAM_IDLE_TIMEOUT,
+    )
+    .await
 }
 
 /// Reads an upstream error body, capped at `cap` bytes, where each chunk
-/// must arrive within `timeout` of the previous one. A stall or a read
+/// must arrive within `chunk_timeout` of the previous one and the whole
+/// read must finish within `total_timeout`. A per-chunk stall or a read
 /// failure stops the read and yields a placeholder string instead of the
 /// (partial) body, so the caller can still report the upstream status and
-/// headers to the failover classification.
-pub(crate) async fn read_error_body_bounded_with_timeout(
+/// headers to the failover classification. Hitting the total deadline
+/// while chunks are arriving returns the partial prefix read so far (a
+/// placeholder when nothing arrived), so a trickling upstream cannot
+/// stretch the read to cap x chunk_timeout.
+pub(crate) async fn read_error_body_bounded_with_timeouts(
     resp: reqwest::Response,
     cap: usize,
-    timeout: Duration,
+    chunk_timeout: Duration,
+    total_timeout: Duration,
 ) -> String {
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::with_capacity(cap.min(2048));
+    let deadline = tokio::time::Instant::now() + total_timeout;
     loop {
-        match tokio::time::timeout(timeout, stream.try_next()).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return error_body_at_total_deadline(&buf, total_timeout);
+        }
+        // The total deadline binds this wait when it is sooner than the
+        // per-chunk budget; a timeout then is the total deadline firing,
+        // not a stalled chunk.
+        let total_is_binding = remaining <= chunk_timeout;
+        let wait = chunk_timeout.min(remaining);
+        match tokio::time::timeout(wait, stream.try_next()).await {
             Ok(Ok(Some(bytes))) => {
-                let remaining = cap.saturating_sub(buf.len());
-                if remaining == 0 {
+                let remaining_cap = cap.saturating_sub(buf.len());
+                if remaining_cap == 0 {
                     break;
                 }
-                let take = bytes.len().min(remaining);
+                let take = bytes.len().min(remaining_cap);
                 // `take` never exceeds the chunk's length; the checked form
                 // just keeps the cap honest without a panicking slice.
                 if let Some(chunk) = bytes.get(..take) {
@@ -681,12 +718,25 @@ pub(crate) async fn read_error_body_bounded_with_timeout(
             }
             Ok(Ok(None)) => break,
             Ok(Err(error)) => return format_error_body_read_failure(error),
+            Err(_elapsed) if total_is_binding => {
+                return error_body_at_total_deadline(&buf, total_timeout);
+            }
             Err(_elapsed) => {
-                return format!("<failed to read error body: timed out after {timeout:?}>");
+                return format!("<failed to read error body: timed out after {chunk_timeout:?}>");
             }
         }
     }
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// The body returned when the total error-body deadline hits: the prefix
+/// already read, or a timed-out placeholder when nothing arrived yet.
+fn error_body_at_total_deadline(buf: &[u8], total_timeout: Duration) -> String {
+    if buf.is_empty() {
+        format!("<failed to read error body: timed out after {total_timeout:?}>")
+    } else {
+        String::from_utf8_lossy(buf).into_owned()
+    }
 }
 
 /// Renders a failed error-body read without the request URL, so a query
@@ -1990,6 +2040,81 @@ mod tests {
         assert!(
             raw_error.is_timeout() && raw_error.to_string().contains("stalled"),
             "a stalled raw body is an idle timeout, got {raw_error:?}"
+        );
+    }
+
+    /// A 500 whose error body trickles one byte every 10 ms, forever:
+    /// every chunk arrives well inside the per-chunk budget, so only a
+    /// deadline on the whole read can stop it before the byte cap.
+    async fn trickling_error_handler() -> axum::response::Response {
+        let stream = futures::stream::unfold(0_u32, |count| async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Some((
+                Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"x")),
+                count + 1,
+            ))
+        });
+        (StatusCode::INTERNAL_SERVER_ERROR, Body::from_stream(stream)).into_response()
+    }
+
+    /// T-followup 1 regression: an error body that trickles a byte every
+    /// few milliseconds must not keep the read alive for cap x timeout.
+    /// The whole read is bounded by the headers (first-byte) deadline, and
+    /// hitting that total deadline returns the partial prefix read so far.
+    #[tokio::test]
+    async fn trickling_error_body_fails_at_the_total_deadline() {
+        let app = Router::new().route("/test", post(trickling_error_handler));
+        let base = start_test_server(app).await;
+        // Per-chunk budget is the idle timeout (100 ms): a 10 ms trickle
+        // never breaches it. The total budget is the headers deadline
+        // (300 ms), which must stop the read regardless.
+        let client = ProxyClient::try_new()
+            .expect("client")
+            .with_stream_idle_timeout(Duration::from_millis(100))
+            .with_upstream_headers_timeout(Duration::from_millis(300));
+
+        let started = std::time::Instant::now();
+        let streamed = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_stream(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("a trickling error body must fail at the total deadline, not hang");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the total deadline (300 ms) must bound the whole read, took {:?}",
+            started.elapsed()
+        );
+        let error = match streamed {
+            Err(error) => error,
+            Ok(_) => panic!("a 500 with a trickling body is an API error"),
+        };
+        match error {
+            ProviderError::Api { status, body, .. } => {
+                assert_eq!(status, 500);
+                assert!(
+                    !body.is_empty() && body.bytes().all(|byte| byte == b'x'),
+                    "the total-deadline stop returns the partial prefix, got: {body:?}"
+                );
+                assert!(
+                    body.len() < MAX_UPSTREAM_ERROR_BODY_BYTES,
+                    "the read stopped at the deadline, long before the byte cap, got {} bytes",
+                    body.len()
+                );
+            }
+            other => panic!("expected ProviderError::Api, got {other:?}"),
+        }
+
+        let sent = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send(raw_request(format!("{base}/test"), b"{}")),
+        )
+        .await
+        .expect("a trickling error body must fail at the total deadline on send too");
+        let error = sent.expect_err("a 500 with a trickling body is an API error");
+        assert!(
+            matches!(error, ProviderError::Api { status: 500, .. }),
+            "send keeps the 500 status, got {error:?}"
         );
     }
 
