@@ -3811,15 +3811,37 @@ async fn a_mixed_pool_scopes_sharing_by_credential_whichever_member_serves() {
 
         let no_credential = engine.execute(request(None)).await;
         if pt_first {
-            assert!(
-                no_credential.is_err(),
-                "pt_first={pt_first}: no credential is not answered from a shared entry"
-            );
+            // Fail-closed, by design: a credential-less request on a
+            // passthrough-first route is terminal - it is never failed
+            // over onto the static-key member at the operator's expense -
+            // and the error says the route needs the caller's own key.
+            match no_credential {
+                Err(EngineError::Forbidden(message)) => assert!(
+                    message.contains("requires the caller's own credential"),
+                    "pt_first={pt_first}: the error names the missing credential: {message}"
+                ),
+                other => {
+                    panic!(
+                        "pt_first={pt_first}: expected the explicit credential error, got {other:?}"
+                    )
+                }
+            }
             assert_eq!(
                 calls(&upstream),
                 2,
                 "pt_first={pt_first}: the credential-less request reached no upstream call or shared entry"
             );
+            // Terminal, not a fallback that secretly served: a second
+            // credential-less request fails the same way, still with no
+            // upstream call and nothing shared.
+            match engine.execute(request(None)).await {
+                Err(EngineError::Forbidden(message)) => assert!(
+                    message.contains("requires the caller's own credential"),
+                    "pt_first={pt_first}: {message}"
+                ),
+                other => panic!("pt_first={pt_first}: second credential-less request: {other:?}"),
+            }
+            assert_eq!(calls(&upstream), 2, "pt_first={pt_first}");
         } else {
             no_credential.expect("the static member serves a credential-less request");
             assert_eq!(

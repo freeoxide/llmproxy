@@ -374,6 +374,20 @@ async fn resolve_attempt(
         .providers
         .get(&configured.provider_name)
         .is_some_and(|p| p.passthrough_auth);
+    // Fail-closed passthrough pick: a passthrough member with no
+    // presented credential cannot fall back to a configured key (that
+    // would bill the operator for a client that brought no key of its
+    // own), and both ladders treat this error as terminal - the
+    // non-streaming `?` propagates it and the streaming ladder stops
+    // with it - so a credential-less request is never failed over onto
+    // a static-key member. Sharing was already disabled for this
+    // request (`sharing_identity`).
+    if passthrough && inbound.is_none() {
+        return Err(EngineError::Forbidden(
+            "this route requires the caller's own credential; no credential was presented"
+                .to_owned(),
+        ));
+    }
     let keys = credential_pool(inner, &configured.provider_name);
     let cooling = inner
         .health
@@ -1904,6 +1918,9 @@ async fn run_ladder_once(
             ladder.seq += 1;
             let attempt_start = Instant::now();
 
+            // A pick failure here (notably the fail-closed passthrough
+            // no-credential error from resolve_attempt) is terminal:
+            // propagate, never fail over to the next member.
             let attempt = resolve_attempt(
                 inner,
                 &candidate,
@@ -3322,6 +3339,9 @@ async fn stream_attempt(
         stream.ladder.seq += 1;
         let attempt_start = Instant::now();
 
+        // Same terminal rule as the non-streaming ladder: a pick failure
+        // (notably the fail-closed passthrough no-credential error) stops
+        // the task here instead of failing over to the next member.
         let attempt = match resolve_attempt(
             inner,
             &candidate,
