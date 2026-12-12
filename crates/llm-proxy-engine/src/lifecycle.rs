@@ -3256,16 +3256,20 @@ fn decode_chunk(
     bytes: &Bytes,
     pending: &mut Vec<CoreEvent>,
 ) -> Result<(), EngineError> {
-    let frames = ctx
-        .sse_framer
-        .push_chunk(bytes)
-        .map_err(|e| EngineError::ProviderDecode(format!("stream framing error: {e}")))?;
+    let (frames, framing_error) = ctx.sse_framer.push_chunk(bytes);
+    // Frames decoded before a framing error still land in `pending` (and
+    // their usage is stashed by the caller) before the error surfaces.
     for frame in &frames {
         let events = ctx
             .decoder
             .decode_frame(frame)
             .map_err(|e| EngineError::ProviderDecode(format!("provider decode error: {e}")))?;
         pending.extend(events);
+    }
+    if let Some(error) = framing_error {
+        return Err(EngineError::ProviderDecode(format!(
+            "stream framing error: {error}"
+        )));
     }
     Ok(())
 }
@@ -3650,22 +3654,10 @@ async fn stream_committed(
             chunk = stream.next() => {
                 match chunk {
                     Some(Ok(bytes)) => {
-                        let frames = match ctx.sse_framer.push_chunk(&bytes) {
-                            Ok(frames) => frames,
-                            Err(e) => {
-                                let error = EngineError::ProviderDecode(format!(
-                                    "stream framing error: {e}"
-                                ));
-                                inner.metrics.record_failure();
-                                if !emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE)
-                                    .await
-                                {
-                                    record_client_cancelled(inner, ctx);
-                                }
-                                failure = Some(ctx.record_failure_row(inner, error));
-                                break 'outer;
-                            }
-                        };
+                        // Frames completed before a framing error are
+                        // forwarded (and their usage captured) below
+                        // before the stream fails on the error.
+                        let (frames, framing_error) = ctx.sse_framer.push_chunk(&bytes);
                         for frame in &frames {
                             let core_events = match ctx.decoder.decode_frame(frame) {
                                 Ok(events) => events,
@@ -3716,6 +3708,18 @@ async fn stream_committed(
                                 }
                             }
                         }
+                        if let Some(e) = framing_error {
+                            let error = EngineError::ProviderDecode(format!(
+                                "stream framing error: {e}"
+                            ));
+                            inner.metrics.record_failure();
+                            if !emit_in_band_error(ctx, tx, PROVIDER_DECODE_CLIENT_MESSAGE).await
+                            {
+                                record_client_cancelled(inner, ctx);
+                            }
+                            failure = Some(ctx.record_failure_row(inner, error));
+                            break 'outer;
+                        }
                     }
                     Some(Err(e)) => {
                         let error = map_provider_error(&e, ctx.passthrough_auth);
@@ -3735,17 +3739,14 @@ async fn stream_committed(
     }
 
     // Flush any trailing partial SSE frame.
-    let trailing_frames = match ctx.sse_framer.finish() {
-        Ok(frames) => frames,
-        Err(e) => {
-            tracing::warn!(
-                request_id = %ctx.request_id,
-                error = %e,
-                "SSE framer finish error"
-            );
-            Vec::new()
-        }
-    };
+    let (trailing_frames, trailing_error) = ctx.sse_framer.finish();
+    if let Some(e) = trailing_error {
+        tracing::warn!(
+            request_id = %ctx.request_id,
+            error = %e,
+            "SSE framer finish error"
+        );
+    }
     for frame in &trailing_frames {
         let events = match ctx.decoder.decode_frame(frame) {
             Ok(events) => events,
