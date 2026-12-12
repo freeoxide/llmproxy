@@ -3397,11 +3397,15 @@ async fn passthrough_credentials_share_neither_cache_nor_idempotent_replays() {
         engine_request(false, "passthrough prompt", "anonymous", Some("idem-1")),
         None,
     );
-    let refused = engine.execute(no_credential).await;
-    assert!(
-        refused.is_err(),
-        "no credential on a passthrough provider is not answered from another tenant's entry"
-    );
+    match engine.execute(no_credential).await {
+        Err(error @ EngineError::Unauthorized) => {
+            assert_eq!(error.status_code(), 401);
+            assert_eq!(error.client_message(), "unauthorized");
+        }
+        other => panic!(
+            "no credential on a passthrough provider: expected Unauthorized (401), got {other:?}"
+        ),
+    }
     assert_eq!(
         upstream.calls.load(Ordering::SeqCst),
         2,
@@ -3814,16 +3818,19 @@ async fn a_mixed_pool_scopes_sharing_by_credential_whichever_member_serves() {
             // Fail-closed, by design: a credential-less request on a
             // passthrough-first route is terminal - it is never failed
             // over onto the static-key member at the operator's expense -
-            // and the error says the route needs the caller's own key.
+            // and the client still gets the unchanged 401 contract
+            // (Unauthorized, "unauthorized"); the remedy is logged.
             match no_credential {
-                Err(EngineError::Forbidden(message)) => assert!(
-                    message.contains("requires the caller's own credential"),
-                    "pt_first={pt_first}: the error names the missing credential: {message}"
-                ),
+                Err(error @ EngineError::Unauthorized) => {
+                    assert_eq!(error.status_code(), 401, "pt_first={pt_first}");
+                    assert_eq!(
+                        error.client_message(),
+                        "unauthorized",
+                        "pt_first={pt_first}: the fixed 401 client text is unchanged"
+                    );
+                }
                 other => {
-                    panic!(
-                        "pt_first={pt_first}: expected the explicit credential error, got {other:?}"
-                    )
+                    panic!("pt_first={pt_first}: expected Unauthorized (401), got {other:?}")
                 }
             }
             assert_eq!(
@@ -3835,10 +3842,7 @@ async fn a_mixed_pool_scopes_sharing_by_credential_whichever_member_serves() {
             // credential-less request fails the same way, still with no
             // upstream call and nothing shared.
             match engine.execute(request(None)).await {
-                Err(EngineError::Forbidden(message)) => assert!(
-                    message.contains("requires the caller's own credential"),
-                    "pt_first={pt_first}: {message}"
-                ),
+                Err(EngineError::Unauthorized) => {}
                 other => panic!("pt_first={pt_first}: second credential-less request: {other:?}"),
             }
             assert_eq!(calls(&upstream), 2, "pt_first={pt_first}");
@@ -4121,4 +4125,50 @@ async fn streaming_idempotent_replay_survives_a_zero_or_exhausted_share_cap() {
             "cap={cap}: the retry did not re-execute upstream"
         );
     }
+}
+
+#[tokio::test]
+async fn a_credential_less_streaming_passthrough_request_fails_closed_with_401() {
+    // Passthrough-only route, streaming ladder.
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let engine = build_passthrough_engine(endpoint, Arc::new(RecordingBus::new()), None, false);
+    let request = with_credential(
+        engine_request(true, "stream no cred", "anonymous", None),
+        None,
+    );
+    match engine.execute_stream(request).await {
+        Err(error @ EngineError::Unauthorized) => {
+            assert_eq!(error.status_code(), 401);
+            assert_eq!(error.client_message(), "unauthorized");
+        }
+        other => panic!("passthrough-only streaming: expected Unauthorized, got {other:?}"),
+    }
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        0,
+        "the streaming passthrough pick is terminal before any upstream call"
+    );
+
+    // Mixed pool, passthrough member first: the streaming ladder stops at
+    // the pick instead of failing over to the static member.
+    let upstream = CountingUpstream::new(Duration::ZERO);
+    let endpoint = spawn_upstream(upstream.router()).await;
+    let engine = mixed_pool_engine(endpoint, true, Arc::new(RecordingBus::new()));
+    let request = with_credential(
+        engine_request_for("mixedpool", true, "mixed stream no cred", "anonymous", None),
+        None,
+    );
+    match engine.execute_stream(request).await {
+        Err(error @ EngineError::Unauthorized) => {
+            assert_eq!(error.status_code(), 401);
+            assert_eq!(error.client_message(), "unauthorized");
+        }
+        other => panic!("mixed-pool streaming: expected Unauthorized, got {other:?}"),
+    }
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        0,
+        "no failover onto the static member, and nothing reached upstream"
+    );
 }

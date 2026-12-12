@@ -387,12 +387,16 @@ async fn resolve_attempt(
     // non-streaming `?` propagates it and the streaming ladder stops
     // with it - so a credential-less request is never failed over onto
     // a static-key member. Sharing was already disabled for this
-    // request (`sharing_identity`).
+    // request (`sharing_identity`). The client contract is unchanged:
+    // `Unauthorized` (401, fixed client text) exactly as before this
+    // check existed; the remedy is carried in the log detail here (and
+    // in the variant's own documentation), not in the client message.
     if passthrough && inbound.is_none() {
-        return Err(EngineError::Forbidden(
-            "this route requires the caller's own credential; no credential was presented"
-                .to_owned(),
-        ));
+        tracing::warn!(
+            provider = %configured.provider_name,
+            "passthrough route requires the caller's own credential; no credential was presented"
+        );
+        return Err(EngineError::Unauthorized);
     }
     let keys = credential_pool(inner, &configured.provider_name);
     let cooling = inner
