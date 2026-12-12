@@ -3915,6 +3915,11 @@ async fn spawn_text_delayed_stream_upstream(
     (spawn_upstream(app).await, calls)
 }
 
+/// Supplementary to the deterministic unit test
+/// a_zero_cap_share_is_never_joined (cache.rs): launching both streams
+/// with join can, on a cap-tracking-but-joinable implementation,
+/// acquire after the leader's first event exhausted the share and still
+/// make two calls - the unit test pins the pre-first-event window.
 #[tokio::test]
 async fn a_zero_shared_stream_cap_disables_stream_sharing() {
     let (endpoint, calls) = spawn_gated_stream_upstream(12, Duration::from_millis(600)).await;
