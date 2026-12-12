@@ -3097,3 +3097,168 @@ async fn a_corrupt_lease_record_is_deleted_and_the_reaper_moves_on() {
         .await
         .expect("the reaped budget admits again");
 }
+
+/// R1: settling a lease with window holds is one atomic script. The
+/// claim of the lease and every counter move of the settlement happen
+/// together, so no bare DEL of a live lease — and no separate counter
+/// command — precedes the charges: an admission can never observe the
+/// lease record gone while its holds are still listed and uncharged.
+#[tokio::test]
+async fn settling_a_lease_with_window_holds_is_one_atomic_script() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let store = RedisStore::connect(&server.url(), "atomic-settle")
+        .await
+        .expect("connect");
+    let keys = with_windows(vec![
+        window(LimitWindow::Week, WindowMetric::Tokens, 1_000),
+        window(LimitWindow::Week, WindowMetric::Cost, 2_500_000),
+    ]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store.clone()).with_clock({
+        let clock = Arc::clone(&clock);
+        move || clock()
+    });
+    let ticket = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("the claim holds the tokens and cost windows");
+    let lease = ticket
+        .lease
+        .clone()
+        .expect("the redis backend issues a lease");
+    let backend = RedisAdmissionBackend::new(store);
+
+    server.start_command_log();
+    backend
+        .settle_async(
+            &lease,
+            &Settlement {
+                now: clock(),
+                succeeded: true,
+                usage_tokens: Some(400),
+                charged_usd: Some(600_000),
+            },
+        )
+        .await
+        .expect("settle");
+    let log = server.take_command_log();
+    assert_eq!(
+        log.iter().filter(|name| name.as_str() == "EVAL").count(),
+        1,
+        "settlement issues exactly one script, got {log:?}"
+    );
+    for separate in [
+        "DEL", "INCR", "INCRBY", "DECR", "DECRBY", "EXPIRE", "HDEL", "ZREM",
+    ] {
+        assert!(
+            !log.iter().any(|name| name == separate),
+            "settlement must not issue a separate {separate} command, got {log:?}"
+        );
+    }
+
+    let week = at("2026-11-16T00:00:00Z");
+    assert_eq!(
+        server
+            .get(&format!("atomic-settle:ad:win:key:week::{week}:tok"))
+            .as_deref(),
+        Some("400"),
+        "usage replaces the tokens hold exactly"
+    );
+    assert_eq!(
+        server
+            .get(&format!("atomic-settle:ad:win:key:week::{week}:spent"))
+            .as_deref(),
+        Some("600000"),
+        "the billed cost lands on the window's spent counter"
+    );
+    assert_eq!(
+        server
+            .get(&format!("atomic-settle:ad:win:key:week::{week}:resv"))
+            .as_deref(),
+        Some("0"),
+        "the cost hold is released"
+    );
+    assert_eq!(
+        server.get(&format!("atomic-settle:lease:{}", lease.as_str())),
+        None,
+        "the settled lease is gone"
+    );
+}
+
+/// R1 stress: lease A holds a full tokens window and most of a cost
+/// window; its settlement charges more than it held. Concurrent
+/// admissions of the same caller racing the settlement must never be
+/// granted against exposure that already exceeds the caps — with a
+/// non-atomic settle, an admission that finds A's record deleted but
+/// its holds still listed reaps them as dead and is admitted.
+#[tokio::test]
+async fn admissions_racing_a_settlement_never_observe_the_settling_lease_as_dead() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let (_now, clock) = sunday_clock();
+    let store = RedisStore::connect(&server.url(), "settle-race")
+        .await
+        .expect("connect");
+    let keys = with_windows(vec![
+        window(LimitWindow::Week, WindowMetric::Tokens, 1_000),
+        window(LimitWindow::Week, WindowMetric::Cost, 2_500_000),
+    ]);
+    let admission = Arc::new(
+        replica_admission(keys, pricing(), HashMap::new(), store.clone()).with_clock({
+            let clock = Arc::clone(&clock);
+            move || clock()
+        }),
+    );
+    let held = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect("A holds the whole tokens window and 1 USD of cost");
+    let lease = held
+        .lease
+        .clone()
+        .expect("the redis backend issues a lease");
+    let backend = RedisAdmissionBackend::new(store);
+    let now = clock();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let settle_task = {
+        let backend = backend.clone();
+        let lease = lease.clone();
+        let barrier = Arc::clone(&barrier);
+        tokio::spawn(async move {
+            barrier.wait().await;
+            backend
+                .settle_async(
+                    &lease,
+                    &Settlement {
+                        now,
+                        succeeded: true,
+                        usage_tokens: Some(1_000),
+                        charged_usd: Some(1_600_000),
+                    },
+                )
+                .await
+                .expect("settle A");
+        })
+    };
+    let racing = {
+        let admission = Arc::clone(&admission);
+        let barrier = Arc::clone(&barrier);
+        tokio::spawn(async move {
+            barrier.wait().await;
+            let mut admitted = false;
+            let mut attempts = 0;
+            while attempts < 200 && !admitted {
+                admitted = admission.reserve(&claim("key", "p", "m")).await.is_ok();
+                attempts += 1;
+            }
+            admitted
+        })
+    };
+    settle_task.await.expect("settle task");
+    let admitted_during_settle = racing.await.expect("racing task");
+    assert!(
+        !admitted_during_settle,
+        "no admission may be granted against a window whose real exposure already exceeds the caps"
+    );
+    refusal_of(admission.reserve(&claim("key", "p", "m")).await);
+}

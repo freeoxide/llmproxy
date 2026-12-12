@@ -24,11 +24,13 @@ use llm_proxy_core::{
 };
 use llm_proxy_engine::{
     Admission, AdmissionClaim, AdmissionOutcome, CooldownReason, Cooldowns, EngineError, KeyPolicy,
-    LimitWindow, WindowRule,
+    LimitWindow, Settlement, WindowRule,
 };
 use llm_proxy_protocol::core::ModelRef;
 use llm_proxy_storage::{EventBus, ProxyEvent, RequestReceived};
-use llm_proxy_store_redis::{RedisCooldowns, RedisEventBus, RedisStore, replica_admission};
+use llm_proxy_store_redis::{
+    RedisAdmissionBackend, RedisCooldowns, RedisEventBus, RedisStore, replica_admission,
+};
 use time::OffsetDateTime;
 
 fn live_url() -> Option<String> {
@@ -363,4 +365,85 @@ async fn a_budget_window_script_is_valid_on_the_real_server() {
         }
         other => panic!("the second claim must refuse on the shared window, got {other:?}"),
     }
+}
+
+/// R1 against the real server: lease A holds a full tokens window and
+/// most of a cost window, and its settlement charges more than it held.
+/// Admissions racing that settlement must never be granted against
+/// exposure that already exceeds the caps — the settle-vs-admit race
+/// the one-script settlement closes.
+#[tokio::test]
+#[ignore = "needs a live Redis; set LLM_PROXY_TEST_REDIS"]
+async fn admissions_racing_a_settlement_on_the_real_server_never_exceed_the_caps() {
+    let store = store().await;
+    let caller = fresh_caller("settlerace");
+    let keys = HashMap::from([(
+        caller.clone(),
+        KeyPolicy {
+            windows: vec![
+                WindowRule::new(LimitWindow::Week, WindowMetric::Tokens, 1_000, Vec::new()),
+                WindowRule::new(LimitWindow::Week, WindowMetric::Cost, 2_500_000, Vec::new()),
+            ],
+            ..KeyPolicy::default()
+        },
+    )]);
+    let admission = Arc::new(replica_admission(
+        keys,
+        pricing(),
+        HashMap::new(),
+        store.clone(),
+    ));
+    let held = admission
+        .reserve(&claim(&caller))
+        .await
+        .expect("A holds the tokens window and 1 USD of cost on the real server");
+    let lease = held
+        .lease
+        .clone()
+        .expect("the redis backend issues a lease");
+    let backend = RedisAdmissionBackend::new(store);
+    let now = OffsetDateTime::now_utc();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let settle_task = {
+        let backend = backend.clone();
+        let lease = lease.clone();
+        let barrier = Arc::clone(&barrier);
+        tokio::spawn(async move {
+            barrier.wait().await;
+            backend
+                .settle_async(
+                    &lease,
+                    &Settlement {
+                        now,
+                        succeeded: true,
+                        usage_tokens: Some(1_000),
+                        charged_usd: Some(1_600_000),
+                    },
+                )
+                .await
+                .expect("settle A on the real server");
+        })
+    };
+    let racing = {
+        let admission = Arc::clone(&admission);
+        let caller = caller.clone();
+        let barrier = Arc::clone(&barrier);
+        tokio::spawn(async move {
+            barrier.wait().await;
+            let mut admitted = false;
+            let mut attempts = 0;
+            while attempts < 200 && !admitted {
+                admitted = admission.reserve(&claim(&caller)).await.is_ok();
+                attempts += 1;
+            }
+            admitted
+        })
+    };
+    settle_task.await.expect("settle task");
+    let admitted_during_settle = racing.await.expect("racing task");
+    assert!(
+        !admitted_during_settle,
+        "no admission granted against exposure already over the caps on the real server"
+    );
 }

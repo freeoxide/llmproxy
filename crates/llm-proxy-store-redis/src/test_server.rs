@@ -539,6 +539,227 @@ fn handle_set(db: &Arc<Db>, rest: &[String]) -> String {
 /// are run, natively and under the gate that serializes commands (the
 /// atomicity a real server gives every script); any other script is
 /// refused, because this server cannot interpret Lua.
+fn live_string_value(db: &Arc<Db>, key: &str) -> Option<String> {
+    let map = db
+        .strings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    live(&map, key)
+}
+
+fn incrby_string_value(db: &Arc<Db>, key: &str, delta: i64) -> i64 {
+    let mut map = db
+        .strings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (current, expiry) = match map
+        .get(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+    {
+        Some((value, expiry)) => (value.parse::<i64>().unwrap_or(0), *expiry),
+        None => (0, None),
+    };
+    let next = current.saturating_add(delta);
+    map.insert(key.to_owned(), (next.to_string(), expiry));
+    next
+}
+
+fn decr_clamped_string_value(db: &Arc<Db>, key: &str, amount: i64) -> i64 {
+    if amount == 0 {
+        return 0;
+    }
+    let mut map = db
+        .strings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((value, expiry)) = map
+        .get(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+        .cloned()
+    else {
+        return 0;
+    };
+    let next = value.parse::<i64>().unwrap_or(0).saturating_sub(amount);
+    if next < 0 {
+        map.insert(key.to_owned(), ("0".to_owned(), expiry));
+        return 0;
+    }
+    map.insert(key.to_owned(), (next.to_string(), expiry));
+    next
+}
+
+fn expire_string_value(db: &Arc<Db>, key: &str, secs: u64) {
+    let mut map = db
+        .strings
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, at)) = map
+        .get_mut(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+    {
+        *at = Some(now_ms() + secs.saturating_mul(1_000));
+    }
+}
+
+fn hash_del_count(db: &Arc<Db>, key: &str, field: &str) -> i64 {
+    let mut map = db
+        .hashes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entry) = map
+        .get_mut(key)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+    else {
+        return 0;
+    };
+    let before = entry.0.len();
+    entry.0.retain(|(name, _)| name != field);
+    let removed = before - entry.0.len();
+    if entry.0.is_empty() {
+        map.remove(key);
+    }
+    i64::try_from(removed).unwrap_or(i64::MAX)
+}
+
+fn zrem_count(db: &Arc<Db>, key: &str, member: &str) -> i64 {
+    let mut zsets = db
+        .zsets
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let removed = match zsets.get_mut(key) {
+        Some(bucket) => {
+            let before = bucket.len();
+            bucket.retain(|(_, existing)| existing != member);
+            before - bucket.len()
+        }
+        None => 0,
+    };
+    i64::try_from(removed).unwrap_or(0)
+}
+
+fn arg_i64(args: &[String], index: usize) -> i64 {
+    args.get(index)
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+/// The one-script settlement, natively, mirroring the Lua exactly:
+/// claim the lease only when its record still equals ARGV[1], then
+/// delete it and its index entry, charge today's spent, release the
+/// day reservation clamped at zero, make the minute's net token move,
+/// release both slots clamped, and per window hold apply its mode
+/// (release only, charge-then-release, or the net tokens move),
+/// releasing a hold only when its HDEL removes the listing. Returns
+/// 1 when claimed, 0 when the record had already changed or gone.
+fn handle_eval_settle_lease(db: &Arc<Db>, rest: &[String]) -> String {
+    let Some(numkeys) = rest.get(1).and_then(|value| value.parse::<usize>().ok()) else {
+        return error("EVAL arguments are not numbers");
+    };
+    let Some(keys) = rest.get(2..2usize.saturating_add(numkeys)) else {
+        return error("EVAL needs its declared keys");
+    };
+    let argv = rest.get(2usize.saturating_add(numkeys)..).unwrap_or(&[]);
+    let (Some(record_key), Some(index_key), Some(spent_key), Some(resv_key), Some(tok_key)) = (
+        keys.first(),
+        keys.get(1),
+        keys.get(2),
+        keys.get(3),
+        keys.get(4),
+    ) else {
+        return error("EVAL needs the settlement keys");
+    };
+    if live_string_value(db, record_key).as_deref() != argv.first().map(String::as_str) {
+        return integer(0);
+    }
+    {
+        let mut map = db
+            .strings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(record_key);
+    }
+    let lease = argv.get(1).map(String::as_str).unwrap_or_default();
+    let _ = zrem_count(db, index_key, lease);
+    if argv.get(2).map(String::as_str) == Some("1") {
+        let _ = incrby_string_value(db, spent_key, arg_i64(argv, 3));
+        expire_string_value(
+            db,
+            spent_key,
+            u64::try_from(arg_i64(argv, 4).max(0)).unwrap_or(0),
+        );
+    }
+    let _ = decr_clamped_string_value(db, resv_key, arg_i64(argv, 5));
+    let reserved_tokens = arg_i64(argv, 8);
+    let tok_existed = reserved_tokens > 0 && live_string_value(db, tok_key).is_some();
+    let delta = arg_i64(argv, 7) - if tok_existed { reserved_tokens } else { 0 };
+    if delta != 0 || tok_existed {
+        let _ = incrby_string_value(db, tok_key, delta);
+    }
+    if argv.get(6).map(String::as_str) == Some("1") {
+        expire_string_value(
+            db,
+            tok_key,
+            u64::try_from(arg_i64(argv, 9).max(0)).unwrap_or(0),
+        );
+    }
+    if argv.get(10).map(String::as_str) == Some("1")
+        && let Some(member_key) = keys.get(5)
+    {
+        let _ = decr_clamped_string_value(db, member_key, 1);
+    }
+    if argv.get(11).map(String::as_str) == Some("1")
+        && let Some(model_key) = keys.get(6)
+    {
+        let _ = decr_clamped_string_value(db, model_key, 1);
+    }
+    settle_lease_windows_mirror(db, keys, argv, lease);
+    integer(1)
+}
+
+fn release_settle_hold(db: &Arc<Db>, listed: &str, taken: &str, lease: &str, reserved: i64) {
+    if hash_del_count(db, listed, lease) == 1 {
+        let _ = decr_clamped_string_value(db, taken, reserved);
+    }
+}
+
+fn settle_lease_windows_mirror(db: &Arc<Db>, keys: &[String], argv: &[String], lease: &str) {
+    let num_windows = usize::try_from(arg_i64(argv, 12).max(0)).unwrap_or(0);
+    for window_index in 0..num_windows {
+        let key_base = 7usize.saturating_add(window_index.saturating_mul(3));
+        let arg_base = 13usize.saturating_add(window_index.saturating_mul(5));
+        let (Some(taken), Some(listed), Some(charge_key)) = (
+            keys.get(key_base),
+            keys.get(key_base + 1),
+            keys.get(key_base + 2),
+        ) else {
+            continue;
+        };
+        let reserved = arg_i64(argv, arg_base);
+        let charge_amount = arg_i64(argv, arg_base + 1);
+        let taken_ttl = u64::try_from(arg_i64(argv, arg_base + 2).max(0)).unwrap_or(0);
+        let charge_ttl = u64::try_from(arg_i64(argv, arg_base + 3).max(0)).unwrap_or(0);
+        match arg_i64(argv, arg_base + 4) {
+            2 => {
+                let existed = live_string_value(db, taken).is_some();
+                let removed = hash_del_count(db, listed, lease);
+                let given_back = if removed == 1 { reserved } else { 0 };
+                let net_delta = charge_amount - if existed { given_back } else { 0 };
+                if net_delta != 0 || existed {
+                    let _ = incrby_string_value(db, taken, net_delta);
+                }
+                expire_string_value(db, taken, taken_ttl);
+            }
+            1 => {
+                let _ = incrby_string_value(db, charge_key, charge_amount);
+                expire_string_value(db, charge_key, charge_ttl);
+                release_settle_hold(db, listed, taken, lease, reserved);
+            }
+            0 => release_settle_hold(db, listed, taken, lease, reserved),
+            _ => {}
+        }
+    }
+}
+
 fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(script), Some(numkeys)) = (rest.first(), rest.get(1)) else {
         return error("EVAL needs a script and the number of keys");
@@ -551,6 +772,9 @@ fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     }
     if script == crate::ADMIT_BUDGET_WINDOW && numkeys == "3" {
         return handle_eval_admit_budget_window(db, rest);
+    }
+    if script == crate::SETTLE_LEASE {
+        return handle_eval_settle_lease(db, rest);
     }
     error("this test server only runs the crate's own scripts")
 }

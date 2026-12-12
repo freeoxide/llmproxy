@@ -49,25 +49,20 @@
 //! budget window gives such a lease's holds back at the next check once
 //! its record has expired.
 //!
-//! Settlement is ordered, not transactional. An admission reads the
-//! reserved counter (the `INCR` reply) strictly before it reads `spent`,
-//! so a settle charges spend first and releases the reservation second:
-//! no interleaving of a settle and an admission can observe the
-//! reservation released while the charge is still missing — the one
-//! state that would let an admission under-count a request that is
-//! about to be billed. The other direction, a brief double count of
-//! `spent + reserved`, only makes the budget briefly stricter for the
-//! settle window, which is fail-closed. The token window makes its
-//! release and charge in one net `INCRBY`, so no dipped value exists at
-//! all, and so does a budget window's tokens counter when both land in
-//! the bucket the hold was taken in. Settle-vs-admit is covered by this
-//! ordering, not by a transaction. A settle claims its lease by the `DEL`
-//! reply count, so two concurrent settles of one lease release its
-//! counters exactly once. That claim deletes the record before the
-//! release runs — the reaper claims the same way — so a settle or a reap
-//! that fails between the two leaves no record to release from: a charge
-//! not made yet is dropped, and what is still reserved stays held, with
-//! only the counters' own TTLs to end it.
+//! Settlement is one atomic script: the claim of the lease (deleted
+//! only when the stored record is still the one settlement read) and
+//! every counter move of the settlement — the day charge and
+//! reservation release, the minute's net token move, each window
+//! hold's charge and release, and both in-flight slots — happen in a
+//! single server-side step, so an admission can never observe a
+//! settling lease as half-released. A listed hold whose lease record
+//! is gone is therefore truly dead (its settlement, had one run, would
+//! have taken the listing with the record atomically), which is what
+//! the in-admission reap in the budget-window script relies on. The
+//! reaper claims a lease the same way, with the same script and no
+//! settlement. Because the whole settlement is one script, a failed
+//! round trip either applied it fully or not at all: when it did not
+//! apply, the record is still there and a retried settle works.
 //!
 //! Money moves as integer micro-USD (`INCRBY`), never a float, matching
 //! the engine's money rule.
@@ -311,7 +306,9 @@ return v
 
 /// One budget window's check and hold as one atomic script (plan 04,
 /// L7): reap the holds of dead leases listed in KEYS[2] (a listed lease
-/// in KEYS[2] is dead when ARGV[6] .. field does not exist), refuse when
+/// is dead when its record key does not exist — settlement claims the
+/// record and releases the hold in one script, so a missing record
+/// means the lease is truly dead, never half-settled), refuse when
 /// admitting ARGV[1] would take KEYS[1] past ARGV[2] — counting the
 /// spent counter in KEYS[3] for a cost window (ARGV[7] = 1) — and
 /// otherwise increment KEYS[1], expire it for ARGV[3] seconds, list the
@@ -354,6 +351,102 @@ if amount ~= 0 then
   redis.call('EXPIRE', KEYS[2], ARGV[4])
 end
 return {1, held_now, spent}
+"#;
+
+/// Settlement as one atomic script: claim the lease in KEYS[1] only
+/// when it still holds the record passed in ARGV[1] (otherwise another
+/// settle or reap won and nothing moves), delete it and its index
+/// entry in KEYS[2], then move every counter settlement touches:
+///
+/// - charge the day's spent counter KEYS[3] (ARGV[3] = 1) before
+///   releasing the day reservation KEYS[4] by ARGV[6], clamped at
+///   zero inside the script;
+/// - replace the minute's reserved tokens in KEYS[5] with the usage
+///   as one net move (ARGV[7] = 1 when usage was reported);
+/// - release the in-flight slots KEYS[6] and KEYS[7] when ARGV[11]
+///   and ARGV[12] say the lease holds them, clamped at zero;
+/// - per window hold (five arguments each from ARGV[14], three keys
+///   each from KEYS[8]): mode 0 releases the hold in the bucket it was
+///   taken in, mode 1 charges ARGV charge amount to the charge key
+///   first and then releases the hold, mode 2 makes the release and
+///   charge one net move on the taken counter (tokens charged where
+///   the hold was taken), mode 3 skips the hold entirely (its bucket
+///   current at settlement cannot be placed). A hold is released only
+///   when this script's HDEL removes its listing, so a hold reaped by
+///   a concurrent check is never released twice.
+///
+/// Every key the script touches is declared in KEYS (the caller builds
+/// the explicit list from the record); no key name is built inside
+/// Lua. Returns 1 when the lease was claimed and settled, 0 when the
+/// record had already changed or gone.
+pub(crate) const SETTLE_LEASE: &str = r#"
+if redis.replicate_commands then redis.replicate_commands() end
+local function decr_clamped(key, amount)
+  if amount == 0 then return 0 end
+  if redis.call('EXISTS', key) == 0 then return 0 end
+  local v = redis.call('DECRBY', key, amount)
+  if v < 0 then
+    redis.call('SET', key, 0, 'KEEPTTL')
+    return 0
+  end
+  return v
+end
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+redis.call('DEL', KEYS[1])
+redis.call('ZREM', KEYS[2], ARGV[2])
+if tonumber(ARGV[3]) == 1 then
+  redis.call('INCRBY', KEYS[3], ARGV[4])
+  redis.call('EXPIRE', KEYS[3], ARGV[5])
+end
+decr_clamped(KEYS[4], tonumber(ARGV[6]) or 0)
+local has_usage = tonumber(ARGV[7]) == 1
+local usage = tonumber(ARGV[8]) or 0
+local reserved_tokens = tonumber(ARGV[9]) or 0
+local tok_existed = reserved_tokens > 0 and redis.call('EXISTS', KEYS[5]) == 1
+local delta = usage
+if tok_existed then delta = delta - reserved_tokens end
+if delta ~= 0 or tok_existed then
+  redis.call('INCRBY', KEYS[5], delta)
+end
+if has_usage then
+  redis.call('EXPIRE', KEYS[5], ARGV[10])
+end
+if tonumber(ARGV[11]) == 1 then decr_clamped(KEYS[6], 1) end
+if tonumber(ARGV[12]) == 1 then decr_clamped(KEYS[7], 1) end
+local num_windows = tonumber(ARGV[13]) or 0
+for i = 1, num_windows do
+  local key_base = 8 + (i - 1) * 3
+  local taken = KEYS[key_base]
+  local listed = KEYS[key_base + 1]
+  local charge_key = KEYS[key_base + 2]
+  local arg_base = 14 + (i - 1) * 5
+  local reserved = tonumber(ARGV[arg_base]) or 0
+  local charge_amount = tonumber(ARGV[arg_base + 1]) or 0
+  local taken_ttl = ARGV[arg_base + 2]
+  local charge_ttl = ARGV[arg_base + 3]
+  local mode = tonumber(ARGV[arg_base + 4]) or 0
+  if mode == 2 then
+    local existed = redis.call('EXISTS', taken) == 1
+    local removed = redis.call('HDEL', listed, ARGV[2])
+    local given_back = 0
+    if removed == 1 then given_back = reserved end
+    local net_delta = charge_amount
+    if existed then net_delta = net_delta - given_back end
+    if net_delta ~= 0 or existed then
+      redis.call('INCRBY', taken, net_delta)
+    end
+    redis.call('EXPIRE', taken, taken_ttl)
+  elseif mode == 1 then
+    redis.call('INCRBY', charge_key, charge_amount)
+    redis.call('EXPIRE', charge_key, charge_ttl)
+    local removed = redis.call('HDEL', listed, ARGV[2])
+    if removed == 1 then decr_clamped(taken, reserved) end
+  elseif mode == 0 then
+    local removed = redis.call('HDEL', listed, ARGV[2])
+    if removed == 1 then decr_clamped(taken, reserved) end
+  end
+end
+return 1
 "#;
 
 fn day_stamp(now: OffsetDateTime) -> String {
@@ -470,6 +563,20 @@ fn holds_key(counter: &str) -> String {
     format!("{counter}:held")
 }
 
+/// One window hold's settlement moves, as planned by
+/// [`RedisAdmissionBackend::settle_window_charge`] and consumed by
+/// [`RedisAdmissionBackend::run_settle_script`]: the charge key and
+/// amount, the TTLs and the mode the script applies (0 release only,
+/// 1 charge then release, 2 net tokens move, 3 skip).
+struct WindowSettlePlan {
+    charge: String,
+    reserved: u64,
+    charge_amount: i64,
+    taken_ttl: i64,
+    charge_ttl: i64,
+    mode: i64,
+}
+
 /// The Redis-backed [`AdmissionBackend`]: windows, budgets, concurrency
 /// caps and leases held in the shared store. Every lease is indexed under
 /// its release deadline; [`spawn_reaper`] is the crash bound that
@@ -502,28 +609,22 @@ impl RedisAdmissionBackend {
     /// [`AdmissionBackend::settle`] spawns it, and callers that need the
     /// write to have happened await this directly.
     ///
+    /// The claim of the lease and every counter move of its settlement
+    /// happen in one atomic script ([`SETTLE_LEASE`]): the script
+    /// deletes the record only when it still holds the record read
+    /// here, and charges and releases in the same step, so an
+    /// admission never sees a settling lease as half-released.
+    ///
     /// # Errors
     ///
     /// [`RedisStoreError::Command`] when Redis fails,
     /// [`RedisStoreError::CorruptLease`] when the stored record does not
-    /// decode. What a failure leaves behind depends on where it falls.
-    ///
-    /// Before the `DEL` takes effect no counter has moved and the record
-    /// stays. A record that decodes keeps the reservation in flight until
-    /// the reaper releases it past its deadline, with no usage and no
-    /// charge; one that does not stays until the reaper logs it, deletes
-    /// it with its index entry and moves on (releasing nothing, since a
-    /// corrupt record names nothing reliably).
-    ///
-    /// Once the `DEL` has taken effect no record is left to say what the
-    /// lease holds, so a failure before the release has finished cannot
-    /// be retried: a charge it had not made yet is dropped, and a
-    /// reservation it had not released yet stays held with nothing to
-    /// release it — a retried settle finds no record, and the reaper
-    /// drops the index entry without releasing. Only the counters' own
-    /// TTLs end what is held. A failure after the release, at the index
-    /// `ZREM`, leaves nothing held: the lease is released, and the reaper
-    /// drops the leftover index entry past the lease's deadline.
+    /// decode. Because the settlement is one script, a failure either
+    /// applied it fully or not at all: when it did not apply, the
+    /// record is still there and a retried settle works; a record that
+    /// does not decode stays until the reaper logs it, deletes it with
+    /// its index entry and moves on (releasing nothing, since a corrupt
+    /// record names nothing reliably).
     pub async fn settle_async(
         &self,
         lease: &LeaseId,
@@ -540,18 +641,8 @@ impl RedisAdmissionBackend {
             return Ok(());
         };
         let record: LeaseRecord = serde_json::from_str(&raw)?;
-        // Claim the lease by the delete count: exactly one concurrent
-        // settle of this lease gets past this line, so its counters are
-        // released once, never twice.
-        let removed: i64 = conn.del(&record_key).await?;
-        if removed == 0 {
-            return Ok(());
-        }
-        self.release_lease(&mut conn, lease.as_str(), &record, Some(settlement))
+        self.run_settle_script(&mut conn, lease.as_str(), &raw, &record, Some(settlement))
             .await?;
-        // Off the deadline index too: a settled lease is no longer a
-        // crash candidate for the reaper.
-        let _: usize = conn.zrem(self.leases_index_key(), lease.as_str()).await?;
         Ok(())
     }
 
@@ -561,161 +652,176 @@ impl RedisAdmissionBackend {
         format!("{}:leases", self.store.prefix)
     }
 
-    /// The release half of settlement: charge what was billed to today,
-    /// release the reserved USD from its day, replace the reserved tokens
-    /// with the reported usage in their minute, do the same for every
-    /// budget window, and release both in-flight slots. The reaper passes
-    /// no settlement — no usage, no charge, only what the lease holds.
-    async fn release_lease(
+    /// Plans one window hold's settlement: what is charged, the counter
+    /// it lands in and the script mode. A tokens hold charged in the
+    /// bucket it was taken in is mode 2 (one net move); any other charge
+    /// is mode 1 (charge first, then release); no charge is mode 0
+    /// (release only); a settlement whose current bucket cannot be
+    /// placed is mode 3 (skip — the hold stays until its counters
+    /// expire). Returns (charge key, charge amount, taken TTL, charge
+    /// TTL, mode).
+    fn settle_window_charge(
         &self,
-        conn: &mut ConnectionManager,
-        lease: &str,
         record: &LeaseRecord,
+        held: &LeaseWindow,
+        taken: &str,
         settlement: Option<&Settlement>,
-    ) -> Result<(), RedisStoreError> {
-        // Money: charge to today first, release from the day it was
-        // reserved on second (spend is never dropped at a midnight
-        // boundary). Spent is charged before the reservation is released
-        // so a concurrent admission — which reads `reserved` strictly
-        // before `spent` — can only over-count the exposure, never see
-        // the reservation gone while the charge is missing (see the
-        // atomicity model above).
-        if let Some(settlement) = settlement
-            && let Some(charged) = settlement.charged_usd
+        lease: &str,
+    ) -> (String, i64, i64, i64, i64) {
+        let release_only = (taken.to_owned(), 0, 0, 0, 0);
+        let Some(settlement) = settlement else {
+            return release_only;
+        };
+        let Some(bucket) = held
+            .window
+            .bucket_containing(settlement.now.unix_timestamp())
+        else {
+            tracing::warn!(
+                window = %held.window,
+                lease,
+                "admission settle: the bucket current now cannot be placed on the \
+                 calendar; the hold stays until its counters expire"
+            );
+            return (taken.to_owned(), 0, 0, 0, 3);
+        };
+        let name = held.window.to_string();
+        if held.metric == WindowMetric::Tokens
+            && let Some(used) = settlement.usage_tokens
         {
-            let today = self.spent_key(&record.caller, &day_stamp(settlement.now));
-            let _: i64 = conn.incr(&today, charged).await?;
-            let _: bool = conn.expire(&today, DAY_TTL.as_secs() as i64).await?;
-        }
-        if record.reserved_usd != 0 {
-            let key = self.reserved_key(&record.caller, &record.day);
-            if conn.exists(&key).await? {
-                let _: i64 = conn.decr(&key, record.reserved_usd).await?;
-            }
-        }
-
-        // Token window: release the estimate and charge the reported
-        // total as one net `INCRBY` into the minute the reservation was
-        // made in, so a concurrent admission never observes a dipped
-        // window between the release and the charge. The key may have
-        // expired with the minute; a nonzero net move recreates it, and
-        // charging into a gone window is how the usage lands.
-        let token_key = self.token_key(&record.caller, record.minute);
-        let key_existed = record.reserved_tokens > 0 && conn.exists(&token_key).await?;
-        let delta = settlement
-            .and_then(|settlement| settlement.usage_tokens)
-            .map_or(0, |tokens| tokens as i64)
-            - if key_existed {
-                record.reserved_tokens as i64
+            let charge = self.window_key(&record.caller, &name, &held.scope, bucket.start, "tok");
+            let mode = if bucket.start == held.bucket_start {
+                2
             } else {
-                0
+                1
             };
-        if delta != 0 || key_existed {
-            let _: i64 = conn.incr(&token_key, delta).await?;
+            let taken_ttl = if mode == 2 { window_ttl(bucket) } else { 0 };
+            return (
+                charge,
+                reserved_i64(used),
+                taken_ttl,
+                window_ttl(bucket),
+                mode,
+            );
         }
-        if settlement.is_some_and(|settlement| settlement.usage_tokens.is_some()) {
-            let _: bool = conn.expire(&token_key, MINUTE_TTL.as_secs() as i64).await?;
+        if held.metric == WindowMetric::Cost
+            && let Some(usd) = settlement.charged_usd
+        {
+            let charge = self.window_key(&record.caller, &name, &held.scope, bucket.start, "spent");
+            return (charge, usd, 0, window_ttl(bucket), 1);
         }
-
-        self.release_window_holds(conn, lease, record, settlement)
-            .await?;
-        self.release_slots(conn, record).await
+        release_only
     }
 
-    /// Every budget window's hold goes back to the bucket it was taken in,
-    /// and what a settlement says the request used is charged to the
-    /// bucket current at settlement, so nothing is dropped at a boundary.
-    /// A cost window is charged before its hold is released, as the day
-    /// budget is; a tokens window charged where its hold was taken makes
-    /// the release and the charge one net `INCRBY`, claimed by the hold's
-    /// `HDEL` reply count like every release of a hold.
-    async fn release_window_holds(
+    /// Runs the one-script settlement (or, with no settlement, the
+    /// reaper's release) for `record`: builds the full explicit key
+    /// list — the lease record and index, today's spent counter, the
+    /// day reservation, the minute's tokens, both slot keys and, per
+    /// window hold, the counter it was taken in, its listing and the
+    /// counter settlement charges — and passes every key as KEYS, so
+    /// the script touches nothing undeclared. Returns whether the
+    /// script claimed the lease; a claim lost to a concurrent settle
+    /// or reap (the script answered 0) is not an error, the winner
+    /// already moved every counter.
+    async fn run_settle_script(
         &self,
         conn: &mut ConnectionManager,
         lease: &str,
+        raw: &str,
         record: &LeaseRecord,
         settlement: Option<&Settlement>,
-    ) -> Result<(), RedisStoreError> {
+    ) -> Result<bool, RedisStoreError> {
+        let spent_today = match settlement {
+            Some(settlement) if settlement.charged_usd.is_some() => {
+                self.spent_key(&record.caller, &day_stamp(settlement.now))
+            }
+            _ => self.spent_key(&record.caller, &record.day),
+        };
+        let mut keys: Vec<String> = vec![
+            self.lease_key(&LeaseId::new(lease.to_owned())),
+            self.leases_index_key(),
+            spent_today,
+            self.reserved_key(&record.caller, &record.day),
+            self.token_key(&record.caller, record.minute),
+            self.member_slot_key(&record.member),
+            self.model_slot_key(&record.member, &record.model),
+        ];
+        let mut plans: Vec<WindowSettlePlan> = Vec::new();
         for held in &record.windows {
             let name = held.window.to_string();
-            let taken_in = self.window_key(
+            let taken = self.window_key(
                 &record.caller,
                 &name,
                 &held.scope,
                 held.bucket_start,
                 held_in(held.metric),
             );
-            // What is charged, the counter it lands in and the bucket.
-            let charge = match settlement {
-                None => None,
-                Some(settlement) => {
-                    let Some(bucket) = held
-                        .window
-                        .bucket_containing(settlement.now.unix_timestamp())
-                    else {
-                        tracing::warn!(
-                            window = %held.window,
-                            lease,
-                            "admission settle: the bucket current now cannot be placed on the \
-                             calendar; the hold stays until its counters expire"
-                        );
-                        continue;
-                    };
-                    match held.metric {
-                        WindowMetric::Tokens => settlement
-                            .usage_tokens
-                            .map(|tokens| (bucket, "tok", reserved_i64(tokens))),
-                        WindowMetric::Cost => {
-                            settlement.charged_usd.map(|usd| (bucket, "spent", usd))
-                        }
-                        WindowMetric::Requests => None,
-                    }
-                }
+            let listed = holds_key(&taken);
+            let (charge, charge_amount, taken_ttl, charge_ttl, mode) =
+                self.settle_window_charge(record, held, &taken, settlement, lease);
+            let plan = WindowSettlePlan {
+                charge,
+                reserved: held.reserved,
+                charge_amount,
+                taken_ttl,
+                charge_ttl,
+                mode,
             };
-            let listed = holds_key(&taken_in);
-            match charge {
-                // A tokens window charged where its hold was taken: one net move.
-                Some((bucket, "tok", used)) if bucket.start == held.bucket_start => {
-                    let key_existed = conn.exists(&taken_in).await?;
-                    let removed: i64 = conn.hdel(&listed, lease).await?;
-                    let given_back = if removed == 1 { held.reserved } else { 0 };
-                    let delta = used
-                        - if key_existed {
-                            reserved_i64(given_back)
-                        } else {
-                            0
-                        };
-                    if delta != 0 || key_existed {
-                        let _: i64 = conn.incr(&taken_in, delta).await?;
-                    }
-                    let _: bool = conn.expire(&taken_in, window_ttl(bucket)).await?;
-                }
-                // Charged first, so no admission sees the charge missing while
-                // the hold is already gone.
-                Some((bucket, counter, amount)) => {
-                    let key =
-                        self.window_key(&record.caller, &name, &held.scope, bucket.start, counter);
-                    let _: i64 = conn.incr(&key, amount).await?;
-                    let _: bool = conn.expire(&key, window_ttl(bucket)).await?;
-                    self.release_hold(conn, &listed, &taken_in, lease, held.reserved)
-                        .await?;
-                }
-                None => {
-                    self.release_hold(conn, &listed, &taken_in, lease, held.reserved)
-                        .await?;
-                }
-            }
+
+            keys.push(taken);
+            keys.push(listed);
+            keys.push(plan.charge.clone());
+            plans.push(plan);
         }
-        Ok(())
+
+        let charged = settlement.and_then(|settlement| settlement.charged_usd);
+        let usage = settlement.and_then(|settlement| settlement.usage_tokens);
+        let mut args: Vec<String> = vec![
+            raw.to_owned(),
+            lease.to_owned(),
+            i64::from(charged.is_some()).to_string(),
+            charged.unwrap_or(0).to_string(),
+            DAY_TTL.as_secs().to_string(),
+            record.reserved_usd.to_string(),
+            i64::from(usage.is_some()).to_string(),
+            usage.map_or(0, reserved_i64).to_string(),
+            reserved_i64(record.reserved_tokens).to_string(),
+            MINUTE_TTL.as_secs().to_string(),
+            i64::from(record.holds_member_slot).to_string(),
+            i64::from(record.holds_model_slot).to_string(),
+            plans.len().to_string(),
+        ];
+        for plan in &plans {
+            args.push(reserved_i64(plan.reserved).to_string());
+            args.push(plan.charge_amount.to_string());
+            args.push(plan.taken_ttl.to_string());
+            args.push(plan.charge_ttl.to_string());
+            args.push(plan.mode.to_string());
+        }
+        let mut command = redis::cmd("EVAL");
+        command.arg(SETTLE_LEASE).arg(keys.len());
+        for key in &keys {
+            command.arg(key);
+        }
+        for arg in &args {
+            command.arg(arg);
+        }
+        let claimed: i64 = command.query_async(conn).await?;
+        if claimed == 0 {
+            tracing::debug!(
+                lease,
+                "admission settle lost the claim to a concurrent settle or reap; the winner moved every counter"
+            );
+        }
+        Ok(claimed != 0)
     }
 
     /// Releases every lease whose deadline has passed: the reservation a
     /// replica that died before settling still holds — its reserved tokens
     /// in their minute, its reserved USD in its day, its budget windows'
     /// holds, and both in-flight slots — with no usage and no charge.
-    /// Exactly one reaper wins each lease: the record is claimed by the
-    /// `DEL` reply count, the same claim settlement uses, so several
-    /// replicas reaping concurrently release each lease once. Returns the
+    /// Exactly one reaper wins each lease: the one-script settlement
+    /// with no settlement claims the record, so several replicas
+    /// reaping concurrently release each lease once. Returns the
     /// number of leases released.
     ///
     /// A lease record that does not decode is logged at error level, its
@@ -731,9 +837,8 @@ impl RedisAdmissionBackend {
     /// # Errors
     ///
     /// [`RedisStoreError`] when Redis fails. The pass stops at the first
-    /// failure. A failure after a lease's `DEL` has taken effect leaves
-    /// what the release had not released held, with no record left — the
-    /// same as a [`Self::settle_async`] that fails there.
+    /// failure; the one-script release either applied fully or not at
+    /// all, so a failed lease keeps its record for a later pass.
     pub async fn reap_expired(&self, now: OffsetDateTime) -> Result<u64, RedisStoreError> {
         let index_key = self.leases_index_key();
         let mut conn = self.store.conn.clone();
@@ -777,15 +882,15 @@ impl RedisAdmissionBackend {
                     continue;
                 }
             };
-            // Claim the lease by the delete count, exactly like
-            // settlement: a concurrent settle or a second reaper that
-            // loses this race releases nothing.
-            let removed: i64 = conn.del(&record_key).await?;
-            if removed == 0 {
+            // Claim and release in the one settlement script, exactly
+            // like settlement: a concurrent settle or a second reaper
+            // that loses this race releases nothing.
+            let claimed = self
+                .run_settle_script(&mut conn, &id, &raw, &record, None)
+                .await?;
+            if !claimed {
                 continue;
             }
-            self.release_lease(&mut conn, &id, &record, None).await?;
-            let _: usize = conn.zrem(&index_key, &id).await?;
             reaped = reaped.saturating_add(1);
             tracing::warn!(
                 lease = %id,
@@ -1608,10 +1713,9 @@ impl AdmissionBackend for RedisAdmissionBackend {
                         tracing::warn!(
                             %error,
                             lease = lease.as_str(),
-                            "admission settlement write failed; the reaper releases the \
-                             reservation past its deadline only if a decodable lease record \
-                             remains; once the record is deleted nothing finishes the release, \
-                             and what it had not released stays held"
+                            "admission settlement write failed; the one-script settlement \
+                             applied fully or not at all, and the reaper releases the \
+                             reservation past its deadline if it did not apply"
                         );
                     }
                 });
@@ -1743,8 +1847,8 @@ pub fn replica_admission_over_config(
 
 /// The lease crash bound: a timer that runs on every replica, releasing
 /// the reservation, budget share and slots of every lease whose deadline
-/// has passed (its replica died before settling). The `DEL` claim inside
-/// [`RedisAdmissionBackend::reap_expired`] makes the release happen
+/// has passed (its replica died before settling). The settlement
+/// script's claim inside [`RedisAdmissionBackend::reap_expired`] makes the release happen
 /// exactly once across all the reapers; dropping the handle leaves the
 /// task running.
 pub fn spawn_reaper(store: RedisStore) -> tokio::task::JoinHandle<()> {
