@@ -1454,9 +1454,7 @@ path = \"{}\"
         let bus = std::sync::Arc::clone(state.event_bus());
         bus.emit(&event);
         let closer = std::sync::Arc::clone(&bus);
-        tokio::task::spawn_blocking(move || llm_proxy_storage::EventBus::close(&*closer))
-            .await
-            .expect("close");
+        closer.close_async().await;
 
         let db = std::fs::read(&db_path).expect("database file exists after close");
         assert!(
@@ -1556,9 +1554,7 @@ path = \"{}\"
             llm_proxy_storage::EventBus::emit(&bus, &received);
             llm_proxy_storage::EventBus::emit(&bus, &completed);
         }
-        tokio::task::spawn_blocking(move || llm_proxy_storage::EventBus::close(&bus))
-            .await
-            .expect("flush the seed ledger");
+        bus.close_async().await;
     }
 
     #[tokio::test]
@@ -1622,9 +1618,7 @@ usd_per_day = "1.00"
              paid request): {captured}"
         );
         let closer = std::sync::Arc::clone(state.event_bus());
-        tokio::task::spawn_blocking(move || llm_proxy_storage::EventBus::close(&*closer))
-            .await
-            .expect("close the state's ledger");
+        closer.close_async().await;
     }
 
     /// 05-4: a failed request the provider billed is spend too. A ledger
@@ -1692,9 +1686,7 @@ usd_per_day = "1.00"
             }),
         );
         bus.emit(&ProxyEvent::ResponseFailed(failed));
-        tokio::task::spawn_blocking(move || bus.close())
-            .await
-            .expect("close the seed ledger");
+        bus.close_async().await;
 
         // A 1 USD day budget, already spent in full by the failed row. The
         // tiny assumed output and per-token prices keep this request's own
@@ -1729,9 +1721,7 @@ usd_per_day = "1.00"
         assert_eq!(error.status_code(), 402);
 
         let closer = std::sync::Arc::clone(state.event_bus());
-        tokio::task::spawn_blocking(move || llm_proxy_storage::EventBus::close(&*closer))
-            .await
-            .expect("close the state's ledger");
+        closer.close_async().await;
     }
 
     fn write_provider_file(dir: &std::path::Path, egress: Option<&str>) {
@@ -2133,11 +2123,7 @@ verifier = "{phc}"
                 cost: None,
             }));
         }
-        // The writer flushes on its own task, so the close waits off the
-        // test's thread.
-        tokio::task::spawn_blocking(move || bus.close())
-            .await
-            .expect("close task");
+        bus.close_async().await;
         (ledger_dir, ledger)
     }
 

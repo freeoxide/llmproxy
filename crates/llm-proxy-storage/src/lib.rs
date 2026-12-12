@@ -260,13 +260,27 @@ pub enum AttemptOutcome {
 /// In-process event sink.
 pub trait EventBus: Send + Sync + std::fmt::Debug {
     /// Emit one event. Must not block the calling task; backends do IO on a
-    /// dedicated writer task.
+    /// dedicated writer.
     fn emit(&self, event: &ProxyEvent);
 
     /// Signal that no further events will be emitted and flush anything
     /// queued; called once at process shutdown. Implementations must stay
-    /// bounded and may block briefly; wrap in `spawn_blocking` from async code.
+    /// bounded and may block briefly. The synchronous `close` is safe to
+    /// call from any thread for the built-in sinks (the SQLite writer
+    /// runs on its own thread), but async code should prefer
+    /// [`EventBus::close_async`], which parks no thread.
     fn close(&self) {}
+
+    /// The async form of [`EventBus::close`]: flush anything queued and
+    /// wait for the flush without blocking the calling thread. The
+    /// default delegates to the synchronous `close`; backends with a
+    /// real drain override it. A boxed future (rather than an
+    /// `async fn`) keeps this trait dyn-compatible.
+    fn close_async<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move { self.close() })
+    }
 }
 
 /// Default no-op sink.
