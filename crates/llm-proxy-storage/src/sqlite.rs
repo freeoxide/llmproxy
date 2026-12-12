@@ -591,37 +591,114 @@ fn run_op(conn: &mut Connection, op: WriterOp) -> Result<u64, StorageError> {
     }
 }
 
+/// Test seam for the writer-panic tests: when armed for a ledger
+/// path, writer operations on that path panic inside the caught
+/// region exactly like a real `run_op` panic, and (when so armed) the
+/// reopen after the panic fails so the writer stops. Armed per path
+/// (several tests may arm at once, in parallel) so tests on other
+/// ledgers never see it and one test disarming cannot clear another
+/// test's arm.
+#[cfg(test)]
+static TEST_WRITER_FAILURES: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn arm_test_writer_failure(path: &Path, fail_reopen: bool) {
+    let mut armed = TEST_WRITER_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    armed.retain(|(armed_path, _)| armed_path.as_path() != path);
+    armed.push((path.to_path_buf(), fail_reopen));
+}
+
+#[cfg(test)]
+fn disarm_test_writer_failure(path: &Path) {
+    TEST_WRITER_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(armed_path, _)| armed_path.as_path() != path);
+}
+
+#[cfg(test)]
+fn test_writer_must_panic(path: &Path) -> bool {
+    TEST_WRITER_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|(armed_path, _)| armed_path.as_path() == path)
+}
+
+#[cfg(not(test))]
+fn maybe_inject_writer_panic(_path: &Path) {}
+
+#[cfg(test)]
+fn maybe_inject_writer_panic(path: &Path) {
+    if test_writer_must_panic(path) {
+        panic!("injected writer panic (test seam)");
+    }
+}
+
+#[cfg(not(test))]
+fn test_reopen_must_fail(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(test)]
+fn test_reopen_must_fail(path: &Path) -> bool {
+    TEST_WRITER_FAILURES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|(armed_path, fail_reopen)| armed_path.as_path() == path && *fail_reopen)
+}
 /// Runs one writer operation on the writer thread's connection. A panic
 /// in the operation abandons that connection and reopens the ledger, the
 /// same recovery the previous spawn_blocking writer had when its task
-/// panicked.
+/// panicked. The reopened connection comes back with an `Err` (never a
+/// fake success) so the caller counts the batch the panic held as
+/// dropped; a reopen that fails returns `None` and the caller likewise
+/// counts what it held before the writer stops.
 fn exec_on_conn(
     path: &Path,
     mut conn: Connection,
     op: WriterOp,
 ) -> Option<(Connection, Result<u64, StorageError>)> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_op(&mut conn, op))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        maybe_inject_writer_panic(path);
+        run_op(&mut conn, op)
+    })) {
         Ok(result) => Some((conn, result)),
         Err(_panic) => {
             tracing::error!(
                 path = %path.display(),
                 "usage-ledger writer panicked; reopening the database"
             );
-            match open_connection(path) {
-                Ok(conn) => Some((conn, Ok(0))),
-                Err(error) => {
-                    tracing::error!(
-                        error = %error,
-                        path = %path.display(),
-                        "failed to reopen usage ledger; writer stopping"
-                    );
-                    None
+            if test_reopen_must_fail(path) {
+                tracing::error!(
+                    path = %path.display(),
+                    "reopening the usage ledger failed (test seam); writer stopping"
+                );
+                None
+            } else {
+                match open_connection(path) {
+                    Ok(conn) => Some((
+                        conn,
+                        Err(StorageError::Task(
+                            "usage-ledger writer panicked; the batch it held was lost".to_owned(),
+                        )),
+                    )),
+                    Err(error) => {
+                        tracing::error!(
+                            error = %error,
+                            path = %path.display(),
+                            "failed to reopen usage ledger; writer stopping"
+                        );
+                        None
+                    }
                 }
             }
         }
     }
 }
-
 type DoneFlag = Arc<(Mutex<bool>, Condvar, Arc<tokio::sync::Notify>)>;
 
 fn new_done_flag() -> DoneFlag {
@@ -650,6 +727,12 @@ struct WriterState {
     done: DoneFlag,
 }
 
+/// Adds `events` to the dropped counter and returns the new total.
+fn count_dropped(dropped: &AtomicU64, events: usize) -> u64 {
+    let count = u64::try_from(events).unwrap_or(u64::MAX);
+    dropped.fetch_add(count, Ordering::Relaxed) + count
+}
+
 /// Writes one batch on the writer thread's connection, counting a failed
 /// batch as dropped. Returns the connection for the next operation, or
 /// nothing when the ledger could not be reopened (the writer stops).
@@ -664,10 +747,7 @@ fn write_batch(
     match exec_on_conn(path, conn, WriterOp::Write { events: batch }) {
         Some((conn, Ok(_))) => Some(conn),
         Some((conn, Err(error))) => {
-            let lost = dropped.fetch_add(
-                u64::try_from(batch_len).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            ) + u64::try_from(batch_len).unwrap_or(u64::MAX);
+            let lost = count_dropped(dropped, batch_len);
             tracing::error!(
                 error = %error,
                 events = batch_len,
@@ -676,7 +756,15 @@ fn write_batch(
             );
             Some(conn)
         }
-        None => None,
+        None => {
+            let lost = count_dropped(dropped, batch_len);
+            tracing::error!(
+                events = batch_len,
+                dropped_total = lost,
+                "{failure}; the writer stopped"
+            );
+            None
+        }
     }
 }
 
@@ -758,6 +846,12 @@ fn writer_task(
                 batch.push(first);
                 fill_batch(rx, &mut batch);
                 let Some(conn) = conn_slot.take() else {
+                    let lost = count_dropped(&dropped, batch.len());
+                    tracing::error!(
+                        events = batch.len(),
+                        dropped_total = lost,
+                        "usage-ledger writer lost its connection; batch events lost"
+                    );
                     break 'main;
                 };
                 match write_batch(
@@ -794,6 +888,22 @@ fn writer_task(
         }
     }
 
+    // Anything still queued when the writer stops without a usable
+    // connection (a reopen failure above) never reached the ledger:
+    // count it as dropped instead of letting the receiver drop it
+    // silently when this thread returns.
+    let mut stranded = 0_usize;
+    while rx.try_recv().is_ok() {
+        stranded += 1;
+    }
+    if stranded > 0 {
+        let lost = count_dropped(&dropped, stranded);
+        tracing::error!(
+            events = stranded,
+            dropped_total = lost,
+            "usage-ledger writer stopped with events still queued; queued events lost"
+        );
+    }
     signal_done(&done);
 }
 
@@ -2635,5 +2745,84 @@ CREATE TABLE IF NOT EXISTS requests (
             "fresh trickle rows survive the retention pass"
         );
         assert_eq!(bus.dropped_events(), 0);
+    }
+
+    /// A writer panic counts the batch it held as dropped (never as a
+    /// fake successful zero-row write), and the writer recovers on the
+    /// reopened connection: later events persist and the drop total
+    /// stays exact.
+    #[tokio::test]
+    async fn a_panicked_batch_counts_as_dropped_and_the_writer_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(&db, unbounded()).expect("open ledger");
+        arm_test_writer_failure(&db, false);
+        for i in 0..3 {
+            bus.emit(&received_event(&format!("panic-{i}"), "laptop"));
+        }
+        wait_until("the panicked batch is counted dropped", || {
+            bus.dropped_events() == 3
+        })
+        .await;
+        disarm_test_writer_failure(&db);
+        for i in 0..2 {
+            bus.emit(&received_event(&format!("after-panic-{i}"), "laptop"));
+        }
+        bus.close_async().await;
+        let conn = reader(&db);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id LIKE 'panic-%'",
+            ),
+            0,
+            "the panicked batch never landed"
+        );
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id LIKE 'after-panic-%'",
+            ),
+            2,
+            "the recovered writer persisted later events"
+        );
+        assert_eq!(bus.dropped_events(), 3);
+    }
+
+    /// When the writer dies (a panic whose reopen must fail), the batch
+    /// it held counts as dropped and so does everything emitted to the
+    /// dead writer afterwards: nothing vanishes from the accounting
+    /// silently, and `close()` returns on the already-signalled done
+    /// flag instead of waiting out the drain timeout.
+    #[tokio::test]
+    async fn queued_events_count_as_dropped_when_the_writer_dies() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("usage.db");
+        let bus = SqliteEventBus::open(&db, unbounded()).expect("open ledger");
+        arm_test_writer_failure(&db, true);
+        bus.emit(&received_event("dead-0", "laptop"));
+        wait_until("the panicked batch is counted dropped", || {
+            bus.dropped_events() == 1
+        })
+        .await;
+        for i in 1..=4 {
+            bus.emit(&received_event(&format!("dead-{i}"), "laptop"));
+        }
+        wait_until("events queued on the dead writer are counted", || {
+            bus.dropped_events() == 5
+        })
+        .await;
+        disarm_test_writer_failure(&db);
+        bus.close();
+        assert_eq!(bus.dropped_events(), 5);
+        let conn = reader(&db);
+        assert_eq!(
+            scalar(
+                &conn,
+                "SELECT COUNT(*) FROM requests WHERE request_id LIKE 'dead-%'",
+            ),
+            0,
+            "nothing reached the ledger through the dead writer"
+        );
     }
 }
