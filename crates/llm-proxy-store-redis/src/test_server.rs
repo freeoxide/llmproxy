@@ -57,6 +57,8 @@ struct Db {
     drops: Mutex<Vec<Dropped>>,
     /// Pauses a test armed to interleave deterministically.
     pauses: Mutex<Vec<ArmedPause>>,
+    /// Whether CLUSTER INFO reports cluster mode.
+    cluster_enabled: Mutex<bool>,
 }
 
 /// A one-shot pause armed with [`TestRedis::pause_next`]: when the
@@ -226,6 +228,16 @@ impl TestRedis {
             triggered: Arc::new(Mutex::new(triggered)),
             release,
         }
+    }
+
+    /// Report cluster mode from CLUSTER INFO (or not), for the
+    /// connect-time hash-tag refusal tests.
+    pub fn set_cluster_enabled(&self, enabled: bool) {
+        *self
+            .db
+            .cluster_enabled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = enabled;
     }
 
     /// Number of entries in a stream (XLEN equivalent).
@@ -1027,7 +1039,7 @@ fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     if script == crate::INCR_AND_EXPIRE && numkeys == "1" {
         return handle_eval_incr_and_expire(db, rest);
     }
-    if script == crate::ADMIT_BUDGET_WINDOW && numkeys == "3" {
+    if script == crate::ADMIT_BUDGET_WINDOW {
         return handle_eval_admit_budget_window(db, rest);
     }
     if script == crate::SETTLE_LEASE {
@@ -1105,105 +1117,77 @@ fn handle_eval_incr_and_expire(db: &Arc<Db>, rest: &[String]) -> String {
     integer(next)
 }
 
-/// Reaps the dead holds listed in `holds` for the budget-window script,
-/// natively: a lease whose record key (lease_prefix .. field) does not
-/// exist holds nothing, so its amount leaves an existing counter and its
-/// listing is removed.
-fn reap_dead_budget_holds(db: &Arc<Db>, counter: &str, holds: &str, lease_prefix: &str) {
-    // The dead holds, as listed when the script starts.
-    let listed: Vec<(String, String)> = {
-        let map = db
-            .hashes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.get(holds)
-            .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
-            .map_or_else(Vec::new, |(fields, _)| fields.clone())
-    };
-    for (field, held_raw) in &listed {
-        let lease_key = format!("{lease_prefix}{field}");
-        let alive = {
-            let map = db
-                .strings
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            live(&map, &lease_key).is_some()
-        };
-        if alive {
+fn hash_get_value(db: &Arc<Db>, holds: &str, field: &str) -> String {
+    let map = db
+        .hashes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.get(holds)
+        .filter(|(_, expiry)| expiry.is_none_or(|at| now_ms() < at))
+        .and_then(|(fields, _)| fields.iter().find(|(name, _)| name == field))
+        .map_or_else(|| "0".to_owned(), |(_, value)| value.clone())
+}
+
+/// Reaps the dead candidate holds for the budget-window script,
+/// natively: a candidate whose declared lease key does not exist is
+/// dead, and its freshly read amount leaves the counter clamped at
+/// zero only when this reap's HDEL claims the listing.
+fn reap_dead_budget_holds(
+    db: &Arc<Db>,
+    counter: &str,
+    holds: &str,
+    candidates: &[(String, String)],
+) {
+    for (field, lease_key) in candidates {
+        if live_string_value(db, lease_key).is_some() {
             continue;
         }
-        let held: i64 = held_raw.parse().unwrap_or(0);
-        if held != 0 {
-            let mut map = db
-                .strings
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(value) = live(&map, counter) {
-                let current = value.parse::<i64>().unwrap_or(0);
-                let expiry = map.get(counter).and_then(|(_, at)| *at);
-                map.insert(
-                    counter.to_owned(),
-                    (current.saturating_sub(held).max(0).to_string(), expiry),
-                );
-            }
-        }
-        let mut map = db
-            .hashes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = map.get_mut(holds) {
-            entry.0.retain(|(name, _)| name != field);
-            if entry.0.is_empty() {
-                map.remove(holds);
-            }
+        let held: i64 = hash_get_value(db, holds, field).parse().unwrap_or(0);
+        if hash_del_count(db, holds, field) == 1 && held != 0 {
+            let _ = decr_clamped_string_value(db, counter, held);
         }
     }
 }
 
 /// The budget-window script, natively, mirroring the Lua exactly:
-/// reap dead holds listed in the holds hash (a lease is dead when its
-/// record key does not exist; only an existing counter is decremented),
-/// refuse without taking or listing anything when the amount would
-/// take the counter past the cap (with spent added for a cost window),
-/// else increment the counter, expire it, list the hold and expire the
-/// listing. Answers the three integers the Lua returns.
+/// reap the candidate dead holds passed as declared lease keys (only
+/// an existing counter is decremented, clamped at zero, and only when
+/// the HDEL claims the listing), refuse without taking or listing
+/// anything when the amount would take the counter past the cap (with
+/// spent added for a cost window), else increment the counter, expire
+/// it, list the hold and expire the listing. Answers the three
+/// integers the Lua returns.
 fn handle_eval_admit_budget_window(db: &Arc<Db>, rest: &[String]) -> String {
-    let (
-        Some(counter),
-        Some(holds),
-        Some(spent_key),
-        Some(amount),
-        Some(max),
-        Some(window_ttl),
-        Some(holds_ttl),
-        Some(lease),
-        Some(lease_prefix),
-        Some(is_cost),
-    ) = (
-        rest.get(2),
-        rest.get(3),
-        rest.get(4),
-        rest.get(5),
-        rest.get(6),
-        rest.get(7),
-        rest.get(8),
-        rest.get(9),
-        rest.get(10),
-        rest.get(11),
-    )
-    else {
-        return error("EVAL needs three keys and seven arguments");
+    let Some(numkeys) = rest.get(1).and_then(|value| value.parse::<usize>().ok()) else {
+        return error("EVAL arguments are not numbers");
     };
-    let (Ok(amount), Ok(max), Ok(window_ttl), Ok(holds_ttl)) = (
-        amount.parse::<i64>(),
-        max.parse::<i64>(),
-        window_ttl.parse::<u64>(),
-        holds_ttl.parse::<u64>(),
+    let Some(keys) = rest.get(2..2usize.saturating_add(numkeys)) else {
+        return error("EVAL needs its declared keys");
+    };
+    let argv = rest.get(2usize.saturating_add(numkeys)..).unwrap_or(&[]);
+    let (Some(counter), Some(holds), Some(spent_key)) = (keys.first(), keys.get(1), keys.get(2))
+    else {
+        return error("EVAL needs three keys");
+    };
+    let (Some(amount), Some(max), Some(window_ttl), Some(holds_ttl)) = (
+        argv.first().and_then(|value| value.parse::<i64>().ok()),
+        argv.get(1).and_then(|value| value.parse::<i64>().ok()),
+        argv.get(2).and_then(|value| value.parse::<u64>().ok()),
+        argv.get(3).and_then(|value| value.parse::<u64>().ok()),
     ) else {
         return error("EVAL arguments are not numbers");
     };
-    let is_cost = is_cost == "1";
-    reap_dead_budget_holds(db, counter, holds, lease_prefix);
+    let is_cost = arg_i64(argv, 5) == 1;
+    let lease = argv.get(4).map(String::as_str).unwrap_or_default();
+    let num_candidates = usize::try_from(arg_i64(argv, 6).max(0)).unwrap_or(0);
+    let candidates: Vec<(String, String)> = (0..num_candidates)
+        .filter_map(|index| {
+            let field = argv.get(7usize.saturating_add(index))?;
+            let lease_key = keys.get(3usize.saturating_add(index))?;
+            Some((field.clone(), lease_key.clone()))
+        })
+        .collect();
+    reap_dead_budget_holds(db, counter, holds, &candidates);
     let (current, spent) = {
         let map = db
             .strings
@@ -1263,6 +1247,7 @@ fn handle_eval_admit_budget_window(db: &Arc<Db>, rest: &[String]) -> String {
         integer(spent)
     )
 }
+
 fn score_bound(raw: &str) -> Option<f64> {
     match raw.to_ascii_lowercase().as_str() {
         "-inf" | "-infinity" => Some(f64::NEG_INFINITY),
@@ -1380,6 +1365,53 @@ fn handle(args: &[String], db: &Arc<Db>) -> String {
     let rest = args.get(1..).unwrap_or(&[]);
     let reply = match command.as_str() {
         "PING" => simple("PONG"),
+        // As on a real Redis 7: CLUSTER INFO carries no
+        // cluster_enabled line and errors when cluster mode is off;
+        // the cluster_enabled flag lives in INFO's cluster section.
+        "CLUSTER" => match rest.first().map(String::as_str) {
+            Some("INFO") => {
+                let enabled = *db
+                    .cluster_enabled
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if enabled {
+                    bulk(Some(
+                        "cluster_state:ok\r\ncluster_slots_assigned:16384\r\ncluster_slots_ok:16384\r\n",
+                    ))
+                } else {
+                    error("This instance has cluster support disabled")
+                }
+            }
+            _ => error("unknown CLUSTER subcommand"),
+        },
+        "INFO" => {
+            let enabled = *db
+                .cluster_enabled
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let section = rest
+                .first()
+                .map_or("", |name| name.as_str())
+                .to_ascii_lowercase();
+            let mode = if enabled { "cluster" } else { "standalone" };
+            let payload = match section.as_str() {
+                "" | "all" | "cluster" | "server" => {
+                    let mut text = String::new();
+                    if section != "cluster" {
+                        text.push_str(&format!("# Server\r\nredis_mode:{mode}\r\n"));
+                    }
+                    if section != "server" {
+                        text.push_str(&format!(
+                            "# Cluster\r\ncluster_enabled:{}\r\n",
+                            u8::from(enabled)
+                        ));
+                    }
+                    text
+                }
+                _ => String::new(),
+            };
+            bulk(Some(&payload))
+        }
         "AUTH" | "SELECT" | "CLIENT" | "COMMAND" => simple("OK"),
         "HELLO" => error("unknown command 'HELLO'"),
         "GET" => handle_get(db, rest),

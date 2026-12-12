@@ -2830,7 +2830,12 @@ async fn a_budget_window_check_is_one_script_and_reaps_dead_holds_without_leakin
             1,
             "the budget window check is one EVAL round trip, got {log:?}"
         );
-        for separate in ["HGETALL", "HSET", "EXISTS", "INCR", "INCRBY", "EXPIRE"] {
+        // The one HGETALL is the caller's read of the listed holds,
+        // whose lease keys the script declares; every mutation is
+        // inside the EVAL.
+        for separate in [
+            "HSET", "HDEL", "EXISTS", "INCR", "INCRBY", "EXPIRE", "DECRBY",
+        ] {
             assert!(
                 !log.iter().any(|name| name == separate),
                 "the check must not issue a separate {separate} command, got {log:?}"
@@ -3713,5 +3718,93 @@ async fn reading_an_expired_cooldown_deletes_no_fresh_one() {
     assert!(
         server.get("cd-race:cd:p:m").is_some(),
         "the fresh cooldown key was not deleted by the expired read"
+    );
+}
+
+/// R7: on a cluster-mode server, connect refuses a prefix with no hash
+/// tag (its keys would scatter across slots and multi-key scripts
+/// would CROSSSLOT) and names the remedy; a tagged prefix connects.
+#[tokio::test]
+async fn cluster_mode_refuses_an_untagged_prefix_and_accepts_a_tagged_one() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    server.set_cluster_enabled(true);
+
+    let refused = RedisStore::connect(&server.url(), "untagged").await;
+    match refused {
+        Err(llm_proxy_store_redis::RedisStoreError::ClusterNeedsHashTag { .. }) => {}
+        Err(other) => panic!("the cluster refusal is its own error, got {other:?}"),
+        Ok(_) => panic!("an untagged prefix must be refused on a cluster"),
+    }
+    let message = RedisStore::connect(&server.url(), "untagged")
+        .await
+        .expect_err("refused again for the message")
+        .to_string();
+    assert!(
+        message.contains("{llm-proxy}"),
+        "the refusal names the hash-tag remedy: {message}"
+    );
+
+    let tagged = RedisStore::connect(&server.url(), "{llm-proxy}")
+        .await
+        .expect("a hash-tagged prefix connects on a cluster");
+    let cooldowns = RedisCooldowns::new(tagged);
+    let now = OffsetDateTime::now_utc();
+    cooldowns
+        .cooldown_provider(
+            "m",
+            now + Duration::from_secs(30),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    assert!(
+        !cooldowns.provider_available("m", now).await,
+        "the tagged deployment's keys work under the one slot"
+    );
+    assert!(
+        server.get("{llm-proxy}:cd:p:m").is_some(),
+        "keys carry the hash tag"
+    );
+}
+
+/// R7: a non-numeric value already stored under a cooldown key reads
+/// as absent to the set-if-greater script, so a fresh cooldown is
+/// written over it instead of the script erroring on tonumber.
+#[tokio::test]
+async fn a_cooldown_write_over_a_non_numeric_stored_value_lands() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let cooldowns = RedisCooldowns::new(store);
+    let now = OffsetDateTime::now_utc();
+
+    let client = redis::Client::open(server.url()).expect("client");
+    let mut raw = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("raw connection");
+    let _: () = raw
+        .set("test:cd:p:member", "not-a-number")
+        .await
+        .expect("seed a non-numeric stored reset");
+
+    cooldowns
+        .cooldown_provider(
+            "member",
+            now + Duration::from_secs(30),
+            CooldownReason::RateLimited,
+        )
+        .await;
+
+    assert!(
+        !cooldowns.provider_available("member", now).await,
+        "the write landed over the non-numeric value"
+    );
+    assert_eq!(
+        server
+            .get("test:cd:p:member")
+            .map(|value| value.parse::<i64>().is_ok()),
+        Some(true),
+        "the stored reset is numeric again"
     );
 }

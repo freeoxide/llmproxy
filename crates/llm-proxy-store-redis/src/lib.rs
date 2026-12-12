@@ -66,6 +66,12 @@
 //!
 //! Money moves as integer micro-USD (`INCRBY`), never a float, matching
 //! the engine's money rule.
+//!
+//! On a Redis Cluster every key of one deployment shares one slot by
+//! design: [`RedisStore::connect`] refuses cluster mode unless the
+//! prefix contains a hash tag (for example `"{llm-proxy}"`), and every
+//! script declares each key it touches, so a tagged deployment's
+//! multi-key scripts never CROSSSLOT.
 
 #![deny(missing_docs)]
 
@@ -112,6 +118,18 @@ pub enum RedisStoreError {
     /// A command against Redis failed.
     #[error("Redis command failed: {0}")]
     Command(#[from] redis::RedisError),
+    /// Redis is in cluster mode but the configured key prefix has no
+    /// hash tag, so this deployment's keys would hash to different
+    /// slots and its multi-key scripts would fail CROSSSLOT.
+    #[error(
+        "Redis at {url} runs in cluster mode, which requires a key prefix containing a hash tag (for example \"{{llm-proxy}}\") so every key of one deployment shares one slot; got prefix {prefix:?}"
+    )]
+    ClusterNeedsHashTag {
+        /// The URL that reported cluster mode.
+        url: String,
+        /// The untagged prefix that was refused.
+        prefix: String,
+    },
     /// A stored lease record could not be decoded.
     #[error("stored admission lease is corrupt: {0}")]
     CorruptLease(#[from] serde_json::Error),
@@ -131,27 +149,58 @@ impl RedisStore {
     /// replica must use the same `prefix` to share state; different
     /// prefixes are independent deployments.
     ///
+    /// On a Redis Cluster (`INFO cluster` reports
+    /// `cluster_enabled:1` — `CLUSTER INFO` itself carries no such
+    /// line on Redis 7) every key of one deployment must hash to
+    /// the one slot its multi-key scripts run in, by design: the
+    /// prefix must contain a hash tag — a non-empty `{...}` — such as
+    /// `"{llm-proxy}"`, and connect refuses an untagged prefix there.
+    /// A single-node server accepts any prefix.
+    ///
     /// # Errors
     ///
-    /// [`RedisStoreError`] when the URL is invalid or the connection
-    /// cannot be established.
+    /// [`RedisStoreError`] when the URL is invalid, the connection
+    /// cannot be established, or the server is a cluster and the
+    /// prefix carries no hash tag ([`RedisStoreError::ClusterNeedsHashTag`],
+    /// which names the remedy).
     pub async fn connect(url: &str, prefix: &str) -> Result<Self, RedisStoreError> {
         let client = redis::Client::open(url)
             .map_err(|error| RedisStoreError::InvalidUrl(format!("{url}: {error}")))?;
-        let conn = client
+        let mut conn = client
             .get_connection_manager()
             .await
             .map_err(RedisStoreError::Connect)?;
+        let prefix = if prefix.is_empty() {
+            "llm-proxy"
+        } else {
+            prefix
+        };
+        let info: String = redis::cmd("INFO")
+            .arg("cluster")
+            .query_async(&mut conn)
+            .await
+            .map_err(RedisStoreError::Connect)?;
+        if info.contains("cluster_enabled:1") && !has_hash_tag(prefix) {
+            return Err(RedisStoreError::ClusterNeedsHashTag {
+                url: url.to_owned(),
+                prefix: prefix.to_owned(),
+            });
+        }
         Ok(Self {
             conn,
-            prefix: if prefix.is_empty() {
-                "llm-proxy".to_owned()
-            } else {
-                prefix.to_owned()
-            }
-            .into(),
+            prefix: prefix.to_owned().into(),
         })
     }
+}
+
+/// Whether `prefix` contains a Redis hash tag: a `{` with a non-empty
+/// tag running to the next `}`. Keys built on such a prefix all hash
+/// to the tag's slot.
+fn has_hash_tag(prefix: &str) -> bool {
+    prefix
+        .split_once('{')
+        .map(|(_, after_open)| after_open)
+        .is_some_and(|after_open| matches!(after_open.find('}'), Some(close) if close > 0))
 }
 
 /// The persisted form of one reservation: everything settlement and the
@@ -372,32 +421,37 @@ return v
 "#;
 
 /// One budget window's check and hold as one atomic script (plan 04,
-/// L7): reap the holds of dead leases listed in KEYS[2] (a listed lease
-/// is dead when its record key does not exist — settlement claims the
-/// record and releases the hold in one script, so a missing record
-/// means the lease is truly dead, never half-settled), refuse when
-/// admitting ARGV[1] would take KEYS[1] past ARGV[2] — counting the
-/// spent counter in KEYS[3] for a cost window (ARGV[7] = 1) — and
-/// otherwise increment KEYS[1], expire it for ARGV[3] seconds, list the
-/// hold in KEYS[2] and expire that for ARGV[4] seconds. Returns
-/// `{admitted, counter, spent}`: on a refusal the counter is what stood
-/// there after the reap and nothing was taken or listed, so no rollback
-/// follows. Amounts are integers far below 2^53, exact as Lua numbers.
+/// L7): reap the holds of the candidate dead leases passed as KEYS[4..]
+/// (a candidate is dead when its lease record key does not exist —
+/// settlement claims the record and releases the hold in one script,
+/// so a missing record means the lease is truly dead, never
+/// half-settled; candidates are the leases listed in KEYS[2] when the
+/// caller read it, each passed as its own declared key, no key name
+/// built inside Lua), refuse when admitting ARGV[1] would take KEYS[1]
+/// past ARGV[2] — counting the spent counter in KEYS[3] for a cost
+/// window (ARGV[6] = 1) — and otherwise increment KEYS[1], expire it
+/// for ARGV[3] seconds, list the hold in KEYS[2] and expire that for
+/// ARGV[4] seconds. Returns `{admitted, counter, spent}`: on a refusal
+/// the counter is what stood there after the reap and nothing was
+/// taken or listed, so no rollback follows. Amounts are integers far
+/// below 2^53, exact as Lua numbers.
 pub(crate) const ADMIT_BUDGET_WINDOW: &str = r#"
+if redis.replicate_commands then redis.replicate_commands() end
 local amount = tonumber(ARGV[1]) or 0
 local max_value = tonumber(ARGV[2]) or 0
-local is_cost = tonumber(ARGV[7]) or 0
+local is_cost = tonumber(ARGV[6]) or 0
+local candidates = tonumber(ARGV[7]) or 0
 local counter_exists = redis.call('EXISTS', KEYS[1])
-local holds = redis.call('HGETALL', KEYS[2])
-for i = 1, #holds, 2 do
-  local field = holds[i]
-  local held = tonumber(holds[i + 1]) or 0
-  if redis.call('EXISTS', ARGV[6] .. field) == 0 then
-    if counter_exists == 1 and held ~= 0 then
-      local v = redis.call('DECRBY', KEYS[1], holds[i + 1])
+for i = 1, candidates do
+  local lease_key = KEYS[3 + i]
+  local field = ARGV[7 + i]
+  if redis.call('EXISTS', lease_key) == 0 then
+    local held = tonumber(redis.call('HGET', KEYS[2], field) or "0") or 0
+    local removed = redis.call('HDEL', KEYS[2], field)
+    if removed == 1 and counter_exists == 1 and held ~= 0 then
+      local v = redis.call('DECRBY', KEYS[1], held)
       if v < 0 then redis.call('SET', KEYS[1], 0, 'KEEPTTL') end
     end
-    redis.call('HDEL', KEYS[2], field)
   end
 end
 local current = tonumber(redis.call('GET', KEYS[1]) or "0") or 0
@@ -1431,14 +1485,19 @@ impl RedisAdmissionBackend {
     }
 
     /// One budget window's check and hold in a single server-side
-    /// script (one round trip): dead holds listed in the window are
-    /// reaped, the bucket is checked (a cost window against spent plus
-    /// reserved), and only an admitted request increments the counter
-    /// and is listed under its lease. A refusal takes nothing and lists
-    /// nothing, so it needs no rollback. Returns whether the request was
-    /// admitted, the counter as the script left it (before this request
-    /// on a refusal, after it on an admission) and the spent counter a
-    /// cost window read (zero for tokens).
+    /// script: the caller first reads the holds listed in the window
+    /// (one HGETALL) so every candidate lease key can be declared to
+    /// the script — no key is ever built inside Lua, and on a cluster
+    /// every declared key shares the prefix's hash-tag slot. Inside
+    /// the one script, dead candidates are reaped (only when the
+    /// script's HDEL claims their listing), the bucket is checked (a
+    /// cost window against spent plus reserved), and only an admitted
+    /// request increments the counter and is listed under its lease.
+    /// A refusal takes nothing and lists nothing, so it needs no
+    /// rollback. Returns whether the request was admitted, the counter
+    /// as the script left it (before this request on a refusal, after
+    /// it on an admission) and the spent counter a cost window read
+    /// (zero for tokens).
     async fn admit_budget_window(
         &self,
         conn: &mut ConnectionManager,
@@ -1461,20 +1520,31 @@ impl RedisAdmissionBackend {
             bucket.start,
             "spent",
         );
-        let reply: Vec<i64> = redis::cmd("EVAL")
-            .arg(ADMIT_BUDGET_WINDOW)
-            .arg(3)
-            .arg(&counter)
-            .arg(holds_key(&counter))
-            .arg(&spent)
+        let listed: HashMap<String, String> = conn
+            .hgetall(holds_key(&counter))
+            .await
+            .map_err(|error| store_error(&error))?;
+        let candidates: Vec<String> = listed.into_keys().collect();
+        let mut command = redis::cmd("EVAL");
+        command.arg(ADMIT_BUDGET_WINDOW);
+        command.arg(3usize.saturating_add(candidates.len()));
+        command.arg(&counter).arg(holds_key(&counter)).arg(&spent);
+        for field in &candidates {
+            command.arg(format!("{}:lease:{field}", self.store.prefix));
+        }
+        command
             .arg(reserved_i64(window.reserved))
             .arg(i64::try_from(window.max).unwrap_or(i64::MAX))
             .arg(window_ttl(bucket).max(1))
             .arg(holds_ttl(bucket).max(1))
             .arg(lease)
-            .arg(format!("{}:lease:", self.store.prefix))
             .arg(i64::from(window.metric == WindowMetric::Cost))
-            .query_async::<Vec<i64>>(conn)
+            .arg(candidates.len());
+        for field in &candidates {
+            command.arg(field);
+        }
+        let reply: Vec<i64> = command
+            .query_async(conn)
             .await
             .map_err(|error| store_error(&error))?;
         // A reply that is not the script's three integers cannot be
@@ -1924,4 +1994,22 @@ pub fn spawn_reaper(store: RedisStore) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_hash_tag;
+
+    /// The cluster gate admits exactly the prefixes whose keys share
+    /// one slot: a hash tag with non-empty content between braces.
+    #[test]
+    fn only_a_non_empty_hash_tag_shares_a_slot() {
+        assert!(has_hash_tag("{llm-proxy}"));
+        assert!(has_hash_tag("{llm-proxy}-replica"));
+        assert!(has_hash_tag("pre-{tag}-post"));
+        assert!(!has_hash_tag("llm-proxy"));
+        assert!(!has_hash_tag("{}"), "an empty tag hashes the whole key");
+        assert!(!has_hash_tag("{unterminated"));
+        assert!(!has_hash_tag(""));
+    }
 }

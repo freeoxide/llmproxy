@@ -539,3 +539,125 @@ async fn a_settle_racing_a_rekey_on_the_real_server_never_resurrects_the_lease()
         }
     }
 }
+
+fn cluster_url() -> Option<String> {
+    std::env::var("LLM_PROXY_TEST_REDIS_CLUSTER").ok()
+}
+
+async fn conn_of_url(url: &str) -> redis::aio::ConnectionManager {
+    let client = redis::Client::open(url).expect("client");
+    client.get_connection_manager().await.expect("conn")
+}
+
+async fn tagged_get(raw: &mut redis::aio::ConnectionManager, key: &str) -> String {
+    use redis::AsyncCommands;
+    raw.get(key).await.expect("tagged get")
+}
+
+/// R7 on a real cluster: an untagged prefix is refused at connect with
+/// the hash-tag remedy named, and a tagged deployment runs a budget
+/// window admission, a settlement, a rekey and a cooldown write with
+/// no CROSSSLOT. Skipped cleanly when LLM_PROXY_TEST_REDIS_CLUSTER is
+/// unset.
+#[tokio::test]
+#[ignore = "needs a live Redis cluster; set LLM_PROXY_TEST_REDIS_CLUSTER"]
+async fn cluster_mode_requires_a_hash_tag_and_tagged_keys_never_crossslot() {
+    let Some(url) = cluster_url() else {
+        return;
+    };
+    let refused = RedisStore::connect(&url, "untagged-cluster").await;
+    match refused {
+        Err(llm_proxy_store_redis::RedisStoreError::ClusterNeedsHashTag { .. }) => {}
+        other => panic!("an untagged prefix must be refused on a cluster, got {other:?}"),
+    }
+    let message = RedisStore::connect(&url, "untagged-cluster")
+        .await
+        .expect_err("refused again for the message")
+        .to_string();
+    assert!(
+        message.contains("{llm-proxy}"),
+        "the refusal names the remedy: {message}"
+    );
+
+    let store = RedisStore::connect(&url, "{llm-proxy-test}")
+        .await
+        .expect("a tagged prefix connects on the cluster");
+    let mut raw = conn_of_url(&url).await;
+
+    // Budget window admission + atomic settlement on the cluster.
+    let caller = fresh_caller("clusterwin");
+    let keys = HashMap::from([(
+        caller.clone(),
+        KeyPolicy {
+            windows: vec![
+                WindowRule::new(LimitWindow::Week, WindowMetric::Tokens, 1_000, Vec::new()),
+                WindowRule::new(LimitWindow::Week, WindowMetric::Cost, 2_500_000, Vec::new()),
+            ],
+            ..KeyPolicy::default()
+        },
+    )]);
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store.clone());
+    let held = admission
+        .reserve(&claim(&caller))
+        .await
+        .expect("a tagged budget-window admission runs on the cluster");
+    let lease = held
+        .lease
+        .clone()
+        .expect("the redis backend issues a lease");
+    RedisAdmissionBackend::new(store.clone())
+        .settle_async(
+            &lease,
+            &Settlement {
+                now: OffsetDateTime::now_utc(),
+                succeeded: true,
+                usage_tokens: Some(1_000),
+                charged_usd: Some(1_600_000),
+            },
+        )
+        .await
+        .expect("a tagged settlement runs on the cluster");
+    match admission.reserve(&claim(&caller)).await {
+        Err(EngineError::RateLimited { .. }) => {}
+        other => panic!("the settled usage still fills the windows, got {other:?}"),
+    }
+
+    // Rekey on the cluster.
+    let rekey_caller = fresh_caller("clusterrekey");
+    let rekey_keys = HashMap::from([(rekey_caller.clone(), KeyPolicy::default())]);
+    let rekey_admission = replica_admission(rekey_keys, pricing(), HashMap::new(), store.clone());
+    let ticket = rekey_admission
+        .reserve(&claim(&rekey_caller))
+        .await
+        .expect("a tagged claim to rekey");
+    let rekey_lease = ticket.lease.clone().expect("a lease");
+    RedisAdmissionBackend::new(store.clone())
+        .rekey(&rekey_lease, "b", "m", Some(2), Some(2), None, None)
+        .await
+        .expect("a tagged rekey runs on the cluster");
+    let record = tagged_get(
+        &mut raw,
+        &format!("{{llm-proxy-test}}:lease:{}", rekey_lease.as_str()),
+    )
+    .await;
+    assert!(
+        record.contains("\"member\":\"b\""),
+        "the record names the new member: {record}"
+    );
+
+    // Cooldown write on the cluster.
+    let cooldowns = RedisCooldowns::new(store);
+    let now = OffsetDateTime::now_utc();
+    let member = fresh_caller("clustercd");
+    cooldowns
+        .cooldown_provider(
+            &member,
+            now + Duration::from_secs(60),
+            CooldownReason::RateLimited,
+        )
+        .await;
+    assert!(
+        !cooldowns.provider_available(&member, now).await,
+        "a tagged cooldown write runs on the cluster"
+    );
+}

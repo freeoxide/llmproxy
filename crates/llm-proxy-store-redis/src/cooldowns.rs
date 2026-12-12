@@ -26,10 +26,14 @@ const COOLDOWN_GRACE_MS: u64 = 3_600_000;
 /// there and the reason `ARGV[3]` in `KEYS[2]` beside it, both for `ARGV[2]`
 /// seconds. Redis has no atomic set-if-greater command. The same script
 /// also reads legacy values left by older builds (plain integer ms)
-/// without change.
+/// without change, and treats a non-numeric stored value as absent
+/// rather than erroring.
 pub(crate) const SET_IF_GREATER: &str = r#"
+if redis.replicate_commands then redis.replicate_commands() end
 local cur = redis.call('GET', KEYS[1])
-if cur and tonumber(cur) >= tonumber(ARGV[1]) then return 0 end
+local current = cur and tonumber(cur)
+local want = tonumber(ARGV[1]) or 0
+if current and current >= want then return 0 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
 redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[2])
 return 1
