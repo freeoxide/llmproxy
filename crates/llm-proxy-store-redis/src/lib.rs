@@ -76,7 +76,15 @@
 //! design: [`RedisStore::connect`] refuses cluster mode unless the
 //! prefix contains a hash tag (for example `"{llm-proxy}"`), and every
 //! script declares each key it touches, so a tagged deployment's
-//! multi-key scripts never CROSSSLOT.
+//! multi-key scripts never CROSSSLOT. That guarantee is one slot
+//! plus this single-node client: on a multi-node cluster the
+//! configured URL must name the owner node of the tagged slot (or a
+//! cluster-aware proxy in front of it), because single-node clients
+//! do not follow MOVED redirects. Cluster detection is best-effort:
+//! it trusts `INFO cluster` to report `cluster_enabled:1`; a proxy
+//! reporting 0 bypasses the refusal, and budget-window scripts then
+//! fail closed (CROSSSLOT) while cooldown writes fail open with a
+//! warning.
 
 #![deny(missing_docs)]
 
@@ -172,7 +180,15 @@ impl RedisStore {
     /// the one slot its multi-key scripts run in, by design: the
     /// prefix must contain a hash tag — a non-empty `{...}` — such as
     /// `"{llm-proxy}"`, and connect refuses an untagged prefix there.
-    /// A single-node server accepts any prefix.
+    /// A single-node server accepts any prefix. On a multi-node
+    /// cluster the URL must name the owner node of the tagged slot,
+    /// or a cluster-aware proxy must front it: this is a
+    /// single-node client and does not follow MOVED redirects, so a
+    /// URL naming any other node fails every command. The tag check
+    /// is best-effort cluster detection: it trusts `INFO cluster` to
+    /// report `cluster_enabled:1`; a proxy that reports 0 bypasses
+    /// the refusal, after which budget-window scripts fail closed
+    /// (CROSSSLOT) and cooldown writes fail open with a warning.
     ///
     /// # Errors
     ///
