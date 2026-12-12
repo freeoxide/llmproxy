@@ -760,6 +760,38 @@ fn settle_lease_windows_mirror(db: &Arc<Db>, keys: &[String], argv: &[String], l
     }
 }
 
+/// The clamped-decrement script, natively: a missing key stays
+/// missing, an existing key decrements and clamps at zero keeping
+/// its expiry. `rest` is script, count, key, amount.
+fn handle_eval_decr_clamped(db: &Arc<Db>, rest: &[String]) -> String {
+    let (Some(key), Some(amount)) = (rest.get(2), rest.get(3)) else {
+        return error("EVAL needs one key and one argument");
+    };
+    let Ok(amount) = amount.parse::<i64>() else {
+        return error("EVAL arguments are not numbers");
+    };
+    integer(decr_clamped_string_value(db, key, amount))
+}
+
+/// The atomic hold-release script, natively: remove the lease's
+/// listing in the holds hash and, only when that removal claimed it,
+/// decrement the counter clamped at zero. `rest` is script, count,
+/// counter key, holds key, amount, lease.
+fn handle_eval_release_hold(db: &Arc<Db>, rest: &[String]) -> String {
+    let (Some(counter), Some(holds), Some(amount), Some(lease)) =
+        (rest.get(2), rest.get(3), rest.get(4), rest.get(5))
+    else {
+        return error("EVAL needs two keys and two arguments");
+    };
+    let Ok(amount) = amount.parse::<i64>() else {
+        return error("EVAL arguments are not numbers");
+    };
+    if hash_del_count(db, holds, lease) != 1 || amount == 0 {
+        return integer(0);
+    }
+    integer(decr_clamped_string_value(db, counter, amount))
+}
+
 fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     let (Some(script), Some(numkeys)) = (rest.first(), rest.get(1)) else {
         return error("EVAL needs a script and the number of keys");
@@ -775,6 +807,12 @@ fn handle_eval(db: &Arc<Db>, rest: &[String]) -> String {
     }
     if script == crate::SETTLE_LEASE {
         return handle_eval_settle_lease(db, rest);
+    }
+    if script == crate::DECR_CLAMPED && numkeys == "1" {
+        return handle_eval_decr_clamped(db, rest);
+    }
+    if script == crate::RELEASE_HOLD && numkeys == "2" {
+        return handle_eval_release_hold(db, rest);
     }
     error("this test server only runs the crate's own scripts")
 }

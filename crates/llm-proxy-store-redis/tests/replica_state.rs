@@ -3262,3 +3262,78 @@ async fn admissions_racing_a_settlement_never_observe_the_settling_lease_as_dead
     );
     refusal_of(admission.reserve(&claim("key", "p", "m")).await);
 }
+
+/// R2: a Redis error part-way through admission rolls back every
+/// counter already moved. The day-budget check's read of spent is
+/// dropped after rpm, tpm and the day reservation committed; the
+/// failure must leave no counter moved at all.
+#[tokio::test]
+async fn a_dropped_spent_read_during_admission_rolls_back_every_counter() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "rollback-get")
+        .await
+        .expect("connect");
+    let mut keys = budgeted_with_tpm("0.5", 10_000);
+    if let Some(policy) = keys.get_mut("key") {
+        policy.limits.rpm = Some(10);
+    }
+    let admission = replica_admission(keys, pricing(), HashMap::new(), store);
+    let now = OffsetDateTime::now_utc();
+    let day = day_stamp(now);
+    let minute = now.unix_timestamp().div_euclid(60);
+    let spent_suffix = format!(":ad:spent:key:{day}");
+    server.drop_next("GET", &spent_suffix);
+
+    let error = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect_err("the dropped spent read fails the admission");
+    assert!(matches!(error, EngineError::Internal(_)), "got {error:?}");
+    for (label, key) in [
+        ("rpm", format!("rollback-get:ad:rq:m:key:{minute}")),
+        ("tpm", format!("rollback-get:ad:tok:key:{minute}")),
+        ("day reservation", format!("rollback-get:ad:resv:key:{day}")),
+    ] {
+        let value = server.get(&key);
+        assert!(
+            value.is_none() || value.as_deref() == Some("0"),
+            "the {label} counter must not move after the failed admission, got {value:?} at {key}"
+        );
+    }
+}
+
+/// R2: a Redis error on the model slot, after the member slot and the
+/// rpm count committed, rolls both back — no slot or counter leaks.
+#[tokio::test]
+async fn a_dropped_model_slot_during_admission_rolls_back_the_member_slot() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "rollback-slot")
+        .await
+        .expect("connect");
+    let keys = windowed(10, 100_000);
+    let admission_caps: HashMap<String, (Option<u32>, HashMap<String, u32>)> = HashMap::from([(
+        "p".to_owned(),
+        (Some(10), HashMap::from([("m".to_owned(), 1)])),
+    )]);
+    let admission = replica_admission(keys, pricing(), admission_caps, store);
+    let now = OffsetDateTime::now_utc();
+    let minute = now.unix_timestamp().div_euclid(60);
+    server.drop_next("EVAL", ":ad:infl:mm:p:m");
+
+    let error = admission
+        .reserve(&claim("key", "p", "m"))
+        .await
+        .expect_err("the dropped model slot fails the admission");
+    assert!(matches!(error, EngineError::Internal(_)), "got {error:?}");
+    for (label, key) in [
+        ("rpm", format!("rollback-slot:ad:rq:m:key:{minute}")),
+        ("member slot", "rollback-slot:ad:infl:m:p".to_owned()),
+        ("model slot", "rollback-slot:ad:infl:mm:p:m".to_owned()),
+    ] {
+        let value = server.get(&key);
+        assert!(
+            value.is_none() || value.as_deref() == Some("0"),
+            "the {label} must be rolled back, got {value:?} at {key}"
+        );
+    }
+}

@@ -304,6 +304,43 @@ redis.call('EXPIRE', KEYS[1], ARGV[2])
 return v
 "#;
 
+/// `DECRBY` clamped at zero as one atomic script: a missing key stays
+/// missing (nothing is recreated), an existing key is decremented and,
+/// if the value would go below zero, reset to 0 keeping its TTL.
+/// Returns the new value (0 when clamped or missing).
+pub(crate) const DECR_CLAMPED: &str = r#"
+if redis.replicate_commands then redis.replicate_commands() end
+local amount = tonumber(ARGV[1]) or 0
+if amount == 0 then return 0 end
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+local v = redis.call('DECRBY', KEYS[1], amount)
+if v < 0 then
+  redis.call('SET', KEYS[1], 0, 'KEEPTTL')
+  return 0
+end
+return v
+"#;
+
+/// Gives a budget-window hold back as one atomic script: the lease's
+/// listing in KEYS[2] is removed and only the call whose HDEL removed
+/// it decrements KEYS[1] (clamped at zero, keeping the TTL), so the
+/// listing is never lost ahead of the decrement and a hold is never
+/// released twice. Returns the new counter value (0 when nothing was
+/// released or the counter clamped).
+pub(crate) const RELEASE_HOLD: &str = r#"
+if redis.replicate_commands then redis.replicate_commands() end
+local removed = redis.call('HDEL', KEYS[2], ARGV[2])
+local amount = tonumber(ARGV[1]) or 0
+if removed ~= 1 or amount == 0 then return 0 end
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+local v = redis.call('DECRBY', KEYS[1], amount)
+if v < 0 then
+  redis.call('SET', KEYS[1], 0, 'KEEPTTL')
+  return 0
+end
+return v
+"#;
+
 /// One budget window's check and hold as one atomic script (plan 04,
 /// L7): reap the holds of dead leases listed in KEYS[2] (a listed lease
 /// is dead when its record key does not exist — settlement claims the
@@ -510,38 +547,47 @@ async fn incr_and_expire(
         .map_err(|error| store_error(&error))
 }
 
+/// Decrements `key` by `amount` in one atomic script, clamped at
+/// zero: a key that expired since it was incremented is not recreated
+/// (negative, with no TTL), and a value driven below zero by a racing
+/// release reads 0. Returns the new value.
+async fn decr_clamped(
+    conn: &mut ConnectionManager,
+    key: &str,
+    amount: i64,
+) -> Result<i64, EngineError> {
+    redis::cmd("EVAL")
+        .arg(DECR_CLAMPED)
+        .arg(1)
+        .arg(key)
+        .arg(amount)
+        .query_async::<i64>(conn)
+        .await
+        .map_err(|error| store_error(&error))
+}
+
 /// A reservation's amount for `INCRBY` and `DECRBY`.
 fn reserved_i64(amount: u64) -> i64 {
     i64::try_from(amount).unwrap_or(i64::MAX)
 }
 
-/// Which committed increments a refused admission must still roll back.
-/// Every refusal first undoes its own check's increment inline; this
-/// releases the counters the checks *before* it committed, so a refusal
-/// leaves no counter behind.
-#[derive(Clone, Default)]
-struct CommittedWindows {
-    rpm: bool,
-    rpd: bool,
-    tpm: bool,
-    reserved_usd: bool,
-    /// Indexes into `ReservationDemand::windows`, in the order they were
-    /// committed.
-    windows: Vec<usize>,
-}
-
-impl CommittedWindows {
-    /// Everything `admit_windows` commits for `demand` on success: what a
-    /// concurrency refusal after the window checks must roll back.
-    fn all(demand: &ReservationDemand<'_>) -> Self {
-        Self {
-            rpm: demand.rpm.is_some(),
-            rpd: demand.rpd.is_some(),
-            tpm: demand.tpm.is_some(),
-            reserved_usd: demand.budget_usd_per_day.is_some(),
-            windows: (0..demand.windows.len()).collect(),
-        }
-    }
+/// One step of an admission's undo log: everything `admit` (or a
+/// rekey's slot acquisition) has already moved, recorded so every
+/// error exit — a policy refusal and a Redis failure alike — drains
+/// the same log in reverse order, each step log-and-continue, until
+/// nothing the failed operation moved stands. A hold's step is the
+/// atomic release script, whose listing comes off only inside the
+/// same step that decrements its counter.
+enum UndoStep {
+    /// Decrement a plain counter by `amount`, clamped at zero.
+    DecrClamped { key: String, amount: i64 },
+    /// Release one budget-window hold by its atomic script.
+    ReleaseHold {
+        counter: String,
+        holds: String,
+        lease: String,
+        reserved: u64,
+    },
 }
 
 /// Seconds a window's counters are kept: the bucket's length, then the
@@ -956,10 +1002,12 @@ impl RedisAdmissionBackend {
         )
     }
 
-    /// Gives a hold of `reserved` back to `counter`, once: the lease's
-    /// entry is removed first, and only the call whose `HDEL` removed it
-    /// decrements. A settlement and a check that found the lease's record
-    /// gone may race over one hold, and neither may release it twice.
+    /// Gives a hold of `reserved` back to `counter`, once, by the
+    /// atomic release script: the lease's entry is removed and — only
+    /// when that removal claimed it — the counter is decremented
+    /// clamped at zero, in one step. A settlement and a check that
+    /// found the lease's record gone may race over one hold, and
+    /// neither may release it twice.
     async fn release_hold(
         &self,
         conn: &mut ConnectionManager,
@@ -968,13 +1016,15 @@ impl RedisAdmissionBackend {
         lease: &str,
         reserved: u64,
     ) -> Result<(), RedisStoreError> {
-        let removed: i64 = conn.hdel(listed, lease).await?;
-        if removed != 1 || reserved == 0 {
-            return Ok(());
-        }
-        if conn.exists(counter).await? {
-            let _: i64 = conn.decr(counter, reserved_i64(reserved)).await?;
-        }
+        let _: i64 = redis::cmd("EVAL")
+            .arg(RELEASE_HOLD)
+            .arg(2)
+            .arg(counter)
+            .arg(listed)
+            .arg(reserved_i64(reserved))
+            .arg(lease)
+            .query_async(conn)
+            .await?;
         Ok(())
     }
 
@@ -1011,9 +1061,11 @@ impl RedisAdmissionBackend {
     }
 
     /// Acquires the new member/model in-flight slots for a rekey, each
-    /// with the in-flight TTL an admission sets on the same keys; on
-    /// saturation the slots taken so far roll back, so a refusal leaves
-    /// nothing behind.
+    /// with the in-flight TTL an admission sets on the same keys.
+    /// Returns the undo steps for the slots taken, for the caller to
+    /// drain if a later rekey step fails; on saturation or a Redis
+    /// error the slots taken so far are drained here before the error
+    /// returns, so a refusal leaves nothing behind.
     async fn acquire_rekey_slots(
         &self,
         conn: &mut ConnectionManager,
@@ -1021,74 +1073,51 @@ impl RedisAdmissionBackend {
         model: &str,
         member_cap: Option<u32>,
         model_cap: Option<u32>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<Vec<UndoStep>, EngineError> {
+        let mut steps: Vec<UndoStep> = Vec::new();
         if let Some(cap) = member_cap {
             let key = self.member_slot_key(member);
-            let count = incr_and_expire(conn, &key, 1, INFLIGHT_TTL.as_secs() as i64).await?;
-            if count > i64::from(cap) {
-                let _: i64 = conn
-                    .decr(&key, 1)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                return Err(EngineError::Overloaded {
-                    message: format!("provider \"{member}\" is at its in-flight cap of {cap}"),
-                    retry_after: Some(Duration::from_secs(1)),
-                });
+            match incr_and_expire(conn, &key, 1, INFLIGHT_TTL.as_secs() as i64).await {
+                Ok(count) => {
+                    steps.push(UndoStep::DecrClamped { key, amount: 1 });
+                    if count > i64::from(cap) {
+                        self.drain_undo(conn, &steps).await;
+                        return Err(EngineError::Overloaded {
+                            message: format!(
+                                "provider \"{member}\" is at its in-flight cap of {cap}"
+                            ),
+                            retry_after: Some(Duration::from_secs(1)),
+                        });
+                    }
+                }
+                Err(error) => {
+                    self.drain_undo(conn, &steps).await;
+                    return Err(error);
+                }
             }
         }
         if let Some(cap) = model_cap {
             let key = self.model_slot_key(member, model);
-            let count = incr_and_expire(conn, &key, 1, INFLIGHT_TTL.as_secs() as i64).await?;
-            if count > i64::from(cap) {
-                let _: i64 = conn
-                    .decr(&key, 1)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                if member_cap.is_some() {
-                    let member_key = self.member_slot_key(member);
-                    let _: i64 = conn
-                        .decr(&member_key, 1)
-                        .await
-                        .map_err(|error| store_error(&error))?;
+            match incr_and_expire(conn, &key, 1, INFLIGHT_TTL.as_secs() as i64).await {
+                Ok(count) => {
+                    steps.push(UndoStep::DecrClamped { key, amount: 1 });
+                    if count > i64::from(cap) {
+                        self.drain_undo(conn, &steps).await;
+                        return Err(EngineError::Overloaded {
+                            message: format!(
+                                "model \"{model}\" on \"{member}\" is at its in-flight cap of {cap}"
+                            ),
+                            retry_after: Some(Duration::from_secs(1)),
+                        });
+                    }
                 }
-                return Err(EngineError::Overloaded {
-                    message: format!(
-                        "model \"{model}\" on \"{member}\" is at its in-flight cap of {cap}"
-                    ),
-                    retry_after: Some(Duration::from_secs(1)),
-                });
+                Err(error) => {
+                    self.drain_undo(conn, &steps).await;
+                    return Err(error);
+                }
             }
         }
-        Ok(())
-    }
-
-    /// Gives back one member slot and one model slot where the caps are
-    /// set: the half of a rekey that stops after acquiring them (on a
-    /// budget refusal or a failed re-pricing), or what admission's cap
-    /// checks took for a lease that was not completed.
-    async fn release_acquired_slots(
-        &self,
-        conn: &mut ConnectionManager,
-        member: &str,
-        model: &str,
-        member_cap: Option<u32>,
-        model_cap: Option<u32>,
-    ) -> Result<(), EngineError> {
-        if member_cap.is_some() {
-            let key = self.member_slot_key(member);
-            let _: i64 = conn
-                .decr(&key, 1)
-                .await
-                .map_err(|error| store_error(&error))?;
-        }
-        if model_cap.is_some() {
-            let key = self.model_slot_key(member, model);
-            let _: i64 = conn
-                .decr(&key, 1)
-                .await
-                .map_err(|error| store_error(&error))?;
-        }
-        Ok(())
+        Ok(steps)
     }
 
     /// Moves a rekey's day reservation by `new - record.reserved_usd` on
@@ -1205,37 +1234,34 @@ impl RedisAdmissionBackend {
     }
 
     /// The per-caller checks of one admission, in order: rpm, rpd, tpm, the
-    /// daily budget, then each budget window in configured order. Each is a
-    /// reserve-check-roll-back sequence on the same connection, and a
-    /// refusal in a later one rolls back what the earlier ones committed, so
-    /// no refused request leaves a counter behind.
+    /// daily budget, then each budget window in configured order. Each
+    /// committed increment is recorded in `undo` the moment it lands,
+    /// so whichever check fails — a refusal or a Redis error — the
+    /// caller drains the log and no failed admission leaves a counter
+    /// behind.
     async fn admit_windows(
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
         lease: &str,
+        undo: &mut Vec<UndoStep>,
     ) -> Result<(), EngineError> {
         if !demand.tracks_caller() {
             return Ok(());
         }
-        // What the checks so far committed. A refusing check undoes its own
-        // increment, then rolls exactly this back.
-        let mut committed = CommittedWindows::default();
-        self.admit_rate_windows(conn, demand, &mut committed, lease)
-            .await?;
-        self.admit_budget(conn, demand, &mut committed, lease)
-            .await?;
-        self.admit_budget_windows(conn, demand, &mut committed, lease)
-            .await
+        self.admit_rate_windows(conn, demand, undo).await?;
+        self.admit_budget(conn, demand, undo).await?;
+        self.admit_budget_windows(conn, demand, lease, undo).await
     }
 
-    /// rpm, rpd and tpm.
+    /// rpm, rpd and tpm. Each increment is logged in `undo` before its
+    /// check, so both a refusal here and a Redis error on a later check
+    /// roll it back through the one drain in `admit`.
     async fn admit_rate_windows(
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
-        committed: &mut CommittedWindows,
-        lease: &str,
+        undo: &mut Vec<UndoStep>,
     ) -> Result<(), EngineError> {
         let minute = unix_minute(demand.now);
         let day = day_stamp(demand.now);
@@ -1243,82 +1269,69 @@ impl RedisAdmissionBackend {
         if let Some(rpm) = demand.rpm {
             let key = format!("{}:ad:rq:m:{}:{minute}", self.store.prefix, demand.caller);
             let count = incr_and_expire(conn, &key, 1, MINUTE_TTL.as_secs() as i64).await?;
+            undo.push(UndoStep::DecrClamped { key, amount: 1 });
             if count > i64::from(rpm) {
-                let _: i64 = conn
-                    .decr(&key, 1)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                let error = rate_limited(
+                return Err(rate_limited(
                     format!("rpm limit {rpm} reached for this key"),
                     until_next_minute(demand.now),
-                );
-                return Err(self.refused(conn, demand, committed, lease, error).await);
+                ));
             }
-            committed.rpm = true;
         }
         // rpd: one request count per UTC day.
         if let Some(rpd) = demand.rpd {
             let key = format!("{}:ad:rq:d:{}:{day}", self.store.prefix, demand.caller);
             let count = incr_and_expire(conn, &key, 1, DAY_TTL.as_secs() as i64).await?;
+            undo.push(UndoStep::DecrClamped { key, amount: 1 });
             if count > i64::try_from(rpd).unwrap_or(i64::MAX) {
-                let _: i64 = conn
-                    .decr(&key, 1)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                let error = rate_limited(
+                return Err(rate_limited(
                     format!("rpd limit {rpd} reached for this key"),
                     until_next_day(demand.now),
-                );
-                return Err(self.refused(conn, demand, committed, lease, error).await);
+                ));
             }
-            committed.rpd = true;
         }
         // tpm: token demand (reserved now, replaced by usage at settle).
         if let Some(tpm) = demand.tpm {
             let key = self.token_key(demand.caller, minute);
             let amount = reserved_i64(demand.reserved_tokens);
             let tokens = incr_and_expire(conn, &key, amount, MINUTE_TTL.as_secs() as i64).await?;
+            if demand.reserved_tokens > 0 {
+                undo.push(UndoStep::DecrClamped { key, amount });
+            }
             if tokens > 0 && u64::try_from(tokens).unwrap_or(0) > tpm {
-                let _: i64 = conn
-                    .decr(&key, amount)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                let error = rate_limited(
+                return Err(rate_limited(
                     format!("tpm limit {tpm} would be exceeded for this key"),
                     until_next_minute(demand.now),
-                );
-                return Err(self.refused(conn, demand, committed, lease, error).await);
+                ));
             }
-            committed.tpm = true;
         }
         Ok(())
     }
 
-    /// The daily-budget check: reserve the estimate, then refuse (and
-    /// roll the reservation back) when `spent + reserved + estimate`
-    /// would exceed the day's budget.
+    /// The daily-budget check: reserve the estimate, then refuse when
+    /// `spent + reserved + estimate` would exceed the day's budget. The
+    /// reservation is logged in `undo` before the spent read, so a
+    /// failed read and a refusal roll back identically.
     async fn admit_budget(
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
-        committed: &mut CommittedWindows,
-        lease: &str,
+        undo: &mut Vec<UndoStep>,
     ) -> Result<(), EngineError> {
         let day = day_stamp(demand.now);
         if let (Some(budget), Some(estimate)) = (demand.budget_usd_per_day, demand.estimate_usd) {
             let resv = self.reserved_key(demand.caller, &day);
             let reserved = incr_and_expire(conn, &resv, estimate, DAY_TTL.as_secs() as i64).await?;
+            undo.push(UndoStep::DecrClamped {
+                key: resv,
+                amount: estimate,
+            });
             let spent: Option<i64> = conn
                 .get(self.spent_key(demand.caller, &day))
                 .await
                 .map_err(|error| store_error(&error))?;
             let spent = spent.unwrap_or(0);
             if spent.saturating_add(reserved) > budget {
-                let _: i64 = conn
-                    .decr(&resv, estimate)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                let error = EngineError::BudgetExhausted {
+                return Err(EngineError::BudgetExhausted {
                     message: format!(
                         "daily budget of {} USD would be exceeded for this key (spent {}, \
                          reserved in flight {}, this request {})",
@@ -1328,31 +1341,8 @@ impl RedisAdmissionBackend {
                         llm_proxy_engine::from_micro_usd(estimate).normalize(),
                     ),
                     retry_after: Some(until_next_day(demand.now)),
-                };
-                return Err(self.refused(conn, demand, committed, lease, error).await);
+                });
             }
-            committed.reserved_usd = true;
-        }
-        Ok(())
-    }
-
-    /// Each budget window, in configured order.
-    async fn admit_budget_windows(
-        &self,
-        conn: &mut ConnectionManager,
-        demand: &ReservationDemand<'_>,
-        committed: &mut CommittedWindows,
-        lease: &str,
-    ) -> Result<(), EngineError> {
-        for (index, window) in demand.windows.iter().enumerate() {
-            let check = match window.bucket_at(demand.now.unix_timestamp()) {
-                Ok(bucket) => self.check_window(conn, demand, lease, window, bucket).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = check {
-                return Err(self.refused(conn, demand, committed, lease, error).await);
-            }
-            committed.windows.push(index);
         }
         Ok(())
     }
@@ -1417,97 +1407,103 @@ impl RedisAdmissionBackend {
         Ok((admitted, current, spent))
     }
 
-    /// One budget window's check: reserve what the request takes and refuse
-    /// when the bucket cannot hold it. A requests window is one atomic
-    /// increment-with-expiry; a tokens or cost window is the single
-    /// admit_budget_window script.
-    async fn check_window(
+    /// Each budget window, in configured order: reserve what the
+    /// request takes and refuse when the bucket cannot hold it. A
+    /// requests window is one atomic increment-with-expiry; a tokens
+    /// or cost window is the single admit_budget_window script. Every
+    /// committed move is logged in `undo` before its check, so a
+    /// refusal — here or in a later check — rolls back through the one
+    /// drain in `admit`; a refused tokens or cost script took and
+    /// listed nothing, so it logs nothing.
+    async fn admit_budget_windows(
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
         lease: &str,
-        window: &WindowDemand,
-        bucket: WindowBucket,
+        undo: &mut Vec<UndoStep>,
     ) -> Result<(), EngineError> {
         let caller = demand.caller;
         let now = demand.now.unix_timestamp();
-        let counter = |counter: &str| {
-            self.window_key(
-                caller,
-                &window.window.to_string(),
-                &window.scope,
-                bucket.start,
-                counter,
-            )
-        };
-        let max = i64::try_from(window.max).unwrap_or(i64::MAX);
-        let over = |used: u64| window.exhausted(bucket, now, WindowLoad { used, reserved: 0 });
-        match window.metric {
-            WindowMetric::Requests => {
-                let key = counter("rq");
-                let count = incr_and_expire(conn, &key, 1, window_ttl(bucket)).await?;
-                if count > max {
-                    let _: i64 = conn
-                        .decr(&key, 1)
-                        .await
-                        .map_err(|error| store_error(&error))?;
-                    return Err(over(u64::try_from((count - 1).max(0)).unwrap_or(0)));
+        for window in demand.windows {
+            let bucket = window.bucket_at(now)?;
+            let counter = |counter: &str| {
+                self.window_key(
+                    caller,
+                    &window.window.to_string(),
+                    &window.scope,
+                    bucket.start,
+                    counter,
+                )
+            };
+            let max = i64::try_from(window.max).unwrap_or(i64::MAX);
+            let over = |used: u64| window.exhausted(bucket, now, WindowLoad { used, reserved: 0 });
+            match window.metric {
+                WindowMetric::Requests => {
+                    let key = counter("rq");
+                    let count = incr_and_expire(conn, &key, 1, window_ttl(bucket)).await?;
+                    undo.push(UndoStep::DecrClamped { key, amount: 1 });
+                    if count > max {
+                        return Err(over(u64::try_from((count - 1).max(0)).unwrap_or(0)));
+                    }
                 }
-            }
-            WindowMetric::Tokens => {
-                let (admitted, current, _spent) = self
-                    .admit_budget_window(conn, caller, lease, window, bucket)
-                    .await?;
-                if !admitted {
-                    return Err(over(u64::try_from(current.max(0)).unwrap_or(0)));
+                WindowMetric::Tokens => {
+                    let (admitted, current, _spent) = self
+                        .admit_budget_window(conn, caller, lease, window, bucket)
+                        .await?;
+                    if !admitted {
+                        return Err(over(u64::try_from(current.max(0)).unwrap_or(0)));
+                    }
+                    if window.reserved > 0 {
+                        let key = counter(held_in(window.metric));
+                        undo.push(UndoStep::ReleaseHold {
+                            holds: holds_key(&key),
+                            counter: key,
+                            lease: lease.to_owned(),
+                            reserved: window.reserved,
+                        });
+                    }
                 }
-            }
-            WindowMetric::Cost => {
-                let (admitted, current, spent) = self
-                    .admit_budget_window(conn, caller, lease, window, bucket)
-                    .await?;
-                if !admitted {
-                    return Err(window.exhausted(bucket, now, WindowLoad::money(spent, current)));
+                WindowMetric::Cost => {
+                    let (admitted, current, spent) = self
+                        .admit_budget_window(conn, caller, lease, window, bucket)
+                        .await?;
+                    if !admitted {
+                        return Err(window.exhausted(
+                            bucket,
+                            now,
+                            WindowLoad::money(spent, current),
+                        ));
+                    }
+                    if window.reserved > 0 {
+                        let key = counter(held_in(window.metric));
+                        undo.push(UndoStep::ReleaseHold {
+                            holds: holds_key(&key),
+                            counter: key,
+                            lease: lease.to_owned(),
+                            reserved: window.reserved,
+                        });
+                    }
                 }
             }
         }
         Ok(())
     }
-    /// Rolls back what the checks before a refusal committed, then answers
-    /// the refusal.
-    async fn refused(
-        &self,
-        conn: &mut ConnectionManager,
-        demand: &ReservationDemand<'_>,
-        committed: &CommittedWindows,
-        lease: &str,
-        error: EngineError,
-    ) -> EngineError {
-        self.rollback_windows(conn, demand, committed, lease).await;
-        error
-    }
 
-    /// The concurrency-cap checks of one admission; a refusal rolls the
-    /// window increments back — the request never happened.
+    /// The concurrency-cap checks of one admission; each slot taken is
+    /// logged in `undo` before its check, so a saturation here or any
+    /// failure rolls the windows and slots back through the one drain
+    /// in `admit`.
     async fn admit_caps(
         &self,
         conn: &mut ConnectionManager,
         demand: &ReservationDemand<'_>,
-        lease: &str,
+        undo: &mut Vec<UndoStep>,
     ) -> Result<(), EngineError> {
-        // Concurrency caps on the member and its model. A refusal rolls
-        // the window increments back — the request never happened.
-        if demand.member_cap.is_some() {
+        if let Some(cap) = demand.member_cap {
             let key = self.member_slot_key(demand.member);
             let count = incr_and_expire(conn, &key, 1, INFLIGHT_TTL.as_secs() as i64).await?;
-            if demand.member_cap.is_some_and(|cap| count > i64::from(cap)) {
-                let _: i64 = conn
-                    .decr(&key, 1)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                self.rollback_windows(conn, demand, &CommittedWindows::all(demand), lease)
-                    .await;
-                let cap = demand.member_cap.unwrap_or(0);
+            undo.push(UndoStep::DecrClamped { key, amount: 1 });
+            if count > i64::from(cap) {
                 return Err(EngineError::Overloaded {
                     message: format!(
                         "provider \"{}\" is at its in-flight cap of {cap}",
@@ -1520,20 +1516,8 @@ impl RedisAdmissionBackend {
         if let Some(cap) = demand.model_cap {
             let key = self.model_slot_key(demand.member, demand.model);
             let count = incr_and_expire(conn, &key, 1, INFLIGHT_TTL.as_secs() as i64).await?;
+            undo.push(UndoStep::DecrClamped { key, amount: 1 });
             if count > i64::from(cap) {
-                let _: i64 = conn
-                    .decr(&key, 1)
-                    .await
-                    .map_err(|error| store_error(&error))?;
-                if demand.member_cap.is_some() {
-                    let member_key = self.member_slot_key(demand.member);
-                    let _: i64 = conn
-                        .decr(&member_key, 1)
-                        .await
-                        .map_err(|error| store_error(&error))?;
-                }
-                self.rollback_windows(conn, demand, &CommittedWindows::all(demand), lease)
-                    .await;
                 return Err(EngineError::Overloaded {
                     message: format!(
                         "model \"{}\" on \"{}\" is at its in-flight cap of {cap}",
@@ -1546,72 +1530,33 @@ impl RedisAdmissionBackend {
         Ok(())
     }
 
-    /// Undoes the committed increments of a refused reservation: the
-    /// checks before the refusing one (a concurrency slot, or a later
-    /// window/budget check) have already moved counters on this connection.
-    async fn rollback_windows(
-        &self,
-        conn: &mut ConnectionManager,
-        demand: &ReservationDemand<'_>,
-        parts: &CommittedWindows,
-        lease: &str,
-    ) {
-        let caller = demand.caller;
-        let minute = unix_minute(demand.now);
-        let day = day_stamp(demand.now);
-        fn undo(result: Result<i64, redis::RedisError>) {
-            if let Err(error) = result {
-                tracing::warn!(%error, "admission rollback failed");
-            }
-        }
-        if parts.rpm && demand.rpm.is_some() {
-            let key = format!("{}:ad:rq:m:{caller}:{minute}", self.store.prefix);
-            undo(conn.decr(&key, 1).await);
-        }
-        if parts.rpd && demand.rpd.is_some() {
-            let key = format!("{}:ad:rq:d:{caller}:{day}", self.store.prefix);
-            undo(conn.decr(&key, 1).await);
-        }
-        if parts.tpm && demand.tpm.is_some() && demand.reserved_tokens > 0 {
-            let key = self.token_key(caller, minute);
-            undo(conn.decr(&key, reserved_i64(demand.reserved_tokens)).await);
-        }
-        if parts.reserved_usd
-            && let Some(estimate) = demand.estimate_usd
-        {
-            let key = self.reserved_key(caller, &day);
-            undo(conn.decr(&key, estimate).await);
-        }
-        for index in &parts.windows {
-            let Some(window) = demand.windows.get(*index) else {
-                continue;
-            };
-            let Some(bucket) = window.bucket_at(demand.now.unix_timestamp()).ok() else {
-                continue;
-            };
-            let counter = if window.metric == WindowMetric::Requests {
-                "rq"
-            } else {
-                held_in(window.metric)
-            };
-            let key = self.window_key(
-                caller,
-                &window.window.to_string(),
-                &window.scope,
-                bucket.start,
-                counter,
-            );
-            match window.metric {
-                WindowMetric::Requests => undo(conn.decr(&key, 1).await),
-                WindowMetric::Tokens | WindowMetric::Cost if window.reserved > 0 => {
-                    if let Err(error) = self
-                        .release_hold(conn, &holds_key(&key), &key, lease, window.reserved)
-                        .await
-                    {
-                        tracing::warn!(%error, "admission rollback failed");
-                    }
+    /// Drains an undo log in reverse (last moved, first undone): every
+    /// step is attempted, each failure logged and continued past, so
+    /// one dead connection cannot strand the steps behind it — the
+    /// connection manager reconnects for the next step. A hold's step
+    /// is the atomic release script, so its listing comes off only
+    /// with its decrement.
+    async fn drain_undo(&self, conn: &mut ConnectionManager, undo: &[UndoStep]) {
+        for step in undo.iter().rev() {
+            let result: Result<(), EngineError> = match step {
+                UndoStep::DecrClamped { key, amount } => {
+                    decr_clamped(conn, key, *amount).await.map(|_| ())
                 }
-                WindowMetric::Tokens | WindowMetric::Cost => {}
+                UndoStep::ReleaseHold {
+                    counter,
+                    holds,
+                    lease,
+                    reserved,
+                } => self
+                    .release_hold(conn, holds, counter, lease, *reserved)
+                    .await
+                    .map_err(|error| EngineError::Internal(error.to_string())),
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    %error,
+                    "admission rollback step failed; the counter it undoes stays until it expires"
+                );
             }
         }
     }
@@ -1640,17 +1585,26 @@ impl AdmissionBackend for RedisAdmissionBackend {
             .zadd(self.leases_index_key(), lease.as_str(), unix_ms(deadline))
             .await
             .map_err(|error| store_error(&error))?;
-        let _: () = conn
-            .set(&record_key, serialized(&record)?)
+        if let Err(error) = conn
+            .set::<&String, String, ()>(&record_key, serialized(&record)?)
             .await
-            .map_err(|error| store_error(&error))?;
+        {
+            self.take_back_lease(&mut conn, &record_key, lease.as_str())
+                .await;
+            return Err(store_error(&error));
+        }
+        // Every counter move lands in the undo log first, so a refusal
+        // and a Redis failure alike drain the one log below: nothing a
+        // failed admission moved is left standing.
+        let mut undo: Vec<UndoStep> = Vec::new();
         let checks = async {
-            self.admit_windows(&mut conn, demand, lease.as_str())
+            self.admit_windows(&mut conn, demand, lease.as_str(), &mut undo)
                 .await?;
-            self.admit_caps(&mut conn, demand, lease.as_str()).await
+            self.admit_caps(&mut conn, demand, &mut undo).await
         }
         .await;
         if let Err(error) = checks {
+            self.drain_undo(&mut conn, &undo).await;
             // Gone now, whatever a failed rollback left listed is released
             // at the next check instead of by the reaper at the deadline.
             self.take_back_lease(&mut conn, &record_key, lease.as_str())
@@ -1658,7 +1612,15 @@ impl AdmissionBackend for RedisAdmissionBackend {
             return Err(error);
         }
         record.complete(demand);
-        let payload = serialized(&record)?;
+        let payload = match serialized(&record) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.drain_undo(&mut conn, &undo).await;
+                self.take_back_lease(&mut conn, &record_key, lease.as_str())
+                    .await;
+                return Err(error);
+            }
+        };
         if let Err(failure) = conn.set::<&String, String, ()>(&record_key, payload).await {
             // Nothing else holds these counters, so they go back here; what
             // a failed rollback leaves stays until it expires.
@@ -1668,30 +1630,7 @@ impl AdmissionBackend for RedisAdmissionBackend {
                 lease = lease.as_str(),
                 "a lease record could not be completed; its reservation is taken back"
             );
-            self.rollback_windows(
-                &mut conn,
-                demand,
-                &CommittedWindows::all(demand),
-                lease.as_str(),
-            )
-            .await;
-            if let Err(failure) = self
-                .release_acquired_slots(
-                    &mut conn,
-                    demand.member,
-                    demand.model,
-                    demand.member_cap,
-                    demand.model_cap,
-                )
-                .await
-            {
-                tracing::warn!(
-                    %failure,
-                    lease = lease.as_str(),
-                    "the in-flight slots of a lease that was not completed were not released; \
-                     they expire within the hour"
-                );
-            }
+            self.drain_undo(&mut conn, &undo).await;
             self.take_back_lease(&mut conn, &record_key, lease.as_str())
                 .await;
             return Err(error);
@@ -1760,13 +1699,16 @@ impl AdmissionBackend for RedisAdmissionBackend {
             return Ok(());
         }
 
-        // Acquire the new slots first; on saturation nothing has moved.
-        self.acquire_rekey_slots(&mut conn, member, model, member_cap, model_cap)
+        // Acquire the new slots first; on saturation nothing has moved
+        // (acquire drains its own steps on failure), and the steps it
+        // returns join this rekey's undo log for every later failure.
+        let undo = self
+            .acquire_rekey_slots(&mut conn, member, model, member_cap, model_cap)
             .await?;
 
         // Re-price the day reservation (fix 05-7). When the re-pricing
-        // refuses or fails, the move does not happen: the slots acquired
-        // above are released again, and the lease keeps its old member and
+        // refuses or fails, the slots acquired above are released
+        // through the undo log, and the lease keeps its old member and
         // reservation. The lease's reservation counts against the day it
         // was made on — the day settlement releases it from.
         if let Some(new) = new_estimate_usd {
@@ -1774,22 +1716,11 @@ impl AdmissionBackend for RedisAdmissionBackend {
                 .reprice_day_reservation(&mut conn, &record, new, budget_usd_per_day)
                 .await
             {
-                if let Err(release_error) = self
-                    .release_acquired_slots(&mut conn, member, model, member_cap, model_cap)
-                    .await
-                {
-                    tracing::warn!(
-                        %release_error,
-                        lease = lease.as_str(),
-                        "a rekey that stopped failed to release the in-flight slots it acquired; \
-                         they stay taken"
-                    );
-                }
+                self.drain_undo(&mut conn, &undo).await;
                 return Err(error);
             }
             record.reserved_usd = new;
         }
-
         // Release the old slots and record the move. The record carries
         // no TTL — the deadline lives in the index and is unchanged by a
         // rekey, so a moving lease keeps its crash bound.
