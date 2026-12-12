@@ -2112,8 +2112,6 @@ mod tests {
         args.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
-    /// A transaction answers its commands at `EXEC`, every one of them, and
-    /// they are in place for the next command.
     /// R9 guard: every Lua script the mirror emulates is pinned by
     /// digest beside its handler. Editing a script constant without
     /// revisiting the handler (and repinning) fails here.
@@ -2177,6 +2175,8 @@ mod tests {
             );
         }
     }
+    /// A transaction answers its commands at `EXEC`, every one of them, and
+    /// they are in place for the next command.
     #[test]
     fn a_multi_exec_transaction_runs_its_queue_whole() {
         let db = Arc::new(Db::default());
