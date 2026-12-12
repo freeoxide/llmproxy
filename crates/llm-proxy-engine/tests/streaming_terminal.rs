@@ -702,7 +702,7 @@ async fn a_guard_error_after_commit_is_one_in_band_error_and_one_failure_row() {
     let messages = error_messages(&events);
     assert_eq!(messages.len(), 1, "one in-band error: {events:?}");
     assert_eq!(
-        messages[0], "internal error",
+        messages[0], "internal server error",
         "a guard failure reaches the client only as the generic internal message, like the head path"
     );
     let rows = terminal_rows(&bus, "req-guard-err");

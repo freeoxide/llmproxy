@@ -52,6 +52,12 @@ const TRUNCATED_STREAM_MESSAGE: &str = "upstream stream ended before the respons
 /// byte was committed; generic because it is sent in-band.
 const PROVIDER_DECODE_CLIENT_MESSAGE: &str = "provider response decode error";
 
+/// Client-facing wording for an internal failure with no client-actionable
+/// detail: the same generic message the HTTP layer renders for
+/// `EngineError::Internal` on the pre-commit/head path, so one failure
+/// reads the same on both surfaces.
+const INTERNAL_ERROR_CLIENT_MESSAGE: &str = "internal server error";
+
 /// The inbound header the audit's session-attribution evidence uses
 /// (backlog 17): the session selector Claude Code sends.
 const SESSION_HEADER: &str = "x-claude-code-session-id";
@@ -2808,7 +2814,10 @@ async fn emit_in_band_guard_error(
         EngineError::InvalidRequest(_) => {
             (CoreStreamErrorKind::InvalidRequest, error.client_message())
         }
-        _ => (CoreStreamErrorKind::Internal, "internal error".to_owned()),
+        _ => (
+            CoreStreamErrorKind::Internal,
+            INTERNAL_ERROR_CLIENT_MESSAGE.to_owned(),
+        ),
     };
     let event = CoreEvent::Error {
         error: llm_proxy_protocol::core::CoreStreamError::new(kind, message),
