@@ -641,10 +641,17 @@ impl Admission for PolicyAdmission {
     /// unpriced member under the key's rejecting unestimatable policy
     /// refuses here, so the ladder skips it like a saturated cap. The
     /// window holds move first; if the slot/day move then fails, the
-    /// previous holds are restored (a restore only shrinks or puts back
-    /// what was held, so it is not refused) and the caller sees the
-    /// original failure. Each backend move is atomic, so counts never
-    /// drift.
+    /// previous holds are restored and the caller sees the original
+    /// failure. That restore is not guaranteed to succeed: when the
+    /// failover estimate was smaller than the previous held estimate the
+    /// restore is a growth, and concurrent settlements may have raised
+    /// the window's used amount so the grown hold no longer fits and the
+    /// backend refuses the whole restore. A refused restore is logged
+    /// with the previous and re-priced amounts; the holds (and the
+    /// tracked held estimate) then stay at the re-priced amount until
+    /// settlement, which releases whatever holds the lease actually
+    /// carries and charges the actual cost, correcting the window.
+    /// Each backend move is atomic, so counts never drift.
     async fn rekey(
         &self,
         ticket: &AdmissionTicket,
@@ -759,7 +766,9 @@ impl Admission for PolicyAdmission {
                     tracing::warn!(
                         lease = lease.as_str(),
                         error = %restore_error,
-                        "failover rekey: restoring the previous budget-window holds after the slot move failed also failed"
+                        previous_held_estimate_usd = previous_held_estimate.unwrap_or(0),
+                        repriced_estimate_usd = new_estimate_usd.unwrap_or(0),
+                        "failover rekey: restoring the previous budget-window holds after the slot move failed also failed; the holds stay at the re-priced amount until settlement corrects them"
                     );
                 }
             }
