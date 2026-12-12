@@ -867,3 +867,272 @@ async fn usage_reported_after_a_rejecting_event_in_the_same_batch_is_still_bille
         other => panic!("guard rejection is a failure row, got {other:?}"),
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CountingBehaviour {
+    Allow,
+    RejectAll,
+}
+
+/// Records the StreamId of every inspection and end call, per guard.
+#[derive(Debug)]
+struct CountingGuard {
+    behaviour: CountingBehaviour,
+    inspected: Arc<std::sync::Mutex<Vec<llm_proxy_engine::StreamId>>>,
+    ended: Arc<std::sync::Mutex<Vec<llm_proxy_engine::StreamId>>>,
+}
+
+impl CountingGuard {
+    fn new(behaviour: CountingBehaviour) -> Arc<Self> {
+        Arc::new(Self {
+            behaviour,
+            inspected: Arc::new(std::sync::Mutex::new(Vec::new())),
+            ended: Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
+    }
+    fn inspected_ids(&self) -> Vec<llm_proxy_engine::StreamId> {
+        self.inspected.lock().expect("inspected lock").clone()
+    }
+    fn ended_ids(&self) -> Vec<llm_proxy_engine::StreamId> {
+        self.ended.lock().expect("ended lock").clone()
+    }
+    async fn wait_ended(&self) {
+        for _ in 0..200 {
+            if !self.ended_ids().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    fn assert_ended_once_for_the_inspected_stream(&self) {
+        let inspected = self.inspected_ids();
+        assert!(!inspected.is_empty(), "the stream was inspected");
+        let stream = inspected[0];
+        assert!(
+            inspected.iter().all(|id| *id == stream),
+            "every inspection carried the one stream id: {inspected:?}"
+        );
+        assert_eq!(
+            self.ended_ids(),
+            vec![stream],
+            "exactly one end_stream, for the inspected stream"
+        );
+    }
+}
+
+#[async_trait::async_trait]
+impl llm_proxy_engine::Guard for CountingGuard {
+    async fn inspect_event(
+        &self,
+        stream: llm_proxy_engine::StreamId,
+        _event: &CoreEvent,
+    ) -> Result<llm_proxy_engine::GuardDecision, llm_proxy_engine::EngineError> {
+        self.inspected.lock().expect("inspected lock").push(stream);
+        match self.behaviour {
+            CountingBehaviour::Allow => Ok(llm_proxy_engine::GuardDecision::Allow),
+            CountingBehaviour::RejectAll => Ok(llm_proxy_engine::GuardDecision::Reject(
+                "counting guard refuses".to_owned(),
+            )),
+        }
+    }
+
+    async fn end_stream(&self, stream: llm_proxy_engine::StreamId) {
+        self.ended.lock().expect("ended lock").push(stream);
+    }
+}
+
+#[tokio::test]
+async fn end_stream_fires_once_for_clean_in_band_and_truncated_streams() {
+    let error_frame = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n".to_owned();
+    for frames in [
+        vec![START.to_owned(), TEXT_HI.to_owned(), STOP.to_owned()],
+        vec![
+            START.to_owned(),
+            TEXT_HI.to_owned(),
+            error_frame,
+            STOP.to_owned(),
+        ],
+        vec![START.to_owned(), TEXT_HI.to_owned()],
+    ] {
+        let endpoint = spawn_upstream(sse_router(frames)).await;
+        let guard = CountingGuard::new(CountingBehaviour::Allow);
+        let engine = build_guarded_engine(
+            endpoint,
+            Arc::new(RecordingBus::new()),
+            Arc::clone(&guard) as Arc<dyn llm_proxy_engine::Guard>,
+        );
+        let _ = collect(&engine, "req-end-clean").await;
+        guard.assert_ended_once_for_the_inspected_stream();
+    }
+}
+
+#[tokio::test]
+async fn end_stream_fires_once_after_a_head_rejection() {
+    let endpoint = spawn_upstream(sse_router(vec![
+        START.to_owned(),
+        TEXT_HI.to_owned(),
+        STOP.to_owned(),
+    ]))
+    .await;
+    let guard = CountingGuard::new(CountingBehaviour::RejectAll);
+    let engine = build_guarded_engine(
+        endpoint,
+        Arc::new(RecordingBus::new()),
+        Arc::clone(&guard) as Arc<dyn llm_proxy_engine::Guard>,
+    );
+    let refused = engine
+        .execute_stream(engine_request("req-end-head-reject"))
+        .await;
+    assert!(refused.is_err(), "the head rejection refuses the stream");
+    guard.wait_ended().await;
+    guard.assert_ended_once_for_the_inspected_stream();
+}
+
+#[tokio::test]
+async fn end_stream_fires_once_after_a_client_disconnect_post_commit() {
+    let endpoint = spawn_upstream(sse_router_throttled(
+        vec![START.to_owned(), TEXT_HI.to_owned(), STOP.to_owned()],
+        Duration::from_millis(200),
+    ))
+    .await;
+    let guard = CountingGuard::new(CountingBehaviour::Allow);
+    let engine = build_guarded_engine(
+        endpoint,
+        Arc::new(RecordingBus::new()),
+        Arc::clone(&guard) as Arc<dyn llm_proxy_engine::Guard>,
+    );
+    let stream = engine
+        .execute_stream(engine_request("req-end-disconnect"))
+        .await
+        .expect("stream commits");
+    let mut tail = stream.tail;
+    let _first = tail.next().await.expect("first post-commit event");
+    drop(tail);
+    guard.wait_ended().await;
+    guard.assert_ended_once_for_the_inspected_stream();
+}
+
+#[tokio::test]
+async fn no_inspection_or_end_for_a_pre_commit_failure() {
+    let leading_error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n".to_owned();
+    let endpoint = spawn_upstream(sse_router(vec![leading_error])).await;
+    let guard = CountingGuard::new(CountingBehaviour::Allow);
+    let engine = build_guarded_engine(
+        endpoint,
+        Arc::new(RecordingBus::new()),
+        Arc::clone(&guard) as Arc<dyn llm_proxy_engine::Guard>,
+    );
+    let refused = engine
+        .execute_stream(engine_request("req-end-precommit"))
+        .await;
+    assert!(refused.is_err(), "a leading in-band error never commits");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        guard.inspected_ids().is_empty(),
+        "no event was ever inspected: {:?}",
+        guard.inspected_ids()
+    );
+    assert!(
+        guard.ended_ids().is_empty(),
+        "no stream id was assigned, so no end_stream is owed: {:?}",
+        guard.ended_ids()
+    );
+}
+
+#[tokio::test]
+async fn joiner_replay_never_inspects_or_ends_a_second_stream() {
+    let endpoint = spawn_upstream(sse_router_throttled(
+        vec![START.to_owned(), TEXT_HI.to_owned(), STOP.to_owned()],
+        Duration::from_millis(150),
+    ))
+    .await;
+    let guard = CountingGuard::new(CountingBehaviour::Allow);
+    let engine = build_guarded_engine(
+        endpoint,
+        Arc::new(RecordingBus::new()),
+        Arc::clone(&guard) as Arc<dyn llm_proxy_engine::Guard>,
+    );
+    // Same caller + body hash as the leader request the collect helper
+    // builds, so this request joins the leader's share.
+    let leader = engine
+        .execute_stream(engine_request("req-end-leader"))
+        .await
+        .expect("leader commits");
+    let mut leader_tail = leader.tail;
+    let joiner = engine
+        .execute_stream(
+            engine_request("req-end-joiner").with_body_hash("hash-req-end-leader".to_owned()),
+        )
+        .await
+        .expect("joiner joins the committed share");
+    let mut leader_events = leader.head;
+    while let Some(event) = leader_tail.next().await {
+        leader_events.push(event);
+    }
+    let mut joiner_events = joiner.head;
+    let mut joiner_tail = joiner.tail;
+    while let Some(event) = joiner_tail.next().await {
+        joiner_events.push(event);
+    }
+    assert_eq!(
+        joiner_events, leader_events,
+        "the joiner replays the leader"
+    );
+    guard.assert_ended_once_for_the_inspected_stream();
+}
+
+#[tokio::test]
+async fn no_inspection_or_end_for_a_cache_hit() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let app = Router::new().route(
+        "/{*path}",
+        post(move || {
+            let calls = Arc::clone(&counted);
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hello from upstream"}],"model":"claude-sonnet-4-6","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":4}}"#,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let endpoint = spawn_upstream(app).await;
+    let guard = CountingGuard::new(CountingBehaviour::Allow);
+    let registry = ProviderRegistry::from_providers(vec![provider(endpoint, "anthropic_messages")])
+        .expect("provider registry");
+    let engine = EngineBuilder::new(test_config())
+        .providers(Arc::new(registry))
+        .guard(Arc::clone(&guard) as Arc<dyn llm_proxy_engine::Guard>)
+        .cache(Arc::new(llm_proxy_engine::MemoryCache::new(
+            Duration::from_secs(60),
+            16,
+        )))
+        .event_bus(Arc::new(RecordingBus::new()) as Arc<dyn EventBus>)
+        .build()
+        .expect("engine builds");
+
+    let mut request = engine_request("req-cache-hit");
+    request.core.stream = false;
+    engine.execute(request.clone()).await.expect("first runs");
+    engine
+        .execute(request)
+        .await
+        .expect("second is a cache hit");
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the second request was served from the cache"
+    );
+    assert!(
+        guard.inspected_ids().is_empty(),
+        "a cache hit never presents an event for inspection"
+    );
+    assert!(
+        guard.ended_ids().is_empty(),
+        "a cache hit assigns no stream id and owes no end_stream"
+    );
+}
