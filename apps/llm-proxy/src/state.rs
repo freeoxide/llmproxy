@@ -2180,13 +2180,31 @@ verifier = "{phc}"
         );
     }
 
-    /// A garbage ledger with a budgeted key refuses to start, naming the
-    /// ledger: serving would restart the day budget at zero.
+    /// A valid ledger (written through the real bus by `seed_day_ledger`)
+    /// whose `seed-1` row then has an unparseable stored cost: the ledger
+    /// OPENS fine, so startup gets as far as the seeding read. This is the
+    /// failure only the fail-closed seeding decision can refuse (a garbage
+    /// unopenable file is refused at open on any version).
+    async fn malformed_cost_ledger(ledger: &std::path::Path) {
+        seed_day_ledger(ledger).await;
+        rusqlite::Connection::open(ledger)
+            .expect("open seeded ledger")
+            .execute(
+                "UPDATE requests SET cost_total = 'garbage' WHERE request_id = 'seed-1'",
+                [],
+            )
+            .expect("corrupt the stored cost");
+    }
+
+    /// A ledger that opens but whose seeding read fails (one malformed
+    /// stored cost) refuses startup when a key has a day budget: the
+    /// refusal names the ledger and the offending row, so serving cannot
+    /// silently restart the budget at zero.
     #[tokio::test]
-    async fn a_broken_ledger_refuses_startup_when_a_key_has_a_day_budget() {
+    async fn a_malformed_cost_refuses_startup_when_a_key_has_a_day_budget() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ledger = dir.path().join("usage.db");
-        std::fs::write(&ledger, b"not a sqlite ledger").expect("garbage ledger");
+        malformed_cost_ledger(&ledger).await;
         let budget = "\n[auth.clients.laptop.budget]\nusd_per_day = \"1.00\"\n";
         let path = windowed_config(dir.path(), Some(&ledger), budget);
         let error = load_toml_state(
@@ -2195,33 +2213,37 @@ verifier = "{phc}"
             None,
         )
         .await
-        .expect_err("a budgeted key must not start over an unreadable ledger");
+        .expect_err("a malformed stored cost must refuse startup for a budgeted key");
         let message = format!("{error:#}");
         assert!(
             message.contains(&ledger.display().to_string()),
             "the refusal names the ledger path: {message}"
         );
+        assert!(
+            message.contains("seed-1"),
+            "the refusal names the offending row: {message}"
+        );
     }
 
-    /// The same broken ledger with no key depending on seeded counters is
-    /// reporting only: startup continues (with a warning) instead of
-    /// refusing to serve.
+    /// The same malformed-cost ledger with only an rpm limit (minute
+    /// windows restart empty by design, so nothing is seeded from the
+    /// ledger) is reporting only: startup warns and serves.
     #[tokio::test]
-    async fn a_broken_ledger_only_warns_when_no_key_depends_on_seeded_counters() {
+    async fn a_malformed_cost_only_warns_when_a_key_has_only_an_rpm_limit() {
         let dir = tempfile::tempdir().expect("tempdir");
         let ledger = dir.path().join("usage.db");
-        std::fs::write(&ledger, b"not a sqlite ledger").expect("garbage ledger");
-        let path = windowed_config(dir.path(), Some(&ledger), "");
+        malformed_cost_ledger(&ledger).await;
+        let limits = "\n[auth.clients.laptop.limits]\nrpm = 60\n";
+        let path = windowed_config(dir.path(), Some(&ledger), limits);
         let state = load_toml_state(
             &path,
             llm_proxy_adapters::ProviderAdapterRegistry::builtin(),
             None,
         )
         .await
-        .expect("no seeded-counter key means a broken reporting ledger only warns");
+        .expect("an rpm-only key does not depend on seeded counters; the ledger is reporting only");
         state.engine().expect("engine builds");
     }
-
     /// Seeding itself (not just the ledger open) failures on an unreadable
     /// ledger: the error surfaces to the caller instead of an empty seed.
     #[tokio::test]

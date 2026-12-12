@@ -2524,6 +2524,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "rcgen",
+ "rusqlite",
  "rust_decimal",
  "secrecy",
  "serde_json",
