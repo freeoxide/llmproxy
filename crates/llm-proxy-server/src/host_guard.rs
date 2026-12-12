@@ -9,12 +9,17 @@
 //!
 //! Three signals, one gate:
 //!
-//! - **`Host` must name this listener** (a loopback spelling or `localhost`),
-//!   unconditionally — from the `Host` header, or, under HTTP/2 where there
-//!   is no `Host` header, from the `:authority` the URI carries. A value
-//!   that is not valid UTF-8, a malformed authority, and (on HTTP/2 and
-//!   HTTP/3 requests, and on browser requests carrying `Sec-Fetch-Site`)
-//!   a missing authority all fail closed. This is what refuses a rebound
+//! - **`Host` must name this listener** (a loopback spelling or `localhost`)
+//!   — from the `Host` header and from the URI authority when both are
+//!   present (either foreign, or the two disagreeing on the parsed host or
+//!   effective port, fails), or, under HTTP/2 where there is no `Host`
+//!   header, from the `:authority` the URI carries. A value that is not
+//!   valid UTF-8 and a malformed authority fail closed, as does a missing
+//!   host on HTTP/2 and HTTP/3 requests and on browser requests carrying
+//!   `Sec-Fetch-Site`. The one exception: a plain HTTP/1.1 request with
+//!   no `Host`, no authority and no `Sec-Fetch-Site` is not refused here
+//!   (in-process embedding and captured SDK traffic build such origin-form
+//!   requests; see `missing_host_must_be_refused`). This is what refuses a rebound
 //!   name: after rebind, the page's own origin *is* the attacker's
 //!   hostname, so `Sec-Fetch-Site` reads `same-origin` and
 //!   nothing but the host betrays it.
