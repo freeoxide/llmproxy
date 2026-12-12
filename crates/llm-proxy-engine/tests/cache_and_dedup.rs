@@ -391,14 +391,14 @@ async fn a_non_streaming_served_copy_shows_its_own_latency_as_its_ttft() {
     let bus = Arc::new(RecordingBus::new());
     let engine = build_engine(endpoint, Arc::clone(&bus), None);
 
-    let (leader, joiner) = futures::future::join(
+    let (leader, joiner) = Box::pin(futures::future::join(
         engine.execute(
             engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-lead"),
         ),
         engine.execute(
             engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-join"),
         ),
-    )
+    ))
     .await;
     leader.expect("the leader is answered");
     joiner.expect("the joiner shares the leader's answer");
@@ -436,7 +436,7 @@ async fn single_flight_is_scoped_to_the_caller() {
 
     let a = engine.execute(engine_request(false, "same body", "caller-a", None));
     let b = engine.execute(engine_request(false, "same body", "caller-b", None));
-    let (a, b) = futures::future::join(a, b).await;
+    let (a, b) = Box::pin(futures::future::join(a, b)).await;
     a.expect("caller a runs");
     b.expect("caller b runs");
     assert_eq!(
@@ -472,7 +472,7 @@ async fn a_single_flight_leader_failure_fails_its_joiners() {
     let joiner = engine.execute(
         engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     assert!(
         matches!(leader, Err(EngineError::Upstream { status: 500, .. })),
         "the leader fails"
@@ -536,7 +536,7 @@ async fn identical_concurrent_streams_share_one_upstream_call() {
     let joiner = engine.execute_stream(
         engine_request(true, "shared stream", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     let leader = leader.expect("leader streams");
     let joiner = joiner.expect("joiner joins the shared stream");
 
@@ -947,7 +947,7 @@ async fn idempotency_keys_are_scoped_to_the_caller() {
         "caller-b",
         Some("key-1"),
     ));
-    let (a, b) = futures::future::join(a, b).await;
+    let (a, b) = Box::pin(futures::future::join(a, b)).await;
     a.expect("caller a runs under its own key claim");
     b.expect("another caller's key claim must not 409 or replay for this one");
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
@@ -1859,7 +1859,7 @@ async fn a_stream_joiner_completes_its_idempotency_claim_from_the_shared_outcome
         engine_request(true, "joiner idem", "caller-a", Some("joiner-key"))
             .with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     let leader_events = collect_stream(leader.expect("leader streams")).await;
     let joiner_events = collect_stream(joiner.expect("joiner joins the shared stream")).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1948,7 +1948,7 @@ async fn an_admission_refusal_reaches_single_flight_joiners() {
     let joiner = engine.execute(
         engine_request(false, "shared prompt", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
 
     let leader_err = leader.expect_err("the leader is refused");
     let joiner_err = joiner.expect_err("the joiner is refused the same way");
@@ -2048,7 +2048,7 @@ async fn a_streaming_joiner_gets_the_leaders_pre_stream_error_not_a_broken_200()
     let joiner = engine.execute_stream(
         engine_request(true, "shared stream", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
 
     let leader_err = leader.expect_err("the leader's stream fails pre-commit");
     let joiner_err = joiner.expect_err("the joiner must fail the same way, not stream a 200");
@@ -2088,7 +2088,7 @@ async fn a_streaming_joiner_of_a_failed_shared_stream_records_a_failed_row() {
     let joiner = engine.execute_stream(
         engine_request(true, "shared stream", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     let leader = leader.expect("the leader committed before failing");
     let joiner = joiner.expect("the joiner still gets the committed stream");
 
@@ -2409,7 +2409,7 @@ async fn a_streaming_leaders_admission_refusal_reaches_its_joiners() {
     let joiner = engine.execute_stream(
         engine_request(true, "shared stream", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
 
     let leader_err = leader.expect_err("the leader is refused");
     let joiner_err = joiner.expect_err("the joiner is refused the same way");
@@ -3094,7 +3094,7 @@ async fn single_flight_registries_drain_after_every_kind_of_end() {
     );
     let leader = failing_engine.execute(engine_request(false, "drain failing", "caller-a", None));
     let joiner = failing_engine.execute(engine_request(false, "drain failing", "caller-a", None));
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     assert!(
         matches!(leader, Err(EngineError::Upstream { status: 500, .. })),
         "the leader fails: {leader:?}"
@@ -3168,7 +3168,7 @@ async fn single_flight_registries_drain_after_every_kind_of_end() {
     let joiner = stream_engine.execute_stream(
         engine_request(true, "drain clean stream", "caller-a", None).with_request_id("req-joiner"),
     );
-    let (leader, joiner) = futures::future::join(leader, joiner).await;
+    let (leader, joiner) = Box::pin(futures::future::join(leader, joiner)).await;
     let leader_events = collect_stream(leader.expect("leader streams")).await;
     let joiner_events = collect_stream(joiner.expect("joiner joins the shared stream")).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -3459,7 +3459,8 @@ async fn passthrough_credentials_do_not_join_single_flights_or_stream_shares() {
         engine_request(false, "flight prompt", "anonymous", None),
         Some("tenant-b-token"),
     );
-    let (first, second) = futures::future::join(engine.execute(a), engine.execute(b)).await;
+    let (first, second) =
+        Box::pin(futures::future::join(engine.execute(a), engine.execute(b))).await;
     first.expect("tenant a flight runs");
     second.expect("tenant b flight runs its own call");
     assert_eq!(
@@ -3476,7 +3477,8 @@ async fn passthrough_credentials_do_not_join_single_flights_or_stream_shares() {
         engine_request(false, "flight prompt two", "anonymous", None),
         Some("tenant-a-token"),
     );
-    let (first, second) = futures::future::join(engine.execute(a), engine.execute(a2)).await;
+    let (first, second) =
+        Box::pin(futures::future::join(engine.execute(a), engine.execute(a2))).await;
     first.expect("leader runs");
     second.expect("same-credential joiner shares");
     assert_eq!(
