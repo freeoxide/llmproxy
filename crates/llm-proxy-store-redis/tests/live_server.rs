@@ -221,7 +221,12 @@ async fn rate_windows_and_cooldowns_are_shared_through_the_real_server() {
 #[ignore = "needs a live Redis; set LLM_PROXY_TEST_REDIS"]
 async fn usage_events_reach_the_real_stream() {
     let store = store().await;
-    let bus = RedisEventBus::new(store, "livesrv:usage:check");
+    let mut conn = conn_of().await;
+    let before: i64 = {
+        use redis::AsyncCommands;
+        conn.xlen("livesrv:usage:check").await.unwrap_or(0)
+    };
+    let bus = Arc::new(RedisEventBus::new(store, "livesrv:usage:check"));
     let request_id = fresh_caller("req");
     bus.emit(&ProxyEvent::RequestReceived(RequestReceived {
         request_id: request_id.clone(),
@@ -238,27 +243,86 @@ async fn usage_events_reach_the_real_stream() {
         body_hash: "abc".to_owned(),
         session_id: None,
     }));
-    bus.close();
-    // The XADD either landed or the writer logged a drop; assert it
-    // landed by reading the stream length back through a fresh store.
-    let landed = async {
-        loop {
-            let mut conn = conn_of().await;
-            let len: i64 = {
-                use redis::AsyncCommands;
-                conn.xlen("livesrv:usage:check").await.unwrap_or(0)
-            };
-            if len >= 1 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), landed)
+    let closer = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closer.close())
         .await
-        .expect("the event reaches the real stream");
+        .expect("close");
+    let after: i64 = {
+        use redis::AsyncCommands;
+        conn.xlen("livesrv:usage:check").await.expect("XLEN")
+    };
+    assert_eq!(
+        after,
+        before + 1,
+        "close returned only after the event landed in the real stream"
+    );
 }
 
+/// R8 on the real server: close returns only after every queued
+/// event is in the stream, a second close is harmless, and a
+/// configured MAXLEN trims the stream (approximately, as Redis
+/// trims with the marker the store sends).
+#[tokio::test]
+#[ignore = "needs a live Redis; set LLM_PROXY_TEST_REDIS"]
+async fn event_bus_close_flushes_and_maxlen_trims_on_the_real_server() {
+    use redis::AsyncCommands;
+    let store = store().await;
+    let mut conn = conn_of().await;
+    let event = |request_id: String| {
+        ProxyEvent::RequestReceived(RequestReceived {
+            request_id,
+            timestamp: OffsetDateTime::now_utc(),
+            caller: "key".to_owned(),
+            provider: "p".to_owned(),
+            route_kind: "messages".to_owned(),
+            client_protocol: "anthropic".to_owned(),
+            model: ModelRef {
+                requested: "m".to_owned(),
+                upstream: None,
+            },
+            streaming: false,
+            body_hash: "abc".to_owned(),
+            session_id: None,
+        })
+    };
+
+    let stream = format!("livesrv:usage:{}", fresh_caller("flush"));
+    let bus = Arc::new(RedisEventBus::new(store.clone(), &stream));
+    for i in 0..10 {
+        bus.emit(&event(format!("flush-{i}")));
+    }
+    let closer = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closer.close())
+        .await
+        .expect("close");
+    let len: i64 = conn.xlen(&stream).await.expect("XLEN");
+    assert_eq!(len, 10, "close flushed every queued event");
+    assert_eq!(bus.dropped_events(), 0);
+    let closer = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closer.close())
+        .await
+        .expect("a second close is harmless");
+    let len: i64 = conn.xlen(&stream).await.expect("XLEN");
+    assert_eq!(len, 10);
+
+    let trimmed = format!("livesrv:usage:{}", fresh_caller("trim"));
+    let capped = Arc::new(RedisEventBus::with_capacity_and_maxlen(
+        store, &trimmed, 64, 5,
+    ));
+    for i in 0..30 {
+        capped.emit(&event(format!("trim-{i}")));
+    }
+    let closer = Arc::clone(&capped);
+    tokio::task::spawn_blocking(move || closer.close())
+        .await
+        .expect("close");
+    let len: i64 = conn.xlen(&trimmed).await.expect("XLEN");
+    assert!(
+        len < 30,
+        "MAXLEN trimmed the real stream below the 30 appended, got {len}"
+    );
+    assert_eq!(capped.dropped_events(), 0);
+}
 async fn conn_of() -> redis::aio::ConnectionManager {
     let url = live_url().expect("LLM_PROXY_TEST_REDIS must be set");
     let client = redis::Client::open(url).expect("client");

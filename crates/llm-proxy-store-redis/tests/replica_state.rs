@@ -968,13 +968,30 @@ async fn a_shorter_cooldown_never_replaces_a_longer_one() {
     );
 }
 
+fn usage_event(request_id: &str) -> ProxyEvent {
+    ProxyEvent::RequestReceived(llm_proxy_storage::RequestReceived {
+        request_id: request_id.to_owned(),
+        timestamp: OffsetDateTime::now_utc(),
+        caller: "key".to_owned(),
+        provider: "p".to_owned(),
+        route_kind: "messages".to_owned(),
+        client_protocol: "anthropic".to_owned(),
+        model: llm_proxy_protocol::core::ModelRef {
+            requested: "m".to_owned(),
+            upstream: None,
+        },
+        streaming: false,
+        body_hash: "abc".to_owned(),
+        session_id: None,
+    })
+}
 #[tokio::test]
 async fn usage_events_from_both_replicas_land_in_one_stream() {
     let server = TestRedis::start().expect("bind the in-process test Redis");
     let store = RedisStore::connect(&server.url(), "test")
         .await
         .expect("connect");
-    let bus = RedisEventBus::new(store, "test:usage");
+    let bus = Arc::new(RedisEventBus::new(store, "test:usage"));
     bus.emit(&ProxyEvent::RequestReceived(
         llm_proxy_storage::RequestReceived {
             request_id: "req-1".to_owned(),
@@ -992,21 +1009,124 @@ async fn usage_events_from_both_replicas_land_in_one_stream() {
             session_id: None,
         },
     ));
-    bus.close();
-    let len = async {
-        loop {
-            let len = server.stream_len("test:usage");
-            if len == 1 {
-                return len;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), len)
+    let closer = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closer.close())
         .await
-        .expect("the event reaches the stream");
+        .expect("close");
+    assert_eq!(
+        server.stream_len("test:usage"),
+        1,
+        "close returned only after the queued event landed"
+    );
 }
 
+/// R8: close signals the writer and returns only once everything
+/// queued has been appended; a second close is harmless and an emit
+/// after close is a counted drop, never a resurrection.
+#[tokio::test]
+async fn close_flushes_every_queued_event_before_returning() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let bus = Arc::new(RedisEventBus::new(store, "test:usage-flush"));
+    for i in 0..25 {
+        bus.emit(&usage_event(&format!("f{i}")));
+    }
+    let closer = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closer.close())
+        .await
+        .expect("close");
+    assert_eq!(
+        server.stream_len("test:usage-flush"),
+        25,
+        "close returned only after the queue was fully drained"
+    );
+    assert_eq!(bus.dropped_events(), 0);
+    let args = server.last_xadd_args();
+    let at = args
+        .iter()
+        .position(|arg| arg == "MAXLEN")
+        .expect("the default MAXLEN clause is sent");
+    assert_eq!(
+        args.get(at..at + 3).map(|triple| triple.join(" ")),
+        Some("MAXLEN ~ 1000000".to_owned()),
+        "the default stream cap rides every XADD: {args:?}"
+    );
+
+    let closer = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closer.close())
+        .await
+        .expect("a second close is harmless");
+    assert_eq!(server.stream_len("test:usage-flush"), 25);
+    bus.emit(&usage_event("late"));
+    assert_eq!(
+        bus.dropped_events(),
+        1,
+        "an emit after close is dropped and counted"
+    );
+}
+
+/// R8: a configured stream maxlen rides every XADD and the mirror
+/// trims to it; 0 is the documented unbounded escape hatch and
+/// sends no MAXLEN clause at all.
+#[tokio::test]
+async fn stream_maxlen_trims_and_zero_means_unbounded() {
+    let server = TestRedis::start().expect("bind the in-process test Redis");
+    let store = RedisStore::connect(&server.url(), "test")
+        .await
+        .expect("connect");
+    let bus = Arc::new(RedisEventBus::with_capacity_and_maxlen(
+        store.clone(),
+        "test:usage-trim",
+        64,
+        5,
+    ));
+    assert_eq!(bus.stream_maxlen(), 5);
+    for i in 0..12 {
+        bus.emit(&usage_event(&format!("t{i}")));
+    }
+    let closer = Arc::clone(&bus);
+    tokio::task::spawn_blocking(move || closer.close())
+        .await
+        .expect("close");
+    assert_eq!(
+        server.stream_len("test:usage-trim"),
+        5,
+        "the stream was trimmed to the configured maxlen"
+    );
+    let args = server.last_xadd_args();
+    let at = args
+        .iter()
+        .position(|arg| arg == "MAXLEN")
+        .expect("the configured MAXLEN clause is sent");
+    assert_eq!(
+        args.get(at..at + 3).map(|triple| triple.join(" ")),
+        Some("MAXLEN ~ 5".to_owned()),
+        "the configured cap rides every XADD: {args:?}"
+    );
+
+    let open = Arc::new(RedisEventBus::with_capacity_and_maxlen(
+        store,
+        "test:usage-open",
+        64,
+        0,
+    ));
+    assert_eq!(open.stream_maxlen(), 0);
+    for i in 0..8 {
+        open.emit(&usage_event(&format!("o{i}")));
+    }
+    let closer = Arc::clone(&open);
+    tokio::task::spawn_blocking(move || closer.close())
+        .await
+        .expect("close");
+    assert_eq!(server.stream_len("test:usage-open"), 8);
+    assert!(
+        !server.last_xadd_args().iter().any(|arg| arg == "MAXLEN"),
+        "a zero maxlen sends no MAXLEN clause, got {:?}",
+        server.last_xadd_args()
+    );
+}
 /// A refusal path that must roll its window increments back: a request
 /// the concurrency cap refuses never counted against the rate window.
 #[tokio::test]

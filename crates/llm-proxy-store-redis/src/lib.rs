@@ -104,7 +104,7 @@ pub mod test_server;
 
 pub use affinity::RedisAffinity;
 pub use cooldowns::RedisCooldowns;
-pub use event_bus::RedisEventBus;
+pub use event_bus::{DEFAULT_STREAM_MAXLEN, RedisEventBus};
 
 /// Errors from the Redis replica store.
 #[derive(Debug, thiserror::Error)]

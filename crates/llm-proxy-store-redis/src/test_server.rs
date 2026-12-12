@@ -48,6 +48,7 @@ struct Db {
     zsets: Mutex<HashMap<String, Vec<(f64, String)>>>,
     streams: Mutex<HashMap<String, Vec<String>>>,
     stream_seq: Mutex<u64>,
+    last_xadd_args: Mutex<Vec<String>>,
     trace: Mutex<Option<Vec<KeySnapshot>>>,
     /// Command names recorded while logging is on, in arrival order.
     command_log: Mutex<Option<Vec<String>>>,
@@ -249,6 +250,17 @@ impl TestRedis {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(key)
             .map_or(0, Vec::len)
+    }
+
+    /// The arguments of the most recent XADD (after the command name),
+    /// for tests asserting what the store sent.
+    #[must_use]
+    pub fn last_xadd_args(&self) -> Vec<String> {
+        self.db
+            .last_xadd_args
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Raw string value, honoring expiry like the server does.
@@ -1569,18 +1581,41 @@ fn handle(args: &[String], db: &Arc<Db>) -> String {
         "ZREM" => zrem(db, rest),
         "ZRANGEBYSCORE" => zrangebyscore(db, rest),
         "XADD" => {
-            // XADD key id field value [field value ...] — the store sends
-            // `*` for the id; any id is accepted.
+            // XADD key [MAXLEN ~|= count] id field value [...] — the
+            // store sends `*` for the id; any id is accepted. A MAXLEN
+            // clause trims the stream to its newest count entries
+            // (exactly here; a real server trims approximately).
             let Some(key) = rest.first() else {
                 return error("XADD needs a key");
             };
-            let fields = rest.get(2..).unwrap_or(&[]);
+            let mut rest_index = 1_usize;
+            let mut maxlen: Option<usize> = None;
+            if rest
+                .get(rest_index)
+                .is_some_and(|arg| arg.eq_ignore_ascii_case("MAXLEN"))
+            {
+                maxlen = rest
+                    .get(rest_index + 2)
+                    .and_then(|count| count.parse::<usize>().ok());
+                rest_index += 3;
+            }
+            let fields = rest.get(rest_index + 1..).unwrap_or(&[]);
+            *db.last_xadd_args
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = rest.to_vec();
             let mut streams = db
                 .streams
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let payload = fields.join("\u{1f}");
-            streams.entry(key.clone()).or_default().push(payload);
+            let entries = streams.entry(key.clone()).or_default();
+            entries.push(payload);
+            if let Some(cap) = maxlen
+                && entries.len() > cap
+            {
+                let excess = entries.len() - cap;
+                entries.drain(..excess);
+            }
             let mut seq = db
                 .stream_seq
                 .lock()
