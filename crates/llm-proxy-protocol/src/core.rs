@@ -730,9 +730,13 @@ pub enum StopReason {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Usage {
-    /// Number of tokens in the prompt.
+    /// Number of tokens in the prompt, net of cache reads/creation:
+    /// cache tokens are not counted in it, so a prompt total adds
+    /// `cache_read_input_tokens` and `cache_creation_input_tokens` back.
     pub input_tokens: i32,
-    /// Number of tokens in the completion.
+    /// Number of tokens in the completion, inclusive of reasoning:
+    /// `reasoning_tokens` is the reasoning subset of this total, never
+    /// added on top of it.
     pub output_tokens: i32,
     /// Reasoning token count (OpenAI/Responses-style).
     pub reasoning_tokens: Option<i32>,
