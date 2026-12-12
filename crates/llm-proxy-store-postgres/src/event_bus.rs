@@ -90,9 +90,10 @@ async fn writer_task(
                 continue;
             }
         };
-        if write_batch(&mut client, &batch, &dropped).await.is_err() {
-            let lost =
-                dropped.fetch_add(batch.len() as u64, Ordering::Relaxed) + batch.len() as u64;
+        let (result, serialization_failures) = write_batch(&mut client, &batch, &dropped).await;
+        if result.is_err() {
+            let uncounted = uncounted_batch_events(batch.len(), serialization_failures);
+            let lost = dropped.fetch_add(uncounted, Ordering::Relaxed) + uncounted;
             tracing::warn!(
                 lost,
                 "appending a usage batch to Postgres failed; batch dropped"
@@ -110,27 +111,49 @@ fn note_serialization_failure(dropped: &AtomicU64, error: &serde_json::Error) ->
     lost
 }
 
+/// Writes one batch in one transaction, counting each event that
+/// cannot be serialized as dropped as it is skipped. Returns the
+/// result and how many events were already counted that way, so a
+/// caller whose batch then fails on insert or commit adds only the
+/// remainder, never a second count for the same event.
 async fn write_batch(
     client: &mut tokio_postgres::Client,
     batch: &[ProxyEvent],
     dropped: &AtomicU64,
-) -> Result<(), tokio_postgres::Error> {
-    let tx = client.transaction().await?;
+) -> (Result<(), tokio_postgres::Error>, usize) {
+    let tx = match client.transaction().await {
+        Ok(tx) => tx,
+        Err(error) => return (Err(error), 0),
+    };
+    let mut serialization_failures = 0_usize;
     for event in batch {
         let payload = match serde_json::to_value(event) {
             Ok(payload) => payload,
             Err(error) => {
                 note_serialization_failure(dropped, &error);
+                serialization_failures += 1;
                 continue;
             }
         };
-        tx.execute(
-            "INSERT INTO usage_events (payload) VALUES ($1)",
-            &[&payload],
-        )
-        .await?;
+        if let Err(error) = tx
+            .execute(
+                "INSERT INTO usage_events (payload) VALUES ($1)",
+                &[&payload],
+            )
+            .await
+        {
+            return (Err(error), serialization_failures);
+        }
     }
-    tx.commit().await
+    (tx.commit().await, serialization_failures)
+}
+
+/// The events of a batch of `batch_len` that a failed write has not
+/// already counted, given the `already_counted` serialization drops
+/// inside it. Saturates, so a miscount can never wrap into a fresh
+/// addition.
+fn uncounted_batch_events(batch_len: usize, already_counted: usize) -> u64 {
+    u64::try_from(batch_len.saturating_sub(already_counted)).unwrap_or(u64::MAX)
 }
 
 impl EventBus for PostgresEventBus {
@@ -216,5 +239,17 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
         assert_eq!(note_serialization_failure(&dropped, &error), 2);
         assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    }
+
+    /// A batch that fails after some events were already counted as
+    /// serialization drops adds only the uncounted remainder: each
+    /// dropped event is counted exactly once, and the count saturates
+    /// instead of wrapping if the two numbers ever disagree.
+    #[test]
+    fn failed_batch_counts_only_the_events_not_already_counted() {
+        assert_eq!(uncounted_batch_events(3, 1), 2);
+        assert_eq!(uncounted_batch_events(3, 3), 0);
+        assert_eq!(uncounted_batch_events(3, 4), 0);
+        assert_eq!(uncounted_batch_events(0, 0), 0);
     }
 }
